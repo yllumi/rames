@@ -788,6 +788,10 @@ class LocalDeployer implements DeployerInterface
      * otomatis di direktori app — tanpa ini daemon gagal dengan pesan
      * "failed to populate volume: ... no such file or directory".
      *
+     * Bila `up` gagal karena network project masih dipakai container di luar
+     * project (helper Adminer/dashboard/helper backup), attachment itu dilepas
+     * ({@see detachForeignContainers()}) dan `up` diulang sekali tanpa build.
+     *
      * @param array<int,string> $files
      */
     private function upCompose(
@@ -839,13 +843,58 @@ class LocalDeployer implements DeployerInterface
         try {
             $this->compose->up($project, $dir, $files, $build, $this->appEnvFile($app), $onOutput);
         } catch (\Throwable $e) {
-            throw new RuntimeException($e->getMessage() . ComposeBinds::missingHint($binds['missing']), 0, $e);
+            if (!self::isNetworkInUseError($e->getMessage())) {
+                throw new RuntimeException($e->getMessage() . ComposeBinds::missingHint($binds['missing']), 0, $e);
+            }
+
+            // `up` menciptakan ulang network project bila definisinya berubah.
+            // Selama masih ada container di luar project yang menempel (mis.
+            // helper `rames-adminer` yang di-attach on-demand oleh `/database`),
+            // Engine menolak ("has active endpoints") dan deploy/rebuild gagal.
+            // Lepas attachment container asing lalu ulangi SEKALI tanpa build —
+            // image dari percobaan pertama sudah siap.
+            $this->teardownLog(
+                'PERINGATAN: docker compose gagal karena network project masih dipakai container di luar project '
+                . '— attachment container asing dilepas lalu compose diulang sekali: ' . $e->getMessage(),
+                $logger
+            );
+            $this->detachForeignContainers($project, $logger);
+
+            try {
+                $this->compose->up($project, $dir, $files, false, $this->appEnvFile($app), $onOutput);
+            } catch (\Throwable $retry) {
+                throw new RuntimeException(
+                    $retry->getMessage() . ComposeBinds::missingHint($binds['missing'])
+                    . ' (network project masih dipakai container di luar project; '
+                    . 'lepaskan lewat halaman /networks lalu jalankan ulang deploy.)',
+                    0,
+                    $retry
+                );
+            }
         } finally {
             if ($logger !== null && $buffer !== '') {
                 $logger('output', $buffer . "\n");
                 $buffer = '';
             }
         }
+    }
+
+    /**
+     * Apakah error compose berarti network project gagal dihapus/diciptakan
+     * ulang karena masih dipakai container di luar project.
+     *
+     * Pesan daemon bervariasi antar versi: "has active endpoints" (network rm
+     * saat recreate), "is still in use"/"Resource is still in use" (down).
+     */
+    private static function isNetworkInUseError(string $message): bool
+    {
+        foreach (['has active endpoints', 'is still in use', 'network is in use'] as $needle) {
+            if (stripos($message, $needle) !== false) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

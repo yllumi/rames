@@ -177,6 +177,8 @@ Memasukkan project `docker compose` yang **sudah dijalankan manual di host** men
 - **Aksi ditolak** dengan pesan jelas (butuh `docker compose` atas direktori yang tidak dimiliki Rames): deploy/rebuild, rollback, editor compose, simpan/upload env, batas resource, external network, dan prefix nama container. `stop`/`start` memakai **Docker Engine API** dan menyaring container one-off (`com.docker.compose.oneoff`). Backup/restore volume app impor juga memakai Engine, bukan compose.
 - **Delete = lepas record**: hapus config Nginx app (bila pernah dibuat lewat domain/SSL) + managed env, lalu hapus record. **Container, volume, dan berkas proyek TIDAK disentuh**; modal delete tidak menampilkan pilihan volume.
 
+**Pemulihan network project yang masih dipakai container luar project.** Saat `docker compose up` (deploy/rebuild/apply) harus menciptakan ulang network project (definisinya berubah), Engine menolak bila masih ada container di luar project yang menempel — paling sering helper Adminer `rames-adminer` yang di-attach on-demand oleh `/database`. Dashboard melepas attachment container asing (tanpa menghentikan/menghapusnya; container milik project **tidak pernah** dilepas) lalu mengulang `up` **sekali** tanpa build (image percobaan pertama sudah siap). Bila ulangan tetap gagal, pesan error menunjuk halaman `/networks`. Helper Adminer di-attach ulang otomatis oleh request `/database` berikutnya.
+
 ### 7.3 Halaman Detail App
 
 Menampilkan identitas app, server, subdomain/link, sumber (repo/compose), daftar port (badge `di-proxy` pada `primary_port`), container + status, badge role, dan aksi sesuai ability.

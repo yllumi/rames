@@ -140,6 +140,8 @@ flowchart TD
 
 Perubahan compose untuk app mode compose lewat tab **Compose** di detail app: `ComposeController::saveCompose` memvalidasi isi (YAML + `image:`/tanpa `build:`) → menulis file (compose utama + file pendukung baru, hapus yang dicentang) → `ComposeSource::planHostPorts()` merencanakan host port (port lama per service dipertahankan, konflik dengan app lain digeser) → tulis ulang override port → spawn worker mode `apply` (`DeployerInterface::apply()` = `up -d` tanpa build + collect + tulis Nginx + riwayat).
 
+> **WAJIB — `up` yang gagal karena network project masih dipakai container asing diulang sekali setelah detach.** **Gejala**: deploy/rebuild gagal dengan `error while removing network: network <project>_default has active endpoints (name:"rames-adminer")` ketika `up` harus menciptakan ulang network project (definisi network berubah). **Sebab**: helper Adminer di-attach **on-demand** ke network app oleh `/database` (`AdminerHelper::ensureOnNetwork()`) dan attachment itu bertahan sampai TTL/prune; selama menempel, Engine menolak menghapus network. **Penangkal**: `LocalDeployer::upCompose()` mengenali error network-in-use (`isNetworkInUseError()`: `has active endpoints`, `is still in use`, `network is in use`), melepas container di luar project lewat `detachForeignContainers()` (tanpa menghentikan/menghapusnya), lalu mengulang `up` **sekali** tanpa build (image percobaan pertama sudah siap). Helper akan di-attach ulang otomatis pada request `/database` berikutnya. Bila ulangan tetap gagal, pesan error menunjuk halaman `/networks`. Jangan mengubah ini menjadi retry berulang tanpa batas.
+
 ## 5.3 Stop / Start
 
 Sinkron via `DockerComposeRunner->stop()/start()` (cepat), lalu update status di `apps.json`.
