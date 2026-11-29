@@ -54,18 +54,21 @@ final class BuildEntitlements
     /**
      * Tulis/hapus override sesuai isi compose app.
      *
-     * @param array<int,string> $composeFiles daftar compose app (urut pakai)
+     * @param array<int,string>    $composeFiles daftar compose app (urut pakai)
+     * @param ComposeOverrides|null $overrides   layout berkas override (null = managed
+     *                                           di direktori app)
      * @return bool true bila override ditulis, false bila tidak diperlukan
      *              (file lama ikut dihapus)
      */
-    public static function sync(string $dir, array $composeFiles): bool
+    public static function sync(string $dir, array $composeFiles, ?ComposeOverrides $overrides = null): bool
     {
+        $overrides ??= ComposeOverrides::managed(rtrim($dir, '/'));
         $services = self::servicesMissingEntitlement($dir, $composeFiles);
         if ($services === []) {
-            self::removeOverride($dir);
+            $overrides->remove(self::OVERRIDE_FILE);
             return false;
         }
-        self::writeOverride($dir, $services);
+        self::writeOverride($dir, $services, $overrides);
         return true;
     }
 
@@ -102,7 +105,7 @@ final class BuildEntitlements
         $found = [];
         foreach ($composeFiles as $file) {
             $file = (string) $file;
-            if ($file === '' || $file === self::OVERRIDE_FILE) {
+            if ($file === '' || self::basename($file) === self::OVERRIDE_FILE) {
                 continue;
             }
             $path = $dir . '/' . $file;
@@ -142,23 +145,31 @@ final class BuildEntitlements
      * env (override env tetap paling akhir, sesuai urutan kanonik
      * `ComposeSource::orderFiles()`). Duplikat dibuang.
      *
-     * @param array<int,string> $files
+     * @param array<int,string>    $files
+     * @param ComposeOverrides|null $overrides layout berkas override (null = managed di direktori app)
      * @return array<int,string>
      */
-    public static function withOverride(array $files): array
+    public static function withOverride(array $files, ?ComposeOverrides $overrides = null): array
     {
+        $overrideName = $overrides !== null ? $overrides->name(self::OVERRIDE_FILE) : self::OVERRIDE_FILE;
+
         $clean = [];
+        $envPos = false;
         foreach ($files as $file) {
-            if ((string) $file !== self::OVERRIDE_FILE) {
-                $clean[] = (string) $file;
+            $file = (string) $file;
+            if ($file === '' || self::basename($file) === self::OVERRIDE_FILE) {
+                continue;
             }
+            if ($envPos === false && self::basename($file) === EnvManager::OVERRIDE_FILE) {
+                $envPos = count($clean);
+            }
+            $clean[] = $file;
         }
-        $pos = array_search(EnvManager::OVERRIDE_FILE, $clean, true);
-        if ($pos === false) {
-            $clean[] = self::OVERRIDE_FILE;
+        if ($envPos === false) {
+            $clean[] = $overrideName;
             return $clean;
         }
-        array_splice($clean, (int) $pos, 0, [self::OVERRIDE_FILE]);
+        array_splice($clean, (int) $envPos, 0, [$overrideName]);
         return $clean;
     }
 
@@ -171,7 +182,7 @@ final class BuildEntitlements
      *
      * @param array<int,string> $services nama service ber-`build:`
      */
-    public static function writeOverride(string $dir, array $services): void
+    public static function writeOverride(string $dir, array $services, ?ComposeOverrides $overrides = null): void
     {
         $data = ['services' => []];
         foreach ($services as $service) {
@@ -186,19 +197,25 @@ final class BuildEntitlements
         }
 
         $yaml = Yaml::dump($data, 4, 2);
-        if (@file_put_contents($dir . '/' . self::OVERRIDE_FILE, $yaml, LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . self::OVERRIDE_FILE . '.');
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->write(self::OVERRIDE_FILE, $yaml);
     }
 
     /**
      * Hapus override entitlement (tidak ada service yang membutuhkannya).
      */
-    public static function removeOverride(string $dir): void
+    public static function removeOverride(string $dir, ?ComposeOverrides $overrides = null): void
     {
-        $path = $dir . '/' . self::OVERRIDE_FILE;
-        if (is_file($path)) {
-            @unlink($path);
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->remove(self::OVERRIDE_FILE);
+    }
+
+    /**
+     * Basename path gaya compose (pemisah selalu `/`).
+     */
+    private static function basename(string $name): string
+    {
+        $name = str_replace('\\', '/', $name);
+        $pos = strrpos($name, '/');
+
+        return $pos === false ? $name : substr($name, $pos + 1);
     }
 }

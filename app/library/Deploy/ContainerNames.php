@@ -316,30 +316,33 @@ final class ContainerNames
     /**
      * Sinkronkan file override nama container dengan state app. Idempoten.
      *
-     * @param array             $app          array app (membaca field container_prefix)
-     * @param string            $dir          direktori app
-     * @param array<int,string> $composeFiles daftar compose files app
+     * @param array                $app          array app (membaca field container_prefix)
+     * @param string               $dir          direktori app
+     * @param array<int,string>    $composeFiles daftar compose files app
+     * @param ComposeOverrides|null $overrides   layout berkas override (null = sesuai record app)
      * @return bool true bila override aktif (file ditulis), false bila prefix kosong
      */
-    public static function sync(array $app, string $dir, array $composeFiles): bool
+    public static function sync(array $app, string $dir, array $composeFiles, ?ComposeOverrides $overrides = null): bool
     {
+        $overrides ??= ComposeOverrides::forApp($app, $dir);
         $prefix = self::normalizePrefix($app['container_prefix'] ?? '');
         if ($prefix === '') {
-            self::removeOverride($dir);
+            $overrides->remove(self::OVERRIDE_FILE);
             return false;
         }
 
         $services = array_keys(self::services($dir, $composeFiles));
-        self::writeOverride($dir, $services, $prefix);
+        self::writeOverride($dir, $services, $prefix, $overrides);
         return true;
     }
 
     /**
      * Tulis override nama container ke direktori app.
      *
-     * @param array<int,string> $services nama service (kunci base compose)
+     * @param array<int,string>    $services  nama service (kunci base compose)
+     * @param ComposeOverrides|null $overrides layout berkas override (null = managed di direktori app)
      */
-    public static function writeOverride(string $dir, array $services, string $prefix): void
+    public static function writeOverride(string $dir, array $services, string $prefix, ?ComposeOverrides $overrides = null): void
     {
         self::assertValidPrefix($prefix);
         if ($services === []) {
@@ -356,19 +359,14 @@ final class ContainerNames
         }
 
         $yaml = Yaml::dump($data, 4, 2);
-        if (@file_put_contents($dir . '/' . self::OVERRIDE_FILE, $yaml, LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . self::OVERRIDE_FILE . '.');
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->write(self::OVERRIDE_FILE, $yaml);
     }
 
     /**
      * Hapus override nama container (saat prefix dikosongkan).
      */
-    public static function removeOverride(string $dir): void
+    public static function removeOverride(string $dir, ?ComposeOverrides $overrides = null): void
     {
-        $path = $dir . '/' . self::OVERRIDE_FILE;
-        if (is_file($path)) {
-            @unlink($path);
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->remove(self::OVERRIDE_FILE);
     }
 }

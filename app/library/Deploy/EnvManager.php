@@ -93,11 +93,12 @@ class EnvManager
      * service dari base compose. Nilai yang tidak relevan bagi sebuah service
      * akan diabaikan oleh runtime service tsb.
      *
-     * @param string              $dir          direktori app
-     * @param array<int,string>   $composeFiles daftar compose files app
-     * @param array<string,string> $env         map KEY => value
+     * @param string               $dir          direktori app
+     * @param array<int,string>    $composeFiles daftar compose files app
+     * @param array<string,string> $env          map KEY => value
+     * @param ComposeOverrides|null $overrides   layout berkas override (null = managed di direktori app)
      */
-    public function writeOverride(string $dir, array $composeFiles, array $env): void
+    public function writeOverride(string $dir, array $composeFiles, array $env, ?ComposeOverrides $overrides = null): void
     {
         $services = $this->serviceNames($dir, $composeFiles);
         if ($services === []) {
@@ -110,20 +111,15 @@ class EnvManager
         }
 
         $yaml = Yaml::dump($data, 4, 2);
-        if (@file_put_contents($dir . '/' . self::OVERRIDE_FILE, $yaml, LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . self::OVERRIDE_FILE . '.');
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->write(self::OVERRIDE_FILE, $yaml);
     }
 
     /**
      * Hapus override file dari direktori app (saat env dikosongkan).
      */
-    public function removeOverride(string $dir): void
+    public function removeOverride(string $dir, ?ComposeOverrides $overrides = null): void
     {
-        $path = $dir . '/' . self::OVERRIDE_FILE;
-        if (is_file($path)) {
-            @unlink($path);
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->remove(self::OVERRIDE_FILE);
     }
 
     /**
@@ -131,18 +127,20 @@ class EnvManager
      * dipanggil dari controller (saveEnv) dan LocalDeployer (deploy/rebuild/
      * rollback/applyEnv) agar file di disk selalu konsisten dengan apps.json.
      *
+     * @param ComposeOverrides|null $overrides layout berkas override (null = sesuai record app)
      * @return bool true bila env aktif (file ditulis), false bila dikosongkan
      */
-    public function sync(array $app, string $dir, array $composeFiles): bool
+    public function sync(array $app, string $dir, array $composeFiles, ?ComposeOverrides $overrides = null): bool
     {
+        $overrides ??= ComposeOverrides::forApp($app, $dir);
         $env = $this->envOf($app);
         if ($env === []) {
             $this->remove((string) ($app['name'] ?? ''));
-            $this->removeOverride($dir);
+            $this->removeOverride($dir, $overrides);
             return false;
         }
         $this->write((string) ($app['name'] ?? ''), $env);
-        $this->writeOverride($dir, $composeFiles, $env);
+        $this->writeOverride($dir, $composeFiles, $env, $overrides);
         return true;
     }
 
@@ -290,14 +288,10 @@ class EnvManager
      */
     private function serviceNames(string $dir, array $composeFiles): array
     {
-        $baseFile = null;
-        foreach ($composeFiles as $f) {
-            if (!str_starts_with($f, 'docker-compose.override')) {
-                $baseFile = $f;
-                break;
-            }
-        }
-        $baseFile = $baseFile ?? 'docker-compose.yml';
+        // Basename-aware (`mainFileFrom`) agar entri berprefiks `.rames/` pada
+        // app folder project tidak dianggap base compose.
+        $baseFile = ComposeSource::mainFileFrom($composeFiles);
+        $baseFile = $baseFile !== '' ? $baseFile : ComposeSource::MAIN_FILES[0];
 
         $path = $dir . '/' . $baseFile;
         if (!is_file($path)) {

@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace app\controller\app;
 
 use app\library\Billing\InsufficientCredits;
+use app\library\Deploy\AppDirectory;
+use app\library\Deploy\ComposeOverrides;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\ContainerNames;
 use app\library\Deploy\DeployWorkerLauncher;
@@ -71,7 +73,9 @@ class ComposeController extends AppArtifactControllerBase
             return $this->billingBlocked($request, $e);
         }
 
-        $dir = (string) config('deploy.apps_path') . '/' . $app['name'];
+        // Direktori kerja app: folder user untuk app folder project (berkas
+        // compose-nya milik user di sana), `apps_path/{name}` untuk app lain.
+        $dir = AppDirectory::of($app);
 
         // Server pemilik app (fail-fast: `server_id` menunjuk server yang hilang).
         try {
@@ -95,7 +99,9 @@ class ComposeController extends AppArtifactControllerBase
             $mainFile = ComposeSource::resolveMainFile($dir, $app);
 
             // 1) Validasi & rencana port DULU (belum ada file/state yang diubah).
-            ComposeSource::assertDeployable($content);
+            //    App folder project boleh memakai `build:` (image di-build
+            //    in-place dari konteks folder user); mode compose biasa tidak.
+            ComposeSource::assertDeployable($content, AppDirectory::isFolder($app));
             $range = config('deploy.port_range', ['start' => 30000, 'end' => 30999]);
             $services = ComposeSource::planHostPorts(
                 ComposeSource::parseContent($content),
@@ -128,18 +134,31 @@ class ComposeController extends AppArtifactControllerBase
                 array_map('strval', (array) $request->post('file_delete', [])),
                 static fn (string $f): bool => $f !== ''
             ));
-            $removed = ComposeSource::removeFiles($dir, $delete, $mainFile);
+            $removed = ComposeSource::removeFiles($dir, $this->deletableFiles($app, $delete, $mainFile), $mainFile);
 
-            // 3) Tulis ulang override port; override lain (network/env) tetap
-            //    di urutan belakang agar prioritas compose tidak berubah.
-            $composeFiles = [$mainFile];
+            // 3) Tulis ulang override port. Urutan final lewat `orderFiles()`:
+            //    base → override milik user (`docker-compose.override.yml` di
+            //    folder project) → override port Rames (reset lalu ports) →
+            //    override lain (network) → env **paling akhir**. Dengan begitu
+            //    `ports: !reset []` Rames tidak bisa dibatalkan berkas user.
+            $overrides = ComposeOverrides::forApp($app, $dir);
+            // Entri compose milik user + override generated lain (network/env)
+            // — didaftarkan sebelum override port yang ditulis `writeOverride()`.
+            $extras = $this->generatedExtras($app, $overrides);
+            $generated = [];
+            // `$app` membawa `origin`/`compose_dir`, sehingga override ditulis ke
+            // layout yang benar (`<folder>/.rames/` untuk app folder project).
             $this->writeOverride(
-                ['name' => $app['name']],
+                $app,
                 $services,
-                $composeFiles,
+                $generated,
                 ContainerNames::normalizePrefix($app['container_prefix'] ?? '')
             );
-            $composeFiles = array_values(array_unique(array_merge($composeFiles, $this->generatedExtras($app))));
+            $composeFiles = $this->orderComposeFiles(array_values(array_unique(array_merge(
+                [$mainFile],
+                $extras,
+                $generated
+            ))));
 
             // 4) Persist + spawn worker apply (up -d tanpa build + Nginx).
             $store->update($id, function (array &$s) use ($composeFiles, $primary, $primaryPort): void {
@@ -199,7 +218,7 @@ class ComposeController extends AppArtifactControllerBase
     {
         $id = (string) $app['id'];
         $name = (string) $app['name'];
-        $dir = (string) config('deploy.apps_path') . '/' . $name;
+        $dir = AppDirectory::of($app);
 
         try {
             $content = (string) $request->post('compose', '');
@@ -332,19 +351,69 @@ class ComposeController extends AppArtifactControllerBase
      *
      * @return array<int,string>
      */
-    private function generatedExtras(array $app): array
+    private function generatedExtras(array $app, ComposeOverrides $overrides): array
     {
+        // Entri yang ditulis ulang `writeOverride()` memakai nama lengkap layout
+        // app ini (`docker-compose.override*.yml` atau `.rames/...`) — jangan
+        // dibuang berdasarkan basename saja, karena
+        // `docker-compose.override.yml` milik **user** pada app folder project
+        // terdaftar sebagai file compose biasa dan harus tetap dipertahankan.
+        $rewritten = $overrides->names([
+            ComposeSource::RESET_OVERRIDE_FILE,
+            ComposeSource::PORTS_OVERRIDE_FILE,
+            ContainerNames::OVERRIDE_FILE,
+        ]);
+
         $keep = [];
         foreach ((array) ($app['compose_files'] ?? []) as $file) {
             $file = (string) $file;
-            if (!str_starts_with($file, ComposeSource::GENERATED_PREFIX)) {
+            $pos = strrpos(str_replace('\\', '/', $file), '/');
+            $base = $pos === false ? $file : substr($file, $pos + 1);
+            // Deteksi generated dengan **basename** agar entri `.rames/...`
+            // ikut dikenali; yang dikembalikan tetap path lengkapnya.
+            if (!str_starts_with($base, ComposeSource::GENERATED_PREFIX)) {
                 continue;
             }
-            if (in_array($file, [ComposeSource::RESET_OVERRIDE_FILE, ComposeSource::PORTS_OVERRIDE_FILE, ContainerNames::OVERRIDE_FILE], true)) {
+            if (in_array($file, $rewritten, true)) {
                 continue; // ditulis ulang oleh writeOverride()
             }
             $keep[] = $file;
         }
         return $keep;
+    }
+
+    /**
+     * Saring berkas yang boleh dihapus lewat editor compose.
+     *
+     * App folder project: **hanya** berkas compose yang terdaftar (bukan base,
+     * bukan override generated). Folder project adalah milik user — daftar
+     * rekursif memang tidak lagi ditampilkan (lihat `InfoController`), dan
+     * permintaan hapus berkas lain (mis. potongan source project) tidak boleh
+     * menembus batas itu walau diposting langsung. App lain: perilaku lama.
+     *
+     * @param array<int,string> $requested
+     * @return array<int,string>
+     */
+    private function deletableFiles(array $app, array $requested, string $mainFile): array
+    {
+        if (!AppDirectory::isFolder($app)) {
+            return $requested;
+        }
+
+        $allowed = [];
+        foreach ((array) ($app['compose_files'] ?? []) as $file) {
+            $file = (string) $file;
+            $pos = strrpos(str_replace('\\', '/', $file), '/');
+            $base = $pos === false ? $file : substr($file, $pos + 1);
+            if ($file === '' || $file === $mainFile || str_starts_with($base, ComposeSource::GENERATED_PREFIX)) {
+                continue;
+            }
+            $allowed[$file] = true;
+        }
+
+        return array_values(array_filter(
+            $requested,
+            static fn (string $f): bool => isset($allowed[$f])
+        ));
     }
 }

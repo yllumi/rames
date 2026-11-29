@@ -60,6 +60,15 @@ class DomainSettingsController extends AppControllerBase
         }
 
         $address = $this->serverAddressForApp($app, $resolver);
+
+        // Domain non-publik (mode development `ALLOW_LOCAL_DOMAINS`): DNS publik
+        // & SSL tidak relevan — jangan menyuruh user "aktifkan SSL-nya".
+        if (!SslIssuer::isPublicDomain($domain)) {
+            return 'Domain non-publik (' . $domain . '): arahkan resolver lokal/hosts ke '
+                . ($address !== '' ? $address : 'server ini')
+                . '. SSL/HTTPS tidak tersedia untuk domain non-publik — akses lewat HTTP.';
+        }
+
         if ($address === '') {
             return 'Jangan lupa arahkan DNS A/AAAA record ' . $domain
                 . ' ke IP server tempat app ini berjalan, lalu aktifkan SSL-nya.';

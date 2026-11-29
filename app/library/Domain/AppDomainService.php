@@ -84,8 +84,14 @@ final class AppDomainService
         if (!AppPorts::hasHostPort($app)) {
             throw new RuntimeException('App ini tidak mem-publish port host, jadi tidak ada yang bisa di-proxy ke domain. Tambahkan `ports:` pada compose app (tab Compose) lalu Deploy Ulang.');
         }
-        if (!SslIssuer::isPublicDomain($domain)) {
-            throw new RuntimeException('Custom domain harus FQDN publik yang valid (mis. example.org).');
+        // Domain non-publik (`.local`, `.test`, …) diterima **hanya** bila
+        // `ALLOW_LOCAL_DOMAINS` aktif (lingkungan development). SSL untuk domain
+        // seperti itu tetap ditolak jalur SSL (`SslIssuer::isPublicDomain()`).
+        if (!AppDomains::isValidFqdn($domain)) {
+            throw new RuntimeException(AppDomains::invalidDomainMessage(
+                (bool) config('deploy.allow_local_domains', false),
+                'Custom domain'
+            ));
         }
         if ($domain === $subdomain) {
             throw new RuntimeException('Custom domain tidak boleh sama dengan subdomain bawaan app.');

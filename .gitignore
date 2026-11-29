@@ -15,6 +15,11 @@ __pycache__/
 # runtime data dashboard deployer
 /apps
 /nginx-status
+# root folder project mode "Folder project" (/apps/create) — isi folder user
+# tidak di-commit; direktori (dan .gitkeep-nya) tetap ikut repo agar mount
+# default `${PWD}/.local-projects` di docker-compose.yml punya sumber bind.
+/.local-projects/*
+!/.local-projects/.gitkeep
 /database/*.json
 /database/*.bak
 /database/*.tmp

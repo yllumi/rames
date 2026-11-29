@@ -11,6 +11,9 @@ services:
     working_dir: "${PWD}"
     environment:
       APP_DOMAIN: "${APP_DOMAIN:-example.com}"
+      # Domain non-publik (.local/.test/...) sebagai custom domain app — khusus
+      # development. Default false; SSL tidak pernah tersedia untuk domain ini.
+      ALLOW_LOCAL_DOMAINS: "${ALLOW_LOCAL_DOMAINS:-false}"
       APP_PORT: "${APP_PORT:-8000}"
       SESSION_SECRET: "${SESSION_SECRET:-change-me}"
       PORT_RANGE_START: "${PORT_RANGE_START:-30000}"
@@ -81,6 +84,13 @@ services:
       AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
       AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
       AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-}"
+      # Mode "Folder project" (/apps/create): allowlist root folder project yang
+      # boleh dideploy in-place. Kosong ⇒ tab tidak tampil. Root WAJIB di-mount
+      # path-identik (lihat volumes) — path yang tidak terlihat container
+      # dianggap tidak ada (tanpa fallback).
+      LOCAL_PROJECTS_ROOT: "${LOCAL_PROJECTS_ROOT:-}"
+      LOCAL_PROJECTS_ROOTS: "${LOCAL_PROJECTS_ROOTS:-}"
+      LOCAL_PROJECT_MAX_ENTRIES: "${LOCAL_PROJECT_MAX_ENTRIES:-300}"
     volumes:
       # Penting: kode di-mount di path yang SAMA dengan host (${PWD}). Karena
       # docker compose dijalankan DI DALAM container namun daemon-nya di host,
@@ -88,6 +98,15 @@ services:
       # ke path yang valid di HOST. Jika dimount di /app, path bind jadi
       # "/app/apps/..." yang tidak dikenal daemon host.
       - "${PWD}:${PWD}"
+      # Root folder project untuk mode "Folder project" di /apps/create. Di-mount
+      # path-identik (source == target): docker compose dijalankan DI DALAM
+      # container sedangkan daemon-nya di host, sehingga poin mount (dan bind
+      # `build:`/`volumes:` di compose milik folder project) WAJIB memakai path
+      # yang SAMA dengan host. Default: {proyek}/.local-projects (sudah di dalam
+      # bind ${PWD} di atas, jadi tidak butuh mount manual).
+      # Banyak root (LOCAL_PROJECTS_ROOTS): tambahkan SATU baris mount
+      # path-identik per root, mis. - "/srv/projects:/srv/projects".
+      - "${LOCAL_PROJECTS_ROOT:-${PWD}/.local-projects}:${LOCAL_PROJECTS_ROOT:-${PWD}/.local-projects}"
       # Berkas DB SQLite dashboard + snapshot backup-nya, DI LUAR bind ${PWD}:${PWD}
       # agar tidak hilang saat `git clean` / update dashboard, dan tidak tumpang
       # tindih dengan database/keys|env|restic (yang tetap berada di repo).

@@ -391,8 +391,16 @@ class LocalDeployer implements DeployerInterface
         // (override env yang baru ditulis wajib ikut ke `up`).
         $files = $this->syncManagedOverrides($app, $dir, $files);
 
-        $logger('build', 'Menciptakan ulang container dari image yang ada (tanpa build) ...');
-        $this->upCompose($project, $app, $dir, $files, false, $logger);
+        // App folder project punya build context (folder user) → `up` wajib
+        // membangun. App mode compose lain tetap tanpa build (image prebuilt).
+        $build = AppDirectory::isFolder($app);
+        $logger(
+            'build',
+            $build
+                ? 'Membangun & menciptakan ulang container dari folder project ...'
+                : 'Menciptakan ulang container dari image yang ada (tanpa build) ...'
+        );
+        $this->upCompose($project, $app, $dir, $files, $build, $logger);
 
         $app['containers'] = $this->getContainers($project);
         $this->writeNginxConfigStep($app, $logger);
@@ -452,7 +460,7 @@ class LocalDeployer implements DeployerInterface
         $dir = $this->appDir($app);
         $files = $this->resolveComposeFiles($app, $dir);
 
-        ResourceLimits::sync($app, $dir, $files);
+        ResourceLimits::sync($app, $dir, $files, ComposeOverrides::forApp($app, $dir));
         $files = $this->resolveComposeFiles($app, $dir);
 
         $logger('build', 'Menciptakan ulang container dengan batas CPU/memori baru ...');
@@ -590,7 +598,7 @@ class LocalDeployer implements DeployerInterface
     {
         $files = $app['compose_files'] ?? ['docker-compose.yml'];
         if (is_dir($dir)) {
-            $this->repairStaleOverrides($dir, $files);
+            $this->repairStaleOverrides($dir, $files, ComposeOverrides::forApp($app, $dir));
         }
         return ComposeSource::filterMissingGenerated($dir, $files);
     }
@@ -709,12 +717,17 @@ class LocalDeployer implements DeployerInterface
      */
     private function syncManagedOverrides(array $app, string $dir, array $files): array
     {
+        // Layout berkas override: app folder project menulis ke `<folder>/.rames/`
+        // (folder user tidak boleh dikotori berkas baru di root-nya), app lain
+        // tetap di direktori app seperti sebelumnya.
+        $overrides = ComposeOverrides::forApp($app, $dir);
+
         // Sinkronkan managed env file + override env + external networks
         // (idempoten, aman bila kosong)
-        $this->env->sync($app, $dir, $files);
-        $this->network->sync($app, $dir, $files);
-        ContainerNames::sync($app, $dir, $files);
-        ResourceLimits::sync($app, $dir, $files);
+        $this->env->sync($app, $dir, $files, $overrides);
+        $this->network->sync($app, $dir, $files, $overrides);
+        ContainerNames::sync($app, $dir, $files, $overrides);
+        ResourceLimits::sync($app, $dir, $files, $overrides);
 
         return $this->resolveComposeFiles($app, $dir);
     }
@@ -729,14 +742,28 @@ class LocalDeployer implements DeployerInterface
      * Hanya menyaring isi file (service tak valid dibuang); file TIDAK pernah
      * dihapus sehingga daftar compose_files tetap valid.
      *
+     * **Hanya berkas milik layout override Rames** (`$overrides->owns()`).
+     * App folder project mendaftarkan `docker-compose.override.yml` milik user
+     * sebagai file compose; namanya sama dengan berkas reset dashboard, jadi
+     * tanpa filter kepemilikan berkas itu akan DITULIS ULANG di sini (berkas
+     * user tidak boleh disentuh — plan folder-project).
+     *
      * @param array<int,string> $files
      */
-    private function repairStaleOverrides(string $dir, array $files): void
+    private function repairStaleOverrides(string $dir, array $files, ComposeOverrides $overrides): void
     {
-        // base compose = file pertama yang bukan override (mis. docker-compose.yml)
+        // `.rames` symlink (atau hilang) ⇒ tidak ada berkas Rames yang boleh
+        // disentuh; jangan pernah menulis menembus symlink.
+        if ($overrides->prefix() !== '' && $overrides->existingOutDir() === '') {
+            return;
+        }
+
+        // base compose = file pertama yang bukan override (mis. docker-compose.yml).
+        // Bandingkan **basename** agar entri berprefiks `.rames/` (app folder
+        // project) juga dikenali sebagai override generated.
         $baseFile = null;
         foreach ($files as $f) {
-            if (!str_starts_with($f, 'docker-compose.override')) {
+            if (!str_starts_with(self::basename((string) $f), ComposeSource::GENERATED_PREFIX)) {
                 $baseFile = $f;
                 break;
             }
@@ -755,7 +782,9 @@ class LocalDeployer implements DeployerInterface
         }
 
         foreach ($files as $f) {
-            if (!str_starts_with($f, 'docker-compose.override')) {
+            // Berkas user (mis. `docker-compose.override.yml` milik folder
+            // project) tidak pernah ditulis Rames.
+            if (!$overrides->owns((string) $f)) {
                 continue;
             }
             $path = $dir . '/' . $f;
@@ -809,8 +838,9 @@ class LocalDeployer implements DeployerInterface
         // atau `RUN --network=host`) tanpa entitlement eksplisit — Compose tidak
         // punya flag `--allow`, jadi entitlement ditulis ke override generated
         // tepat sebelum build. Legacy builder dulu mengizinkannya diam-diam.
-        if ($build && BuildEntitlements::sync($dir, $files)) {
-            $files = BuildEntitlements::withOverride($files);
+        $overrides = ComposeOverrides::forApp($app, $dir);
+        if ($build && BuildEntitlements::sync($dir, $files, $overrides)) {
+            $files = BuildEntitlements::withOverride($files, $overrides);
         }
 
         foreach ($binds['created'] as $path) {
@@ -1307,9 +1337,14 @@ class LocalDeployer implements DeployerInterface
         return $app;
     }
 
+    /**
+     * Direktori kerja app — lewat {@see AppDirectory} agar app mode folder
+     * project memakai folder milik user (deploy in-place), sedangkan app lain
+     * tetap `apps_path/{name}` (perilaku lama).
+     */
     private function appDir(array $app): string
     {
-        return $this->appsPath . '/' . $app['name'];
+        return AppDirectory::of($app, $this->appsPath);
     }
 
     /**
@@ -1363,5 +1398,16 @@ class LocalDeployer implements DeployerInterface
     private function primaryHostPort(array $app): int
     {
         return AppPorts::primaryHostPort($app);
+    }
+
+    /**
+     * Basename path gaya compose (pemisah selalu `/`).
+     */
+    private static function basename(string $name): string
+    {
+        $name = str_replace('\\', '/', $name);
+        $pos = strrpos($name, '/');
+
+        return $pos === false ? $name : substr($name, $pos + 1);
     }
 }

@@ -8,6 +8,8 @@ use app\library\Billing\InsufficientCredits;
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\AppBuildBlocked;
 use app\library\Deploy\AppBuildService;
+use app\library\Deploy\AppDirectory;
+use app\library\Deploy\ComposeOverrides;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\DeployCanceller;
 use app\library\Deploy\DeployerFactory;
@@ -350,6 +352,32 @@ class DeploymentController extends AppControllerBase
             return redirect('/apps');
         }
 
+        // App **folder project** = project compose milik user yang dideploy
+        // in-place di foldernya sendiri. "Hapus" berarti MELEPAS record dari
+        // dashboard saja: config Nginx app, managed env, dan berkas override
+        // generated Rames (`<folder>/.rames/`) dibuang; folder project &
+        // container TIDAK dihentikan/dihapus (tanpa teardown, tanpa cleanupDir,
+        // tanpa volume). Folder user tidak pernah dihapus siapa pun dari sini.
+        if (AppDirectory::isFolder($app)) {
+            try {
+                $server = (new ServerResolver())->findForApp($app);
+                if ($server !== null) {
+                    // Buang vhost app bila pernah dibuat lewat domain/SSL.
+                    DeployerFactory::createFor($server)->removeNginxConfig($app);
+                }
+                (new EnvManager())->remove((string) $app['name']);
+
+                $this->removeFolderGeneratedOverrides(AppDirectory::of($app));
+
+                $store->delete($id);
+                flash_set('success', 'App "' . $app['name'] . '" dilepas dari dashboard. Container & folder project TIDAK dihentikan/dihapus — project compose tetap berjalan di folder itu dan bisa dikelola manual atau didaftarkan lagi.');
+            } catch (\Throwable $e) {
+                flash_set('error', 'Gagal menghapus: ' . $this->appErrorText($app, $e));
+            }
+
+            return redirect('/apps');
+        }
+
         // mode: preserve (default, aman — volume tercentang dipertahankan) atau
         // purge (hapus total termasuk semua volume).
         $mode = (string) $request->post('mode', 'preserve');
@@ -408,5 +436,44 @@ class DeploymentController extends AppControllerBase
             flash_set('error', 'Gagal menghapus: ' . $this->appErrorText($app, $e));
         }
         return redirect('/apps');
+    }
+
+    /**
+     * Buang berkas override **generated milik Rames** pada app folder project.
+     *
+     * Ruang tulis Rames untuk app folder terbatas pada subdirektori override
+     * (`<folder>/.rames/`, lihat {@see ComposeOverrides::forFolder()}); direktori
+     * itu dibersihkan isinya lalu dibuang bila kosong. Folder project milik user
+     * (termasuk berkas compose & data app) **tidak pernah** disentuh dari sini —
+     * delete app folder = lepas record, bukan hapus project.
+     */
+    private function removeFolderGeneratedOverrides(string $appDir): void
+    {
+        // `existingOutDir()` = `.rames/` yang benar-benar ada & aman: tidak
+        // pernah membuat direktori baru, menolak `.rames` yang symlink atau
+        // menembus keluar folder project (symlink bisa menunjuk `/etc`).
+        $outDir = ComposeOverrides::forFolder($appDir)->existingOutDir();
+        if ($outDir === '') {
+            return;
+        }
+
+        $entries = @scandir($outDir);
+        if (is_array($entries)) {
+            foreach ($entries as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                // Hanya berkas override generated milik Rames — berkas lain di
+                // `.rames/` (bila user menyimpannya sendiri) tidak dihapus.
+                if (!str_starts_with($entry, ComposeSource::GENERATED_PREFIX)) {
+                    continue;
+                }
+                $path = $outDir . '/' . $entry;
+                if (is_file($path) || is_link($path)) {
+                    @unlink($path);
+                }
+            }
+        }
+        @rmdir($outDir);
     }
 }

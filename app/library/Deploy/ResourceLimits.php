@@ -390,17 +390,19 @@ final class ResourceLimits
      * Sengaja **tanpa** Engine/Deployer/flash/redirect agar bisa diuji murni;
      * pemanggil (controller) yang bertanggung jawab recreate container.
      *
-     * @param array<string,mixed> $app    entri app dari store (butuh `id` & `compose_files`)
-     * @param array<string,mixed> $posted input mentah form `limits`
+     * @param array<string,mixed>  $app       entri app dari store (butuh `id` & `compose_files`)
+     * @param array<string,mixed>  $posted    input mentah form `limits`
+     * @param ComposeOverrides|null $overrides layout berkas override (null = sesuai record app)
      * @return array{limits:array<string,array{cpus:?float,memory_mb:?int}>,app:array}
      */
-    public static function persist(AppStore $store, array $app, string $dir, array $posted): array
+    public static function persist(AppStore $store, array $app, string $dir, array $posted, ?ComposeOverrides $overrides = null): array
     {
         $id = (string) ($app['id'] ?? '');
         if ($id === '') {
             throw new RuntimeException('App tanpa id tidak bisa menyimpan batas CPU/memori.');
         }
 
+        $overrides ??= ComposeOverrides::forApp($app, $dir);
         $composeFiles = (array) ($app['compose_files'] ?? ['docker-compose.yml']);
 
         // Validasi nilai SELALU lebih dulu (juga saat mengosongkan): input berisi
@@ -417,16 +419,16 @@ final class ResourceLimits
         }
 
         // Tulis/hapus file lebih dulu — gagal ⇒ apps.json tidak berubah.
-        self::writeOverride($dir, $composeFiles, $limits);
+        self::writeOverride($dir, $composeFiles, $limits, $overrides);
 
-        $store->update($id, function (array &$s) use ($limits, $composeFiles): void {
+        $store->update($id, function (array &$s) use ($limits, $composeFiles, $overrides): void {
             $s['limits'] = $limits !== [] ? $limits : null;
             $files = array_values(array_filter(
                 $composeFiles,
-                static fn (string $f): bool => $f !== self::OVERRIDE_FILE
+                static fn (string $f): bool => $f !== $overrides->name(self::OVERRIDE_FILE)
             ));
             if ($limits !== []) {
-                $files[] = self::OVERRIDE_FILE;
+                $files[] = $overrides->name(self::OVERRIDE_FILE);
             }
             $s['compose_files'] = ComposeSource::orderFiles($files);
         });
@@ -448,13 +450,15 @@ final class ResourceLimits
      * ditolak. Tanpa batas aktif ⇒ `limits = null` dan entri override limits
      * dibuang dari `compose_files` — tidak perlu mem-parse base compose.
      *
-     * @param array<string,mixed> $app
-     * @param array<string,mixed> $posted input mentah form `limits`
-     * @param array<int,string>   $services nama service dari base compose agent
+     * @param array<string,mixed>  $app
+     * @param array<string,mixed>  $posted    input mentah form `limits`
+     * @param array<int,string>    $services  nama service dari base compose agent
+     * @param ComposeOverrides|null $overrides layout berkas override (null = sesuai record app)
      * @return array{limits:array<string,array{cpus:?float,memory_mb:?int}>,app:array}
      */
-    public static function persistMetadata(AppStore $store, array $app, array $posted, array $services): array
+    public static function persistMetadata(AppStore $store, array $app, array $posted, array $services, ?ComposeOverrides $overrides = null): array
     {
+        $overrides ??= ComposeOverrides::forApp($app, (string) ($app['compose_dir'] ?? ''));
         $id = (string) ($app['id'] ?? '');
         if ($id === '') {
             throw new RuntimeException('App tanpa id tidak bisa menyimpan batas CPU/memori.');
@@ -464,14 +468,14 @@ final class ResourceLimits
         $normalized = self::normalize($posted);
         $limits = self::isActive($normalized) ? self::fromInput($posted, $services) : [];
 
-        $store->update($id, function (array &$s) use ($limits, $app): void {
+        $store->update($id, function (array &$s) use ($limits, $app, $overrides): void {
             $s['limits'] = $limits !== [] ? $limits : null;
             $files = array_values(array_filter(
                 array_map('strval', (array) ($s['compose_files'] ?? $app['compose_files'] ?? ['docker-compose.yml'])),
-                static fn (string $f): bool => $f !== self::OVERRIDE_FILE
+                static fn (string $f): bool => $f !== $overrides->name(self::OVERRIDE_FILE)
             ));
             if ($limits !== []) {
-                $files[] = self::OVERRIDE_FILE;
+                $files[] = $overrides->name(self::OVERRIDE_FILE);
             }
             $s['compose_files'] = ComposeSource::orderFiles($files);
         });
@@ -543,10 +547,13 @@ final class ResourceLimits
      *
      * @param array<int,string>                                $composeFiles
      * @param array<string,array{cpus:?float,memory_mb:?int}>  $limits
+     * @param ComposeOverrides|null                            $overrides layout berkas override
+     *                                                                   (null = managed di direktori app)
      * @return bool true bila file override ditulis
      */
-    public static function writeOverride(string $dir, array $composeFiles, array $limits): bool
+    public static function writeOverride(string $dir, array $composeFiles, array $limits, ?ComposeOverrides $overrides = null): bool
     {
+        $overrides ??= ComposeOverrides::managed(rtrim($dir, '/'));
         $normalized = self::normalize($limits);
 
         // Tidak ada yang perlu ditulis → hapus file & keluar lebih awal.
@@ -559,7 +566,7 @@ final class ResourceLimits
             }
         }
         if ($active === []) {
-            self::removeOverride($dir);
+            $overrides->remove(self::OVERRIDE_FILE);
             return false;
         }
 
@@ -602,7 +609,7 @@ final class ResourceLimits
         }
 
         if ($data['services'] === []) {
-            self::removeOverride($dir);
+            $overrides->remove(self::OVERRIDE_FILE);
             return false;
         }
 
@@ -626,21 +633,17 @@ final class ResourceLimits
         }
 
         $yaml = Yaml::dump($data, 4, 2);
-        if (@file_put_contents($dir . '/' . self::OVERRIDE_FILE, $yaml, LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . self::OVERRIDE_FILE . '.');
-        }
+        $overrides->write(self::OVERRIDE_FILE, $yaml);
+
         return true;
     }
 
     /**
      * Hapus override batas CPU/memori (saat batas dikosongkan / app dihapus).
      */
-    public static function removeOverride(string $dir): void
+    public static function removeOverride(string $dir, ?ComposeOverrides $overrides = null): void
     {
-        $path = $dir . '/' . self::OVERRIDE_FILE;
-        if (is_file($path)) {
-            @unlink($path);
-        }
+        ($overrides ?? ComposeOverrides::managed(rtrim($dir, '/')))->remove(self::OVERRIDE_FILE);
     }
 
     /**
@@ -655,20 +658,22 @@ final class ResourceLimits
      * lama tetap berlaku pada setiap `up` setelah `limits` dikosongkan di
      * apps.json.
      *
-     * @param array<int,string> $composeFiles
+     * @param array<int,string>    $composeFiles
+     * @param ComposeOverrides|null $overrides layout berkas override (null = sesuai record app)
      * @return bool true bila override aktif (file ditulis)
      */
-    public static function sync(array $app, string $dir, array $composeFiles): bool
+    public static function sync(array $app, string $dir, array $composeFiles, ?ComposeOverrides $overrides = null): bool
     {
+        $overrides ??= ComposeOverrides::forApp($app, $dir);
         $limits = self::of($app);
         if (!self::isActive($limits)) {
             // File di disk wajib selalu cerminan apps.json → buang override basi
             // (idempoten: tanpa file = no-op, tanpa error).
-            self::removeOverride($dir);
+            $overrides->remove(self::OVERRIDE_FILE);
             return false;
         }
 
-        return self::writeOverride($dir, $composeFiles, $limits);
+        return self::writeOverride($dir, $composeFiles, $limits, $overrides);
     }
 
     // ==================================================================
@@ -787,6 +792,17 @@ final class ResourceLimits
     /**
      * @return array<string,mixed> data base compose
      */
+    /**
+     * Basename path gaya compose (pemisah selalu `/`).
+     */
+    private static function basename(string $name): string
+    {
+        $name = str_replace('\\', '/', $name);
+        $pos = strrpos($name, '/');
+
+        return $pos === false ? $name : substr($name, $pos + 1);
+    }
+
     private static function parseBase(string $dir, array $composeFiles): array
     {
         $base = ComposeSource::mainFileFrom($composeFiles);

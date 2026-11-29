@@ -468,6 +468,10 @@ token admin global — dokumentasi `/api-docs` wajib login.
 | `DB_IMPORT_LEGACY_JSON` | `true` | Impor **sekali** `database/*.json` lama ke SQLite saat koneksi pertama |
 | `DNS_1` / `DNS_2` | `8.8.8.8` / `1.1.1.1` | DNS untuk container (diperlukan jika resolv.conf host bermasalah) |
 | `ADMIN_EMAIL` | — | Email untuk SSL Let's Encrypt (wajib saat mengaktifkan SSL). Untuk app di **server agent**, nilai ini dibaca dari `secrets/agent.env` **server itu** (bukan `.env` dashboard) — lihat [Menambah server kedua](#menambah-server-kedua) |
+| `LOCAL_PROJECTS_ROOT` | (kosong) | Satu root folder project yang boleh didaftarkan lewat mode **Folder project** di `/apps/create` (SPECS §7.2d). Wajib path **absolut** dan **di-mount path-identik** ke container dashboard. Kosong **dan** `LOCAL_PROJECTS_ROOTS` juga kosong ⇒ tab tersembunyi. Default compose: `${PWD}/.local-projects` (gitignored, `.gitkeep`) |
+| `LOCAL_PROJECTS_ROOTS` | (kosong) | Beberapa root sekaligus, dipisah `:` atau `,`. Bila diisi **menggantikan** `LOCAL_PROJECTS_ROOT`. Tiap root butuh satu baris mount path-identik sendiri di `docker-compose.yml` (mis. `- "/srv/arsip:/srv/arsip"`) |
+| `LOCAL_PROJECT_MAX_ENTRIES` | `300` | Batas jumlah entri folder per direktori pada modal browse (`GET /api/local-projects`); lebih dari itu `truncated: true` |
+| `ALLOW_LOCAL_DOMAINS` | `false` | DEVELOPMENT: izinkan **domain non-publik** (`.local`, `.test`, `.internal`, `.lan`, `.home`, `.example`, `.invalid`, `.localhost`) sebagai custom domain utama & domain tambahan app — mis. `demo.dockerdeploy.local` (SPECS §7.3). Default `false` (hanya FQDN publik). SSL/HTTPS **tidak** tersedia untuk domain non-publik; validator tetap menolak wildcard/skema/path/IP. Perlu recreate container (env compose) |
 | `SSL_CHALLENGE` | `http` | Mode challenge: `http` (webroot) atau `dns-cloudflare` |
 | `SSL_CA_SERVER` | `production` | CA Let's Encrypt: `production` / `staging` (staging untuk uji) |
 | `SSL_WEBROOT` | `{proyek}/webroot` | Webroot HTTP-01 challenge — harus traversable/terbaca user nginx host **dan** berada di path yang di-mount ke container (lihat `docs/ARCHITECTURE.md` §8 GOTCHA no. 28) |
@@ -530,6 +534,22 @@ token admin global — dokumentasi `/api-docs` wajib login.
 | `PROVISION_AUTO_REGISTER` | `true` | Daftarkan server otomatis setelah playbook `provision-agent` sukses (verifikasi `GET /version` tetap wajib) |
 | `PROVISION_KNOWN_HOSTS` | `{proyek}/database/keys/known_hosts` | `known_hosts` untuk SSH provisioning (default sama dengan `GIT_KNOWN_HOSTS`; dipisah bila ingin isolasi alur) |
 
+**Mengaktifkan mode "Folder project"** (SPECS §7.2d, ARCHITECTURE §5.46). Default aman: root `{proyek}/.local-projects` sudah di-mount otomatis oleh `docker-compose.yml`, jadi cukup taruh folder project di sana. Untuk root lain, mount **path-identik** (source == target) — daemon Docker ada di host sementara `docker compose` dijalankan di container:
+
+```yaml
+    volumes:
+      - "${PWD}:${PWD}"
+      # satu baris per root; path kiri == kanan
+      - "/srv/projects:/srv/projects"
+```
+
+```bash
+# .env
+LOCAL_PROJECTS_ROOTS=/srv/projects:/srv/arsip   # atau LOCAL_PROJECTS_ROOT=/srv/projects
+```
+
+Lalu **recreate** container dashboard (`docker compose up -d`; env dibaca saat container dibuat). Tab **Folder project** muncul di `/apps/create` hanya untuk admin dan hanya bila allowlist berisi minimal satu direktori yang benar-benar ada. Folder project wajib dapat ditulis dashboard (Rames menulis override ke `<folder>/.rames/`) dan berisi compose di **root** folder. **GOTCHA**: folder di luar mount **tidak terlihat** (tanpa fallback), dan `.rames/` berada di build context project — tambahkan `.rames/` ke `.dockerignore` project user bila build membaca context itu.
+
 ## Struktur Direktori (Ringkas)
 
 ```
@@ -558,7 +578,9 @@ app/
 │   │                            #   AgentJobStore, NonceStore, AgentAppProjection, AgentArtifactPackager,
 │   │                            #   AgentArtifactMaterializer
 │   ├── Deploy/                  # DeployerInterface, LocalDeployer, AgentDeployer, DeployerFactory,
-│   │                            #   ServerResolver, DeployWorkerLauncher, PortOverrides
+│   │                            #   ServerResolver, DeployWorkerLauncher, PortOverrides,
+│   │                            #   AppDirectory (direktori app), ComposeOverrides (layout `.rames/`),
+│   │                            #   LocalProjectFolder (allowlist mode folder project)
 │   ├── Docker/                  # ComposeParser, DockerClient, DockerComposeRunner, PortManager, AppContainers
 │   ├── Errors/                  # Rekam Error: ErrorStore, ErrorReporter, ErrorRedactor,
 │   │                            #   ErrorRateLimiter, ErrorInput, ErrorFingerprint, ErrorQuery
@@ -588,6 +610,7 @@ database/                        # berkas JSON warisan (diimpor sekali) + keys/e
                                  #   DB SQLite: named volume `rames` → /var/lib/rames/rames.sqlite (§8i)
                                  #   branding/ = berkas logo brand kustom (fallback dev; gitignored, §7.16)
 apps/                           # hasil clone tiap app (gitignored)
+.local-projects/                # root default mode "Folder project" (gitignored; `.gitkeep` dipertahankan)
 agent/                           # paket server agent: install.sh + README.md (multi-server)
 docker-compose.agent.yml         # compose server agent (project rames-agent, TLS di :8443)
 nginx-status/                    # status reload nginx (gitignored)
@@ -604,6 +627,8 @@ runtime/                         # state runtime (gitignored): logs/, db-backup/
 4. Submit → tulis `docker-compose.override.yml` + `docker-compose.override.ports.yml` → simpan app (status `deploying`) → spawn worker background.
 5. Worker: `docker compose up -d --build` → kumpulkan info container → generate config Nginx → status `running`.
 6. Config Nginx ditulis & nginx host di-reload otomatis oleh dashboard.
+
+> Alur di atas adalah mode clone repo Git. Mode lain di `/apps/create`: **Template**, **Compose (paste/upload)**, dan **Folder project** (deploy in-place folder host; admin-only, butuh `LOCAL_PROJECTS_*`, tanpa rollback) — lihat SPECS §7.2a–§7.2d.
 
 ## Keamanan
 

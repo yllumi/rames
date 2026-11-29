@@ -107,13 +107,15 @@ final class PortOverrides
      * (service + container + protokol yang sama) dibuang — entri pertama yang
      * menang. Base yang gagal di-parse diabaikan (bukan kegagalan fatal).
      *
-     * @param array<string,mixed> $app
-     * @param string              $dir          direktori app ('' = tanpa filesystem)
-     * @param array<int,string>   $composeFiles daftar compose_files app (opsional;
-     *                                          menentukan nama base yang dibaca)
+     * @param array<string,mixed>    $app
+     * @param string                 $dir          direktori app ('' = tanpa filesystem)
+     * @param array<int,string>      $composeFiles daftar compose_files app (opsional;
+     *                                             menentukan nama base yang dibaca)
+     * @param ComposeOverrides|null  $overrides    layout berkas override app (null =
+     *                                             layout sesuai record app)
      * @return array<int,array{service:string,container:int,host:?int,protocol:string,raw:?string,editable:bool}>
      */
-    public static function rows(array $app, string $dir = '', array $composeFiles = []): array
+    public static function rows(array $app, string $dir = '', array $composeFiles = [], ?ComposeOverrides $overrides = null): array
     {
         $metadata = self::rowsFromMetadata($app);
         if ($metadata !== []) {
@@ -124,7 +126,8 @@ final class PortOverrides
             return [];
         }
 
-        $override = rtrim($dir, '/') . '/' . ComposeSource::PORTS_OVERRIDE_FILE;
+        $overrides ??= ComposeOverrides::forApp($app, $dir);
+        $override = rtrim($dir, '/') . '/' . $overrides->name(ComposeSource::PORTS_OVERRIDE_FILE);
         if (is_file($override)) {
             $parsed = self::parseFile($override);
             if ($parsed !== []) {
@@ -283,19 +286,18 @@ final class PortOverrides
      * yang file-nya tidak ada.
      *
      * @param array<int,array{service:string,container:int,host:?int,protocol:string,raw:?string,editable:bool}> $rows
+     * @param ComposeOverrides|null $overrides layout berkas override (null = managed
+     *                                         di direktori app)
      * @return bool true = berkas ditulis
      * @throws RuntimeException berkas gagal ditulis
      */
-    public static function write(string $dir, array $rows): bool
+    public static function write(string $dir, array $rows, ?ComposeOverrides $overrides = null): bool
     {
-        $dir = rtrim($dir, '/');
+        $overrides ??= ComposeOverrides::managed(rtrim($dir, '/'));
 
         if ($rows === []) {
             foreach (self::OVERRIDE_FILES as $name) {
-                $path = $dir . '/' . $name;
-                if (is_file($path)) {
-                    @unlink($path);
-                }
+                $overrides->remove($name);
             }
             return false;
         }
@@ -306,10 +308,8 @@ final class PortOverrides
             ComposeSource::PORTS_OVERRIDE_FILE => $yaml['ports'],
         ];
 
-        foreach ($rendered as $name => $yaml) {
-            if (file_put_contents($dir . '/' . $name, $yaml, LOCK_EX) === false) {
-                throw new RuntimeException('Gagal menulis ' . $name . '.');
-            }
+        foreach ($rendered as $name => $content) {
+            $overrides->write($name, $content);
         }
 
         return true;
@@ -483,25 +483,29 @@ final class PortOverrides
      * @param array<string,mixed>     $app
      * @param array<int|string,mixed> $posted
      * @param array<int,int|string>   $usedPorts tidak dipakai (host port tidak berubah)
+     * @param ComposeOverrides|null   $overrides layout berkas override app (null =
+     *                                           layout sesuai record app: `.rames/`
+     *                                           untuk app folder project)
      * @return array{rows:array<int,array{service:string,container:int,host:?int,protocol:string,raw:?string,editable:bool}>,app:array<string,mixed>}
      * @throws RuntimeException rencana tidak sah atau berkas gagal ditulis
      */
-    public static function persist(AppStore $store, array $app, string $dir, array $posted, array $usedPorts): array
+    public static function persist(AppStore $store, array $app, string $dir, array $posted, array $usedPorts, ?ComposeOverrides $overrides = null): array
     {
         $id = self::appId($app);
         $proxiedHost = self::proxiedHostPort($app);
         $primaryService = (string) ($app['primary_service'] ?? '');
+        $overrides ??= ComposeOverrides::forApp($app, $dir);
 
         $plan = self::plan(
-            self::rows($app, $dir, (array) ($app['compose_files'] ?? [])),
+            self::rows($app, $dir, (array) ($app['compose_files'] ?? []), $overrides),
             $posted,
             $usedPorts
         );
-        $written = self::write($dir, $plan);
+        $written = self::write($dir, $plan, $overrides);
 
-        $files = self::withoutOverrideEntries((array) ($app['compose_files'] ?? []));
+        $files = self::withoutOverrideEntries((array) ($app['compose_files'] ?? []), $overrides);
         if ($written) {
-            $files = array_merge($files, self::OVERRIDE_FILES);
+            $files = array_merge($files, $overrides->names(self::OVERRIDE_FILES));
         }
         $files = ComposeSource::orderFiles($files);
 
@@ -533,11 +537,14 @@ final class PortOverrides
      * @param array<int|string,mixed> $posted
      * @param array<int,array{service:string,container:int,host:?int,protocol:string,raw:?string,editable:bool}> $rows
      * @param array<int,int|string>   $usedPorts tidak dipakai (host port tidak berubah)
+     * @param ComposeOverrides|null   $overrides layout berkas override app (null =
+     *                                           layout sesuai record app)
      * @return array{rows:array<int,array{service:string,container:int,host:?int,protocol:string,raw:?string,editable:bool}>,app:array<string,mixed>}
      * @throws RuntimeException rencana tidak sah
      */
-    public static function persistMetadata(AppStore $store, array $app, array $posted, array $rows, array $usedPorts): array
+    public static function persistMetadata(AppStore $store, array $app, array $posted, array $rows, array $usedPorts, ?ComposeOverrides $overrides = null): array
     {
+        $overrides ??= ComposeOverrides::forApp($app, (string) ($app['compose_dir'] ?? ''));
         $id = self::appId($app);
         $proxiedHost = self::proxiedHostPort($app);
         $primaryService = (string) ($app['primary_service'] ?? '');
@@ -560,9 +567,9 @@ final class PortOverrides
             $metadata[] = $entry;
         }
 
-        $files = self::withoutOverrideEntries((array) ($app['compose_files'] ?? []));
+        $files = self::withoutOverrideEntries((array) ($app['compose_files'] ?? []), $overrides);
         if ($metadata !== []) {
-            $files = array_merge($files, self::OVERRIDE_FILES);
+            $files = array_merge($files, $overrides->names(self::OVERRIDE_FILES));
         }
         $files = ComposeSource::orderFiles($files);
 
@@ -942,24 +949,40 @@ final class PortOverrides
     }
 
     /**
-     * Buang entri override port dari daftar compose_files (urutan entri lain
-     * dipertahankan) — dasar penyusunan ulang urutan kanonik.
+     * Buang entri override port **milik layout ini** dari daftar compose_files
+     * (urutan entri lain dipertahankan) — dasar penyusunan ulang urutan kanonik.
+     *
+     * Perbandingan memakai nama lengkap dari layout (`$overrides->name()`), bukan
+     * basename: app folder project bisa ikut memuat `docker-compose.override.yml`
+     * milik user sebagai base compose, dan entri itu TIDAK boleh dibuang.
      *
      * @param array<int,mixed> $files
      * @return array<int,string>
      */
-    private static function withoutOverrideEntries(array $files): array
+    private static function withoutOverrideEntries(array $files, ComposeOverrides $overrides): array
     {
+        $own = $overrides->names(self::OVERRIDE_FILES);
         $kept = [];
         foreach ($files as $file) {
             $name = (string) $file;
-            if ($name === '' || in_array($name, self::OVERRIDE_FILES, true)) {
+            if ($name === '' || in_array($name, $own, true)) {
                 continue;
             }
             $kept[] = $name;
         }
 
         return $kept;
+    }
+
+    /**
+     * Basename path gaya compose (pemisah selalu `/`).
+     */
+    private static function basename(string $name): string
+    {
+        $name = str_replace('\\', '/', $name);
+        $pos = strrpos($name, '/');
+
+        return $pos === false ? $name : substr($name, $pos + 1);
     }
 
     /**

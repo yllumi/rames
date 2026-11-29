@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace app\controller\app;
 
 use app\library\Billing\InsufficientCredits;
+use app\library\Deploy\AppDirectory;
+use app\library\Deploy\ComposeOverrides;
 use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\EnvManager;
@@ -84,18 +86,22 @@ class EnvironmentController extends AppControllerBase
         try {
             $env = $this->normalizedEnvFromRequest($request, $app);
 
+            // Layout berkas override app ini (`.rames/` untuk app folder project).
+            $overrides = ComposeOverrides::forApp($app, $dir);
+
             // 1) Tulis file dulu (managed + override). Gagal => tidak ada state
             //    yang berubah (apps.json belum disentuh, tetap konsisten).
             $envManager = new EnvManager();
             $composeFiles = $app['compose_files'] ?? ['docker-compose.yml'];
-            $envManager->sync(['name' => $app['name'], 'env' => $env], $dir, $composeFiles);
+            $envManager->sync(['name' => $app['name'], 'env' => $env], $dir, $composeFiles, $overrides);
 
             // 2) Persist ke apps.json (env + compose_files).
-            $store->update($id, function (array &$s) use ($env): void {
+            $store->update($id, function (array &$s) use ($env, $overrides): void {
                 $s['env'] = $env;
                 $s['compose_files'] = self::composeFilesWithEnv(
                     array_map('strval', (array) ($s['compose_files'] ?? ['docker-compose.yml'])),
-                    $env
+                    $env,
+                    $overrides
                 );
             });
 
@@ -157,11 +163,13 @@ class EnvironmentController extends AppControllerBase
 
             // Persist metadata SAJA (tanpa artefak lokal): worker agent yang
             // menulis managed env + override env dari dokumen app ini.
-            $store->update($id, function (array &$s) use ($env): void {
+            $overrides = ComposeOverrides::forApp($app, AppDirectory::of($app));
+            $store->update($id, function (array &$s) use ($env, $overrides): void {
                 $s['env'] = $env;
                 $s['compose_files'] = self::composeFilesWithEnv(
                     array_map('strval', (array) ($s['compose_files'] ?? ['docker-compose.yml'])),
-                    $env
+                    $env,
+                    $overrides
                 );
                 $s['status'] = 'deploying';
                 $s['stage'] = 'queued';
@@ -427,17 +435,23 @@ class EnvironmentController extends AppControllerBase
      */
     private function persistEnvForReview(AppStore $store, string $id, array $app, ?string $dir, array $env): void
     {
+        // Layout override app ini; jalur agent (`$dir === null`) hanya memakai
+        // nama entri (tidak menyentuh filesystem) — prefix tetap benar bila app
+        // adalah folder project lokal.
+        $overrides = ComposeOverrides::forApp($app, $dir ?? AppDirectory::of($app));
+
         if ($dir !== null) {
             $envManager = new EnvManager();
             $composeFiles = $app['compose_files'] ?? ['docker-compose.yml'];
-            $envManager->sync(['name' => $app['name'] ?? '', 'env' => $env], $dir, $composeFiles);
+            $envManager->sync(['name' => $app['name'] ?? '', 'env' => $env], $dir, $composeFiles, $overrides);
         }
 
-        $store->update($id, function (array &$s) use ($env): void {
+        $store->update($id, function (array &$s) use ($env, $overrides): void {
             $s['env'] = $env;
             $s['compose_files'] = self::composeFilesWithEnv(
                 array_map('strval', (array) ($s['compose_files'] ?? ['docker-compose.yml'])),
-                $env
+                $env,
+                $overrides
             );
         });
     }
@@ -450,18 +464,27 @@ class EnvironmentController extends AppControllerBase
      * dan `persistEnvForReview()`: urutan relatif file lain tidak diubah, entri
      * duplikat/stale `docker-compose.override.env.yml` tidak bisa tertinggal.
      *
+     * Entri lama dibandingkan dengan **nama lengkap** layout app
+     * (`$overrides->name()`), bukan basename: app folder project mencatat
+     * `.rames/docker-compose.override.env.yml` sehingga entri basename saja akan
+     * tertinggal/ditambahkan sebagai berkas yang tidak ada.
+     *
      * @param array<int,string>    $files
      * @param array<string,string> $env
+     * @param ComposeOverrides|null $overrides layout berkas override (null = managed)
      * @return array<int,string>
      */
-    private static function composeFilesWithEnv(array $files, array $env): array
+    private static function composeFilesWithEnv(array $files, array $env, ?ComposeOverrides $overrides = null): array
     {
+        $overrides ??= ComposeOverrides::managed('');
+        $entry = $overrides->name(EnvManager::OVERRIDE_FILE);
+
         $files = array_values(array_filter(
             $files,
-            static fn (string $f): bool => $f !== EnvManager::OVERRIDE_FILE
+            static fn (string $f): bool => $f !== $entry
         ));
         if ($env !== []) {
-            $files[] = EnvManager::OVERRIDE_FILE;
+            $files[] = $entry;
         }
 
         return $files;

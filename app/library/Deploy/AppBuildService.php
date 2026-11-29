@@ -146,8 +146,9 @@ final class AppBuildService
             return $feature . ' tidak bisa dijalankan: ' . $e->getMessage();
         }
 
-        $root = $this->appsPath ?? (string) config('deploy.apps_path');
-        $dir = rtrim($root, '/') . '/' . (string) ($app['name'] ?? '');
+        // App folder project memakai folder milik user sebagai direktori artefak
+        // (lihat AppDirectory); app lain tetap `apps_path/{name}`.
+        $dir = AppDirectory::of($app, $this->appsPath);
 
         return is_dir($dir) ? null : self::MISSING_DIR_MESSAGE;
     }

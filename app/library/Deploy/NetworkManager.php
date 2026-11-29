@@ -44,16 +44,17 @@ class NetworkManager
      * @param array             $app         array app (membaca field external_networks)
      * @param string            $dir          direktori app
      * @param array<int,string> $composeFiles daftar compose files app
+     * @param ComposeOverrides|null $overrides layout berkas override (null = managed)
      * @return bool true bila external networks aktif (file ditulis), false bila kosong
      */
-    public function sync(array $app, string $dir, array $composeFiles): bool
+    public function sync(array $app, string $dir, array $composeFiles, ?ComposeOverrides $overrides = null): bool
     {
         $networks = $this->networksOf($app);
         if ($networks === []) {
-            $this->removeOverride($dir);
+            $this->removeOverride($dir, $overrides);
             return false;
         }
-        $this->writeOverride($dir, $composeFiles, $networks);
+        $this->writeOverride($dir, $composeFiles, $networks, $overrides);
         return true;
     }
 
@@ -63,8 +64,9 @@ class NetworkManager
      * @param string            $dir          direktori app
      * @param array<int,string> $composeFiles daftar compose files app
      * @param array<int,string> $networks     nama network eksternal (sudah tervalidasi)
+     * @param ComposeOverrides|null $overrides layout berkas override (null = managed)
      */
-    public function writeOverride(string $dir, array $composeFiles, array $networks): void
+    public function writeOverride(string $dir, array $composeFiles, array $networks, ?ComposeOverrides $overrides = null): void
     {
         $services = $this->serviceNames($dir, $composeFiles);
         if ($services === []) {
@@ -81,21 +83,15 @@ class NetworkManager
             ];
         }
 
-        $yaml = Yaml::dump($data, 4, 2);
-        if (@file_put_contents($dir . '/' . self::OVERRIDE_FILE, $yaml, LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . self::OVERRIDE_FILE . '.');
-        }
+        ($overrides ?? ComposeOverrides::managed($dir))->write(self::OVERRIDE_FILE, Yaml::dump($data, 4, 2));
     }
 
     /**
      * Hapus override file dari direktori app (saat external networks dikosongkan).
      */
-    public function removeOverride(string $dir): void
+    public function removeOverride(string $dir, ?ComposeOverrides $overrides = null): void
     {
-        $path = $dir . '/' . self::OVERRIDE_FILE;
-        if (is_file($path)) {
-            @unlink($path);
-        }
+        ($overrides ?? ComposeOverrides::managed($dir))->remove(self::OVERRIDE_FILE);
     }
 
     /**
@@ -108,7 +104,11 @@ class NetworkManager
     {
         $baseFile = null;
         foreach ($composeFiles as $f) {
-            if (!str_starts_with($f, 'docker-compose.override')) {
+            $f = str_replace('\\', '/', (string) $f);
+            $pos = strrpos($f, '/');
+            $base = $pos === false ? $f : substr($f, $pos + 1);
+            // Bandingkan basename: app folder project memakai entri `.rames/...`.
+            if (!str_starts_with($base, 'docker-compose.override')) {
                 $baseFile = $f;
                 break;
             }

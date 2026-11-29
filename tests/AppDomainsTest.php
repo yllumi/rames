@@ -75,6 +75,49 @@ class AppDomainsTest extends TestCase
         $this->assertFalse(AppDomains::isValidFqdn(''));
     }
 
+    public function testIsValidFqdnAllowsReservedDomainOnlyWhenLocalDomainsEnabled(): void
+    {
+        // Default (production): domain non-publik tetap ditolak.
+        $this->assertFalse(AppDomains::isValidFqdn('demo.dockerdeploy.local', false));
+        $this->assertFalse(AppDomains::isValidFqdn('demo.internal', false));
+
+        // ALLOW_LOCAL_DOMAINS aktif: seluruh akhiran reserved diterima.
+        $this->assertTrue(AppDomains::isValidFqdn('demo.dockerdeploy.local', true));
+        $this->assertTrue(AppDomains::isValidFqdn('  Demo.DockerDeploy.LOCAL. ', true));
+        $this->assertTrue(AppDomains::isValidFqdn('shop.test', true));
+        $this->assertTrue(AppDomains::isValidFqdn('nas.lan', true));
+        $this->assertTrue(AppDomains::isValidFqdn('demo.internal', true));
+        $this->assertTrue(AppDomains::isValidFqdn('demo.home', true));
+
+        // Sintaks tetap ketat: wildcard/skema/path/underscore/IP/dot-ganda.
+        $this->assertFalse(AppDomains::isValidFqdn('*.dockerdeploy.local', true));
+        $this->assertFalse(AppDomains::isValidFqdn('http://demo.dockerdeploy.local', true));
+        $this->assertFalse(AppDomains::isValidFqdn('demo.dockerdeploy.local/path', true));
+        $this->assertFalse(AppDomains::isValidFqdn('demo_x.dockerdeploy.local', true));
+        $this->assertFalse(AppDomains::isValidFqdn('demo..dockerdeploy.local', true));
+        $this->assertFalse(AppDomains::isValidFqdn('-demo.dockerdeploy.local', true));
+        $this->assertFalse(AppDomains::isValidFqdn('demo-.dockerdeploy.local', true));
+        $this->assertFalse(AppDomains::isValidFqdn('127.0.0.1', true));
+        $this->assertFalse(AppDomains::isValidFqdn('localhost', true));
+        $this->assertFalse(AppDomains::isValidFqdn('local', true), 'satu label bukan FQDN');
+        // Apex domain lokal (dua label) tetap FQDN sah.
+        $this->assertTrue(AppDomains::isValidFqdn('dockerdeploy.local', true));
+    }
+
+    public function testAssertAliasAddableAllowsReservedDomainWhenLocalDomainsEnabled(): void
+    {
+        AppDomains::assertAliasAddable(['name' => 'toko'], 'Demo.DockerDeploy.LOCAL.', true);
+        $this->assertTrue(true, 'tidak melempar');
+    }
+
+    public function testAssertAliasAddableRejectsReservedDomainWhenLocalDomainsDisabled(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageMatches('/FQDN publik yang valid/');
+
+        AppDomains::assertAliasAddable(['name' => 'toko'], 'demo.dockerdeploy.local', false);
+    }
+
     // ==================================================================
     // aliases()
     // ==================================================================

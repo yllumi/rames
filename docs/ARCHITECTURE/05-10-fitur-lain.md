@@ -388,3 +388,40 @@ API mesin untuk otomatisasi (CI/CD) tanpa sesi browser. Cakupan: **build ulang a
 > **GOTCHA — nama app tidak unik lintas server.** Keunikan `apps.name` hanya per server (`AppStore::findByNameOnServer`). Endpoint berbasis slug membalas **409** bila beberapa app terlihat aktor memakai nama sama; gunakan id app di dashboard sampai pemilihan server pada API tersedia.
 
 **Pengujian**: `tests/ApiKeyAuthTest.php`, `tests/ApiAuthMiddlewareTest.php`, `tests/ApiAppLocatorTest.php`, `tests/AppBuildServiceTest.php`, `tests/AppApiControllerTest.php`, `tests/ProfileApiKeyTest.php`, `tests/OpenApiSpecTest.php` (termasuk konsistensi `x-rames-mcp` ↔ skrip Python); regresi middleware/route: `tests/AgentModeTest.php`, `tests/AppControllerServerScopeTest.php`, `tests/AppControllerBillingGateTest.php`. Uji server MCP: `python3 tools/mcp/test_rames_mcp.py`.
+
+## 5.46 Mode "Folder project" — deploy in-place folder milik user
+
+Spesifikasi produk: [SPECS §7.2d](../SPECS.md). Ringkas: `/apps/create` punya tab keempat **Folder project** (admin-only, paling kanan) yang mendaftarkan project compose yang **sudah ada** di folder host dan menjalankan `docker compose` **di folder itu** (`build:` didukung) — bukan menyalin ke `apps/{name}`.
+
+**Permukaan route** (`config/route.php`, didaftarkan sebelum pola `/apps/{id}`):
+
+| Method | Path | Handler |
+|---|---|---|
+| `GET`/`POST` | `/apps/create?mode=folder` | `CreateController::createForm()` |
+| `POST` | `/apps/create/folder` | `CreateController::folderPreview()` |
+| `GET` | `/api/local-projects?path=` | `CreateController::browseLocalProjects()` |
+
+**Aktivasi & konteks view.** `config/deploy.php` mem-parse `LOCAL_PROJECTS_ROOTS` (dipisah `:`/`,`, menang) → `LOCAL_PROJECTS_ROOT` → `[]` menjadi `deploy.local_project_roots`; nilai dinormalisasi (absolut, tanpa trailing `/`, tolak `/`, unik) dan `deploy.local_project_max_entries` (default 300) membatasi listing. `createForm()` mengirim `folderAvailable` (= `is_admin(current_user()) && (new LocalProjectFolder())->enabled()`), `folderRoots`, `folderError`, `formFolder`; view merender tab **hanya** bila `folderAvailable`, dan `?mode=folder` tanpa hak jatuh kembali ke mode Git. Non-admin ⇒ `AppAccessDenied` (404); admin tanpa allowlist ⇒ flash + redirect `/apps/create`.
+
+**Alur create → deploy.**
+
+1. `GET /api/local-projects` (modal **Telusuri**) → `LocalProjectFolder::browse()`; JS `public/js/local-folder.js` merender nama direktori lewat DOM API (`textContent`), bukan `innerHTML`.
+2. `POST /apps/create/folder` → `LocalProjectFolder::inspect()` (**read-only**, tidak menulis apa pun): compose wajib di **root** folder, folder wajib writable (`.rames/` harus bisa dibuat), `assertNotRegistered()` menolak folder yang sudah dipakai app folder lain, `suggested_name` = slug basename. Controller lalu menyimpan `pending_app` dengan `source: compose`, `origin: folder`, `local_path`/`compose_dir` = path absolut, `compose_files` = base + `docker-compose.override.yml` user (bila ada), dan redirect `/apps/create/confirm`. `server_id` non-lokal ditolak; `pending_app` admin dicek ulang di `confirmForm()`/`createAndDeploy()`.
+3. `POST /apps/create/confirm` → `CreateDeployController::createAndDeploy()`: `AppDirectory::ofPending()` menentukan direktori kerja; `ComposeOverrides::forPending()` menentukan layout; `AppArtifactControllerBase::writeOverride()`, `ResourceLimits::writeOverride()`, dan `EnvManager::writeOverride()` menulis ke `<folder>/.rames/` dan menambahkan entri `compose_files` berprefiks `.rames/` (diurutkan `ComposeSource::orderFiles()` — perbandingan basename, path lengkap dipertahankan). `appData` diberi `origin`, `compose_dir`, `folder_registered_at`; record lalu worker `deploy` di-spawn.
+4. Worker (`LocalDeployer`): `appDir()` = `AppDirectory::of()`; `syncManagedOverrides()` meneruskan layout `ComposeOverrides::forApp()` ke `EnvManager`/`NetworkManager`/`ContainerNames`/`ResourceLimits` (penulis override port menerima layout yang sama dari pemanggil), sedangkan `upCompose()` meneruskannya ke `BuildEntitlements` (override build hanya disinkronkan saat `$build`); `applyCompose()` menetapkan `$build = AppDirectory::isFolder($app)` sehingga deploy & rebuild memakai `up -d --build`; `deploy()` memakai `-p <name app>`.
+5. Compose tab (`ComposeController`) memvalidasi dengan `ComposeSource::assertDeployable($content, AppDirectory::isFolder($app))` — `build:` hanya diterima untuk app folder; `deletableFiles()` membatasi `file_delete[]` ke berkas compose terdaftar (base & override generated tidak bisa dihapus dari UI).
+6. Delete (`DeploymentController::destroy()`, cabang `AppDirectory::isFolder()`): hapus vhost Nginx app + managed env + isi `.rames/` yang dihasilkan Rames (via `ComposeOverrides::forFolder()->existingOutDir()`, hanya berkas `GENERATED_PREFIX`, direktori dibuang bila kosong) + record. **Tidak** ada `teardown`/`cleanupDir`/volume; container & folder user tidak disentuh.
+
+**GOTCHA/WAJIB.**
+
+> **WAJIB — root allowlist di-mount path-identik.** Compose dijalankan **di dalam container** sementara daemon ada di host: root yang dimount ke path berbeda (atau tidak dimount) membuat folder tak terlihat dan poin mount compose project tidak dikenal daemon. Default hanya `${LOCAL_PROJECTS_ROOT:-${PWD}/.local-projects}`; setiap root tambahan butuh baris mount `- "/srv/x:/srv/x"` sendiri. Jangan menambahkan fallback ke path lain.
+
+> **DILARANG — menimpa/menghapus berkas compose milik user.** Ruang tulis Rames untuk app folder **hanya** `<folder>/.rames/`. `docker-compose.override.yml` user ikut `compose_files` sebagai read-only dan semantiknya dihormati; delete app hanya membuang berkas ber-`GENERATED_PREFIX` di `.rames/`, bukan berkas lain di sana.
+
+> **GOTCHA — `.rames` symlink.** Folder project milik user bisa berisi `.rames` → `/etc`; dashboard menulis sebagai root. `ComposeOverrides::outDir()` menolak symlink dan memverifikasi `realpath(dir) === realpath(appDir) . '/.rames'`; `existingOutDir()` mengembalikan `''` (bukan membuat direktori) untuk jalur baca/hapus. **Jangan** melemahkan guard ini demi "kompatibilitas".
+
+> **GOTCHA — `.rames/` berada di dalam build context.** Override env memuat rahasia dan berkas dibuat 0600 oleh proses container (umumnya root), sehingga build context user bisa gagal membacanya atau ikut mengirim rahasia. Rekomendasikan menambahkan `.rames/` ke `.dockerignore` project user; pola yang sama dengan GOTCHA build context dashboard ([03-mode-menjalankan.md](./03-mode-menjalankan.md)).
+
+> **WAJIB — satu pintu direktori app.** Jangan menulis `config('deploy.apps_path') . '/' . $name` untuk app yang mungkin ber-origin folder; pakai `AppDirectory::of($app)` dan teruskan `ComposeOverrides::forApp($app, $dir)` ke penulis override. App non-folder harus tetap menulis override di direktori app lama (regresi ditutup `tests/FolderAppOverridesTest.php`).
+
+**Pengujian**: `tests/LocalProjectFolderTest.php` (containment, symlink escape, truncation, inspect), `tests/AppDirectoryTest.php`, `tests/ComposeOverridesTest.php` (layout, prune, symlink), `tests/FolderCreateFlowTest.php` (admin gate 404, pending tanpa menulis folder, browse, server agent ditolak), `tests/FolderAppOverridesTest.php` (urutan `compose_files`, tulis hanya di `.rames/`, build hanya saat ditandai), `tests/FolderAppDeleteTest.php` (delete hanya membuang artefak Rames).

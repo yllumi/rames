@@ -92,6 +92,18 @@ class SslIssuer
     }
 
     /**
+     * Akhiran domain **non-publik** (dev/lokal). Let's Encrypt tidak pernah bisa
+     * menerbitkan sertifikat untuk domain ini, jadi SSL selalu ditolak.
+     *
+     * Satu sumber daftar: dipakai {@see self::isPublicDomain()} (gerbang SSL) dan
+     * {@see \app\library\Domain\AppDomains::isReservedFqdn()} (gerbang domain
+     * tambahan saat `ALLOW_LOCAL_DOMAINS` aktif di lingkungan development).
+     *
+     * @var array<int,string>
+     */
+    public const RESERVED_SUFFIXES = ['.local', '.test', '.localhost', '.invalid', '.example', '.internal', '.lan', '.home'];
+
+    /**
      * Apakah domain bisa diberi sertifikat publik.
      * Menolak localhost, IP, dan TLD non-publik (.local/.test/.internal dll).
      */
@@ -104,7 +116,7 @@ class SslIssuer
         if (filter_var($d, FILTER_VALIDATE_IP) !== false) {
             return false;
         }
-        foreach (['.local', '.test', '.localhost', '.invalid', '.example', '.internal', '.lan', '.home'] as $suffix) {
+        foreach (self::RESERVED_SUFFIXES as $suffix) {
             if (str_ends_with($d, $suffix)) {
                 return false;
             }

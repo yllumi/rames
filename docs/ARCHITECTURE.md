@@ -18,7 +18,7 @@ Dokumen dipecah per bagian di folder [`ARCHITECTURE/`](./ARCHITECTURE/): setiap 
 | 4.5 | Storage (SQLite, JSON runtime, berkas) | [`04-05-storage.md`](./ARCHITECTURE/04-05-storage.md) |
 | 4.6 | View & aset statis — `app/view/` + `public/` | [`04-06-view-dan-aset.md`](./ARCHITECTURE/04-06-view-dan-aset.md) |
 | 4.7 | Skrip host & bootstrap | [`04-07-skrip-host-bootstrap.md`](./ARCHITECTURE/04-07-skrip-host-bootstrap.md) |
-| 5.1–5.4 | Siklus hidup app: create (git/compose/template), impor project compose eksternal, rebuild, stop/start, delete | [`05-01-siklus-hidup-app.md`](./ARCHITECTURE/05-01-siklus-hidup-app.md) |
+| 5.1–5.4 | Siklus hidup app: create (git/compose/template), impor project compose eksternal, mode folder project (in-place, §5.46), rebuild, stop/start, delete | [`05-01-siklus-hidup-app.md`](./ARCHITECTURE/05-01-siklus-hidup-app.md) |
 | 5.5–5.5b | Autentikasi, profil (ubah password self-service), dan verifikasi dua langkah / 2FA TOTP | [`05-02-autentikasi-profil.md`](./ARCHITECTURE/05-02-autentikasi-profil.md) |
 | 5.6–5.6b | Custom domain (utama + domain tambahan/alias), SSL per domain/slot, rute proxy, subdomain | [`05-03-domain-ssl-subdomain.md`](./ARCHITECTURE/05-03-domain-ssl-subdomain.md) |
 | 5.7–5.10 | Rollback, network, terminal, kepemilikan & sharing | [`05-04-rollback-network-terminal-sharing.md`](./ARCHITECTURE/05-04-rollback-network-terminal-sharing.md) |
@@ -29,7 +29,7 @@ Dokumen dipecah per bagian di folder [`ARCHITECTURE/`](./ARCHITECTURE/): setiap 
 | 5.21a | Onboarding via Ansible (opsional) — pembungkus `ops/ansible/`, guard produksi | [`05-09-multiserver-operasional.md`](./ARCHITECTURE/05-09-multiserver-operasional.md) |
 | 5.21b | Provisioning dari dashboard (opsi B) — kunci bersama `rames-agent-key`, job `provision_jobs`, TOFU host key, helper container Ansible, auto-register | [`05-09-multiserver-operasional.md`](./ARCHITECTURE/05-09-multiserver-operasional.md) |
 | 5.27–5.35 | Multi-server operasional: Nginx/SSL, log/terminal, file, monitor, DB/network/volume, backup, versi agen & status job update agen | [`05-09-multiserver-operasional.md`](./ARCHITECTURE/05-09-multiserver-operasional.md) |
-| 5.36–5.45 | SSL AJAX, env per app, domain parking, installer, branding, tema, rekam error, antrean aktivasi SSL, API eksternal + dokumentasi OpenAPI | [`05-10-fitur-lain.md`](./ARCHITECTURE/05-10-fitur-lain.md) |
+| 5.36–5.46 | SSL AJAX, env per app, domain parking, installer, branding, tema, rekam error, antrean aktivasi SSL, API eksternal + dokumentasi OpenAPI, mode **Folder project** (deploy in-place folder host) | [`05-10-fitur-lain.md`](./ARCHITECTURE/05-10-fitur-lain.md) |
 | 6 | Keputusan teknis penting | [`06-keputusan-teknis.md`](./ARCHITECTURE/06-keputusan-teknis.md) |
 | 7 | Keamanan | [`07-keamanan.md`](./ARCHITECTURE/07-keamanan.md) |
 | 8 | Batasan dan future work | [`08-batasan-future-work.md`](./ARCHITECTURE/08-batasan-future-work.md) |

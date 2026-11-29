@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace app\controller\app;
 
+use app\library\Deploy\AppDirectory;
+use app\library\Deploy\ComposeOverrides;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\ContainerNames;
 use app\library\Deploy\EnvManager;
@@ -114,17 +116,26 @@ abstract class AppArtifactControllerBase extends AppControllerBase
      *  - nama final harus belum dipakai container lain di host — fail-fast, tanpa
      *    ini `docker compose up` gagal di tengah deploy dengan "Conflict".
      *
+     * @param string|null $dir direktori tempat base compose app berada (null =
+     *                         `apps_path/{name}`, perilaku lama). Jalur create
+     *                         **app folder project** mengirim folder user karena
+     *                         record app belum ada saat validasi.
      * @return string prefix final ('' = pakai nama default compose)
      */
-    protected function resolveContainerPrefix(string $appName, string $composeFile, string $rawPrefix, string $serverId = ''): string
-    {
+    protected function resolveContainerPrefix(
+        string $appName,
+        string $composeFile,
+        string $rawPrefix,
+        string $serverId = '',
+        ?string $dir = null
+    ): string {
         $prefix = ContainerNames::normalizePrefix($rawPrefix);
         ContainerNames::assertValidPrefix($prefix);
         if ($prefix === '') {
             return '';
         }
 
-        $dir = (string) config('deploy.apps_path') . '/' . $appName;
+        $dir ??= (string) config('deploy.apps_path') . '/' . $appName;
         if (!is_dir($dir)) {
             // App **repo** milik server **agent**: base compose-nya hanya ada di
             // server itu (checkout di agent), jadi daftar service & pemeriksaan
@@ -455,22 +466,22 @@ abstract class AppArtifactControllerBase extends AppControllerBase
      */
     protected function writeOverride(array $pending, array $services, array &$composeFiles, ?string $containerPrefix = null): void
     {
-        $dir = (string) config('deploy.apps_path') . '/' . $pending['name'];
+        // Direktori & layout dari satu sumber kebenaran: app folder project
+        // menulis ke `<folder>/.rames/` dan entri compose_files berprefiks
+        // `.rames/`, app lain memakai direktori app seperti sebelumnya.
+        $dir = AppDirectory::ofPending($pending);
+        $overrides = ComposeOverrides::forPending($pending, $dir);
 
         // Bentuk berkas = milik `PortOverrides` (jangan dirender ulang di sini).
         // Perilaku lama dipertahankan: kedua berkas SELALU ditulis — juga saat
         // tidak ada service ber-port — dan namanya selalu masuk daftar compose.
         $yaml = PortOverrides::render(PortOverrides::rowsFromServices($services));
 
-        if (file_put_contents($dir . '/' . ComposeSource::RESET_OVERRIDE_FILE, $yaml['reset'], LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . ComposeSource::RESET_OVERRIDE_FILE . '.');
-        }
-        $composeFiles[] = ComposeSource::RESET_OVERRIDE_FILE;
+        $overrides->write(ComposeSource::RESET_OVERRIDE_FILE, $yaml['reset']);
+        $composeFiles[] = $overrides->name(ComposeSource::RESET_OVERRIDE_FILE);
 
-        if (file_put_contents($dir . '/' . ComposeSource::PORTS_OVERRIDE_FILE, $yaml['ports'], LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis ' . ComposeSource::PORTS_OVERRIDE_FILE . '.');
-        }
-        $composeFiles[] = ComposeSource::PORTS_OVERRIDE_FILE;
+        $overrides->write(ComposeSource::PORTS_OVERRIDE_FILE, $yaml['ports']);
+        $composeFiles[] = $overrides->name(ComposeSource::PORTS_OVERRIDE_FILE);
 
         // Lapis 3 (opsional): nama container (container_name) hasil override user.
         // Daftar service diambil dari base compose yang ada di disk (bukan dari
@@ -479,10 +490,10 @@ abstract class AppArtifactControllerBase extends AppControllerBase
         if ($containerPrefix !== null && $containerPrefix !== '') {
             $declared = ContainerNames::services($dir, $composeFiles);
             ContainerNames::assertNotReplicated($declared);
-            ContainerNames::writeOverride($dir, array_keys($declared), $containerPrefix);
-            $composeFiles[] = ContainerNames::OVERRIDE_FILE;
+            ContainerNames::writeOverride($dir, array_keys($declared), $containerPrefix, $overrides);
+            $composeFiles[] = $overrides->name(ContainerNames::OVERRIDE_FILE);
         } else {
-            ContainerNames::removeOverride($dir);
+            ContainerNames::removeOverride($dir, $overrides);
         }
     }
 }

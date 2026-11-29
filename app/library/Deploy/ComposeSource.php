@@ -116,7 +116,9 @@ final class ComposeSource
     {
         foreach ($files as $file) {
             $file = (string) $file;
-            if ($file === '' || str_starts_with($file, self::GENERATED_PREFIX)) {
+            // Bandingkan **basename**: app folder project memakai entri
+            // berprefiks (`.rames/docker-compose.override.*.yml`).
+            if ($file === '' || str_starts_with(self::basename($file), self::GENERATED_PREFIX)) {
                 continue;
             }
             return $file;
@@ -194,6 +196,11 @@ final class ComposeSource
      * Duplikat & nama kosong dibuang. Dipakai jalur create app dan tiap simpan
      * override (port/nama/limits/env).
      *
+     * Perbandingan memakai **basename** supaya entri berprefiks layout app folder
+     * (`.rames/docker-compose.override.*.yml`) tetap dikenali sebagai generated &
+     * masuk prioritas yang benar — yang dikembalikan tetap **path lengkap**
+     * (`.rames/...`), bukan basename-nya.
+     *
      * Murni statik (tanpa I/O) — aman untuk worker Webman persistent.
      *
      * @param array<int,string> $files
@@ -215,17 +222,21 @@ final class ComposeSource
             if ($file === '') {
                 continue;
             }
-            if (!str_starts_with($file, self::GENERATED_PREFIX)) {
+            $name = self::basename($file);
+            if (!str_starts_with($name, self::GENERATED_PREFIX)) {
                 $base[] = $file;
                 continue;
             }
-            if (!in_array($file, $priority, true)) {
+            if (!in_array($name, $priority, true)) {
                 $rest[] = $file;
             }
         }
-        foreach ($priority as $file) {
-            if (in_array($file, $files, true)) {
-                $base[] = $file;
+        foreach ($priority as $name) {
+            foreach ($files as $file) {
+                $file = (string) $file;
+                if ($file !== '' && self::basename($file) === $name) {
+                    $base[] = $file;
+                }
             }
         }
 
@@ -438,14 +449,15 @@ final class ComposeSource
 
     /**
      * Tulis file compose utama app setelah divalidasi (YAML valid, ada service,
-     * tanpa `build:`). Mengembalikan nama file yang ditulis.
+     * tanpa `build:` — kecuali app folder project yang mendukung build).
+     * Mengembalikan nama file yang ditulis.
      */
     public static function writeMain(string $dir, array $app, string $content): string
     {
         if (trim($content) === '') {
             throw new RuntimeException('Isi docker-compose.yml tidak boleh kosong.');
         }
-        self::assertDeployable($content);
+        self::assertDeployable($content, AppDirectory::isFolder($app));
 
         $file = self::resolveMainFile($dir, $app);
         self::writeFile($dir . '/' . $file, $content);
@@ -591,9 +603,14 @@ final class ComposeSource
 
     /**
      * Validasi isi compose: YAML valid, ada `services`, setiap service punya
-     * `image:` dan TIDAK memakai `build:` (mode compose tanpa build context).
+     * `image:` dan — kecuali `$allowBuild` — TIDAK memakai `build:` (mode compose
+     * tanpa build context).
+     *
+     * `$allowBuild = true` dipakai app **folder project** (deploy in-place):
+     * `build:` didukung, dan service ber-`build:` boleh tanpa `image:` (compose
+     * membangun image sendiri). Default `false` = perilaku lama persis.
      */
-    public static function assertDeployable(string $content): void
+    public static function assertDeployable(string $content, bool $allowBuild = false): void
     {
         try {
             $data = Yaml::parse($content, Yaml::PARSE_CUSTOM_TAGS);
@@ -610,11 +627,16 @@ final class ComposeSource
             if (!is_array($config)) {
                 throw new RuntimeException('Service "' . $service . '" tidak valid.');
             }
-            if (isset($config['build']) && $config['build'] !== null && $config['build'] !== [] && $config['build'] !== '') {
+            $hasBuild = isset($config['build']) && $config['build'] !== null && $config['build'] !== [] && $config['build'] !== '';
+            if ($hasBuild && !$allowBuild) {
                 throw new RuntimeException(
                     'Service "' . $service . '" memakai "build:" — mode Compose hanya mendukung image prebuilt '
                     . '(tanpa build context). Hapus bagian build dan pakai "image:", atau buat app lewat mode Clone repo Git.'
                 );
+            }
+            if ($hasBuild) {
+                // Build context disediakan folder project — `image:` tidak wajib.
+                continue;
             }
             if (!isset($config['image']) || trim((string) $config['image']) === '') {
                 throw new RuntimeException(

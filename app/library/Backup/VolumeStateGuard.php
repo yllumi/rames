@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace app\library\Backup;
 
 use app\library\Db\DbContainerDetector;
+use app\library\Deploy\AppDirectory;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\EnvManager;
 use app\library\Deploy\ImportedApp;
@@ -154,7 +155,7 @@ class VolumeStateGuard
             return;
         }
 
-        $dir = $this->appDir($project);
+        $dir = $this->appDir($app);
         $this->compose->stop($project, $dir, $this->composeFiles($app, $dir), $this->envFile($project));
     }
 
@@ -180,7 +181,7 @@ class VolumeStateGuard
             return;
         }
 
-        $dir = $this->appDir($project);
+        $dir = $this->appDir($app);
         $this->compose->start($project, $dir, $this->composeFiles($app, $dir), $this->envFile($project));
     }
 
@@ -201,9 +202,16 @@ class VolumeStateGuard
         return $app;
     }
 
-    private function appDir(string $project): string
+    /**
+     * Direktori kerja app — lewat {@see AppDirectory} agar app mode folder
+     * project (deploy in-place) memakai folder milik user, sedangkan app lain
+     * tetap `apps_path/{name}`.
+     *
+     * @param array $app entri app (apps.json) hasil `requireApp()`
+     */
+    private function appDir(array $app): string
     {
-        return rtrim($this->appsPath, '/') . '/' . $project;
+        return AppDirectory::of($app, $this->appsPath);
     }
 
     /**

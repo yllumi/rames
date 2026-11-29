@@ -3,12 +3,15 @@ declare(strict_types=1);
 
 namespace app\controller\app;
 
+use app\library\Auth\AppAccessDenied;
 use app\library\Auth\ServerAccess;
 use app\library\Billing\BillingGate;
 use app\library\Billing\CreditAccount;
 use app\library\Billing\Pricing;
+use app\library\Deploy\AppDirectory;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\EnvTemplate;
+use app\library\Deploy\LocalProjectFolder;
 use app\library\Deploy\ServerResolver;
 use app\library\Deploy\SubdomainManager;
 use app\library\Docker\ComposeParser;
@@ -157,6 +160,32 @@ class CreateController extends AppArtifactControllerBase
     {
         $mode = (string) $request->get('mode', 'git');
 
+        // Mode "Folder project" (docs/SPECS.md §7.2): deploy in-place di folder
+        // milik user pada server **lokal**. Admin-only dan hanya tersedia bila
+        // allowlist root folder diisi env (`LOCAL_PROJECTS_ROOT[S]`).
+        //
+        // Non-admin ⇒ 404 (`AppAccessDenied`, bukan 403 — invarian otorisasi).
+        // Admin tanpa allowlist ⇒ halaman lain tidak berguna (form folder tidak
+        // bisa dipakai), jadi dikembalikan ke wizard dengan pesan jelas.
+        $folderCatalog = new LocalProjectFolder();
+        $folderAvailable = is_admin(current_user()) && $folderCatalog->enabled();
+        if ($mode === 'folder') {
+            if (!is_admin(current_user())) {
+                throw new AppAccessDenied();
+            }
+            if (!$folderAvailable) {
+                flash_set(
+                    'error',
+                    'Mode "Folder project" belum aktif: isi env LOCAL_PROJECTS_ROOT atau LOCAL_PROJECTS_ROOTS dengan '
+                    . 'folder project yang diizinkan (dan mount folder itu path-identik ke container dashboard), lalu '
+                    . 'jalankan ulang dashboard.'
+                );
+
+                return redirect('/apps/create');
+            }
+        }
+        $mode = in_array($mode, ['compose', 'folder'], true) ? $mode : ($mode === 'template' ? 'template' : 'git');
+
         // Pilihan server untuk form: admin boleh memilih server mana pun;
         // pemegang grant `server_select` hanya server lokal + allowlist; user
         // lain hanya server lokal (registry server tidak pernah bocor —
@@ -177,15 +206,42 @@ class CreateController extends AppArtifactControllerBase
             }
             unset($t);
 
-            return view('app/create', $serverContext + [
+            return view('app/create', $serverContext + $this->folderFormContext($folderAvailable, $folderCatalog) + [
                 'mode' => 'template',
                 'templates' => $templates,
             ]);
         }
 
-        return view('app/create', $serverContext + [
-            'mode' => $mode === 'compose' ? 'compose' : 'git',
+        return view('app/create', $serverContext + $this->folderFormContext($folderAvailable, $folderCatalog) + [
+            'mode' => $mode,
         ]);
+    }
+
+    /**
+     * Konteks view mode "Folder project" — **kontrak view** (dipakai misi
+     * Frontend UI; jangan mengganti nama field tanpa memberi tahu):
+     *
+     *  - `folderAvailable` : tab & form folder boleh dirender (admin + allowlist
+     *                        env terisi). Ini lapisan tampilan saja — otorisasi
+     *                        tetap di `createForm()`/`folderPreview()`.
+     *  - `folderRoots`     : root folder yang **benar-benar ada** di server
+     *                        (`LocalProjectFolder::roots()`) untuk ditampilkan
+     *                        sebagai daftar folder yang diizinkan.
+     *  - `folderError`     : pesan kegagalan analisis folder saat form dirender
+     *                        ulang (null pada kunjungan GET biasa).
+     *  - `formFolder`      : path folder yang diketik user saat analisis gagal
+     *                        ('' pada kunjungan GET biasa).
+     *
+     * @return array{folderAvailable:bool,folderRoots:array<int,string>,folderError:?string,formFolder:string}
+     */
+    private function folderFormContext(bool $available, LocalProjectFolder $catalog): array
+    {
+        return [
+            'folderAvailable' => $available,
+            'folderRoots' => $available ? $catalog->roots() : [],
+            'folderError' => null,
+            'formFolder' => '',
+        ];
     }
 
     /**
@@ -443,6 +499,154 @@ class CreateController extends AppArtifactControllerBase
             // Server terpilih = id yang diminta request, bukan `$serverId` yang masih
             // default lokal saat `resolveCreateServer()` gagal (pilihan user ter-reset).
             ] + $this->serverFormContext(current_user(), $this->requestedServerId($request)));
+        }
+    }
+
+    /**
+     * Telusuri folder project (GET /api/local-projects) — data modal pemilih
+     * folder pada wizard mode "Folder project".
+     *
+     * Admin-only: non-admin mendapat **404** lewat {@see AppAccessDenied}
+     * (kebijakan "folder server hanya admin", pola `/apps/import`), bukan 403.
+     *
+     * Seluruh keputusan path ada di {@see LocalProjectFolder::browse()}:
+     * containment `realpath` terhadap allowlist env, tolak path relatif/`..`/
+     * bukan direktori, dan hanya nama direktori yang dikembalikan (bukan isi
+     * berkas). Controller hanya mediator.
+     *
+     * Kegagalan (di luar allowlist, folder hilang, allowlist kosong) dikembalikan
+     * sebagai `{code: 1, error}` **HTTP 200** — pola endpoint AJAX repo ini, agar
+     * modal menampilkan pesan yang jelas tanpa memicu error handler global.
+     */
+    public function browseLocalProjects(Request $request)
+    {
+        if (!is_admin(current_user())) {
+            throw new AppAccessDenied();
+        }
+
+        $raw = $request->get('path');
+        $path = is_scalar($raw) ? trim((string) $raw) : '';
+
+        try {
+            return json(['code' => 0] + (new LocalProjectFolder())->browse($path));
+        } catch (RuntimeException $e) {
+            return json(['code' => 1, 'error' => $e->getMessage()]);
+        }
+    }
+
+    /**
+     * Wizard create — mode "Folder project" (POST /apps/create/folder):
+     * analisis folder project yang **sudah ada** di server lokal, lalu simpan
+     * `pending_app` untuk halaman konfirmasi (deploy in-place, docs/SPECS.md §7.2).
+     *
+     * Admin-only (404 untuk non-admin) dan hanya bila allowlist env terisi.
+     * Folder hanya bisa berada di **server lokal** — folder di server agent tidak
+     * terlihat oleh dashboard ini, jadi `server_id` non-lokal ditolak eksplisit
+     * (bukan diam-diam memakai server lokal).
+     *
+     * Analisis **read-only**: {@see LocalProjectFolder::inspect()} tidak menulis
+     * apa pun ke folder user (berkas override baru dibuat `createAndDeploy()`
+     * di `<folder>/.rames/`). Folder yang sudah terdaftar app lain ditolak
+     * (`assertNotRegistered()`), nama & subdomain divalidasi seperti mode lain.
+     */
+    public function folderPreview(Request $request)
+    {
+        $isAdmin = is_admin(current_user());
+        if (!$isAdmin) {
+            throw new AppAccessDenied();
+        }
+
+        $catalog = new LocalProjectFolder();
+        $rawFolder = $request->post('folder');
+        $folderPath = is_scalar($rawFolder) ? trim((string) $rawFolder) : '';
+        $rawName = $request->post('name');
+        $name = is_scalar($rawName) ? strtolower(trim((string) $rawName)) : '';
+        $rawSubdomain = $request->post('subdomain');
+        $subdomain = SubdomainManager::normalize(is_scalar($rawSubdomain) ? (string) $rawSubdomain : '');
+
+        try {
+            if (!$catalog->enabled()) {
+                throw new RuntimeException(
+                    'Mode "Folder project" tidak aktif: belum ada root folder project yang diizinkan di server ini '
+                    . '(env LOCAL_PROJECTS_ROOT / LOCAL_PROJECTS_ROOTS).'
+                );
+            }
+
+            $requestedServerId = $this->requestedServerId($request);
+            if ($requestedServerId !== '' && AppStore::normalizeServerId($requestedServerId) !== ServerStore::LOCAL_ID) {
+                throw new RuntimeException(
+                    'Mode folder project hanya bisa dipakai di server lokal: folder project harus terlihat oleh '
+                    . 'dashboard ini. Untuk app di server lain, gunakan mode Clone repo Git.'
+                );
+            }
+
+            // Analisis folder lebih dulu (read-only) — nama default diambil dari
+            // nama folder bila user tidak mengisinya.
+            $inspect = $catalog->inspect($folderPath);
+            if ($name === '') {
+                $name = strtolower(trim((string) ($inspect['suggested_name'] ?? '')));
+            }
+            $this->validateCreateName($name);
+
+            $catalog->assertNotRegistered((string) $inspect['path']);
+
+            $store = new AppStore();
+            if ($store->nameExistsOnServer($name, ServerStore::LOCAL_ID)) {
+                throw new RuntimeException("Nama app \"{$name}\" sudah dipakai di server ini.");
+            }
+
+            $this->assertSubdomainAvailable($subdomain, $name, '', ServerStore::LOCAL_ID);
+
+            $services = $this->resolveServicePorts((array) $inspect['services'], ServerStore::LOCAL_ID);
+            $primary = $this->defaultPrimary($services);
+
+            $pending = [
+                'name' => $name,
+                'source' => ComposeSource::SOURCE_COMPOSE,
+                'origin' => AppDirectory::ORIGIN_FOLDER,
+                'repo_url' => null,
+                'branch' => null,
+                // Folder user adalah artefak app (in-place): `local_path` &
+                // `compose_dir` sama-sama menunjuk folder itu.
+                'local_path' => (string) $inspect['path'],
+                'compose_dir' => (string) $inspect['path'],
+                'compose_file' => (string) $inspect['compose_file'],
+                // Base + `docker-compose.override.yml` milik user (bila ada) —
+                // override generated Rames ditambahkan saat deploy.
+                'compose_files' => array_values(array_map('strval', (array) $inspect['compose_files'])),
+                'services' => $services,
+                'primary_service' => $primary,
+                'primary_port' => $this->defaultPrimaryPort($services, $primary),
+                'auth_method' => 'none',
+                'ssh_key' => null,
+                'server_id' => ServerStore::LOCAL_ID,
+                // Template env dari folder project (`.env.example` atau ${...} compose).
+                'env_template' => EnvTemplate::detect(
+                    (string) $inspect['path'],
+                    array_values(array_map('strval', (array) $inspect['compose_files']))
+                ),
+            ];
+            if ($subdomain !== '') {
+                $pending['subdomain'] = $subdomain;
+            }
+            $request->session()->set('pending_app', $pending);
+
+            return redirect('/apps/create/confirm');
+        } catch (\Throwable $e) {
+            // Gagal analisis → form dirender ulang dengan isi user, TANPA
+            // menyentuh folder (mode ini tidak menulis apa pun sebelum deploy).
+            // `folderAvailable` mengikuti kondisi nyata: bila kegagalan datang
+            // dari allowlist yang kosong, tab/form folder tidak boleh dirender
+            // (view juga jatuh ke mode Git).
+            return view('app/create', [
+                'mode' => 'folder',
+                'folderAvailable' => $isAdmin && $catalog->enabled(),
+                'folderRoots' => $catalog->roots(),
+                'folderError' => $e->getMessage(),
+                'formFolder' => $folderPath,
+                'form_name' => $name,
+                'form_subdomain' => $subdomain,
+            ] + $this->serverFormContext(current_user(), ServerStore::LOCAL_ID));
         }
     }
 

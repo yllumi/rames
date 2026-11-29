@@ -164,11 +164,16 @@ class AgentModeTest extends TestCase
      * `PATCH|DELETE /api/v1/apps/{slug}/domains/{domain}`, dan
      * `POST /api/v1/apps/{slug}/domains/{domain}/ssl` — dashboard-only
      * (permukaan `/api/v1/**` tidak didaftarkan di mode agent).
+     *
+     * +2 (mode "Folder project" di `/apps/create`): `POST /apps/create/folder`
+     * (pratinjau folder + simpan `pending_app`, admin-only ⇒ 404) dan
+     * `GET /api/local-projects` (telusuri allowlist root folder) —
+     * dashboard-only: agent tidak punya allowlist/mount folder host ini.
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 177;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 179;
 
-    /** Definisi di atas menghasilkan 183 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 183;
+    /** Definisi di atas menghasilkan 185 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 185;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [

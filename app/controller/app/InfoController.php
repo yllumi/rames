@@ -8,6 +8,7 @@ use app\library\Auth\AppAccess;
 use app\library\Auth\UserStore;
 use app\library\Billing\Pricing;
 use app\library\Deploy\AgentDeployer;
+use app\library\Deploy\AppDirectory;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\ImportedApp;
@@ -130,7 +131,8 @@ class InfoController extends AppArtifactControllerBase
         // App impor TIDAK punya base compose lokal (berkasnya di direktori
         // proyek user): daftar service diambil dari container yang nyata dan
         // form tidak bisa dikelola (canManage=false).
-        $limitsDir = (string) config('deploy.apps_path') . '/' . $app['name'];
+        // Direktori kerja app (folder user untuk app folder project).
+        $limitsDir = AppDirectory::of($app);
         $savedLimits = [];
         try {
             $savedLimits = ResourceLimits::of($app);
@@ -180,6 +182,13 @@ class InfoController extends AppArtifactControllerBase
         // Field tersimpan menyimpan label → kirim FQDN efektif, plus label & flag
         // "eksplisit" agar tab Domain & SSL bisa menampilkan/mengeditnya.
         $viewApp = $app;
+        // SPECS §7.3: path host (`local_path`/`compose_dir`) hanya untuk admin &
+        // owner app. Role lain (viewer/operator) tidak perlu — dan tidak boleh —
+        // melihat layout filesystem host lewat halaman detail.
+        if (!is_admin(current_user()) && app_role($app) !== AppAccess::ROLE_OWNER) {
+            $viewApp['local_path'] = '';
+            $viewApp['compose_dir'] = '';
+        }
         $viewApp['subdomain'] = app_subdomain_of($app);
         $viewApp['subdomain_label'] = app_subdomain_label($app);
         $viewApp['subdomain_custom'] = app_subdomain_is_custom($app);
@@ -278,7 +287,8 @@ class InfoController extends AppArtifactControllerBase
         if (!ComposeSource::isCompose($app)) {
             return null;
         }
-        $dir = (string) config('deploy.apps_path') . '/' . $app['name'];
+        // Direktori kerja app (folder user untuk app folder project).
+        $dir = AppDirectory::of($app);
         $mainFile = ComposeSource::resolveMainFile($dir, $app);
         $stored = $app['compose_content'] ?? null;
 
@@ -286,15 +296,46 @@ class InfoController extends AppArtifactControllerBase
             return [
                 'main_file' => $mainFile,
                 'content' => $stored,
-                'files' => is_dir($dir) ? ComposeSource::listSourceFiles($dir) : [],
+                'files' => is_dir($dir) ? $this->composeSourceFiles($app, $dir) : [],
             ];
         }
 
         return [
             'main_file' => $mainFile,
             'content' => ComposeSource::readMain($dir, $app),
-            'files' => ComposeSource::listSourceFiles($dir),
+            'files' => $this->composeSourceFiles($app, $dir),
         ];
+    }
+
+    /**
+     * Daftar berkas sumber untuk editor compose.
+     *
+     * App folder project: HANYA berkas compose yang terdaftar. Folder user bisa
+     * berisi ribuan berkas (`.git/`, `node_modules/`, `.env`, kunci) — daftar
+     * rekursif seluruh folder adalah kebocoran nama berkas pribadi user ke role
+     * operator+ sekaligus beban I/O per render. App lain: perilaku lama.
+     *
+     * @return array<int,string>
+     */
+    private function composeSourceFiles(array $app, string $dir): array
+    {
+        if (!AppDirectory::isFolder($app)) {
+            return ComposeSource::listSourceFiles($dir);
+        }
+
+        $files = [];
+        foreach ((array) ($app['compose_files'] ?? []) as $file) {
+            $file = (string) $file;
+            $base = basename(str_replace('\\', '/', $file));
+            if ($file === '' || str_starts_with($base, ComposeSource::GENERATED_PREFIX)) {
+                continue;
+            }
+            if (is_file($dir . '/' . $file)) {
+                $files[] = $file;
+            }
+        }
+
+        return array_values(array_unique($files));
     }
 
     /**

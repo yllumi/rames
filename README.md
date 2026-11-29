@@ -11,7 +11,7 @@
 ## Fitur Singkat
 
 - **Multi-user & sharing** — role global admin/member, kepemilikan app, dan sharing per app (viewer/operator/owner).
-- **Create & deploy app** — dari URL repo Git, compose paste/upload, atau template; build & `docker compose up` berjalan async.
+- **Create & deploy app** — dari URL repo Git, compose paste/upload, template, atau folder project yang sudah ada di host (deploy in-place); build & `docker compose up` berjalan async.
 - **Domain & SSL** — subdomain otomatis, satu custom domain utama + hingga 20 domain tambahan (alias) per app, SSL Let's Encrypt per domain, serta domain parking.
 - **Operasional container** — rebuild/stop/start/delete, log, terminal, file manager, dan batas CPU/RAM per service.
 - **Database & backup** — Adminer tanpa port publik; backup volume harian ke S3 via restic (dump logis untuk database).
@@ -60,6 +60,25 @@ curl -fsSL https://raw.githubusercontent.com/yllumi/rames/main/install.agent.sh 
 Default instalasi di `/opt/rames-agent`; agent **menolak** menimpa direktori dashboard. Setelah installer mencetak blok onboarding (URL, token, fingerprint, PEM), tambahkan server di dashboard lewat **Servers → Add Server**, lalu **Test connection**.
 
 > Detail multi-server, firewall, dan rotasi token/sertifikat: [`DETAILS.md`](./DETAILS.md#menambah-server-kedua) · [`agent/README.md`](./agent/README.md).
+
+## Mode Folder project (Opsional, Admin)
+
+Mendaftarkan project `docker compose` yang **sudah ada** di host sebagai app — Rames menjalankan compose **in-place** di folder itu (`build:` didukung, folder tidak disalin). Tab **Folder project** hanya muncul untuk admin dan hanya bila allowlist diisi.
+
+1. Tentukan root folder project dan **mount path-identik** ke container dashboard (`source == target`), mis. di `docker-compose.yml`:
+
+   ```yaml
+       volumes:
+         - "${PWD}:${PWD}"
+         - "/srv/projects:/srv/projects"   # path kiri == kanan
+   ```
+
+   Default tanpa env: `{proyek}/.local-projects` — sudah di-mount otomatis, jadi cukup menaruh folder project di sana.
+2. Isi `.env`: `LOCAL_PROJECTS_ROOT=/srv/projects` (satu root) atau `LOCAL_PROJECTS_ROOTS=/srv/projects:/srv/arsip` (banyak root, dipisah `:`/`,`; menang bila diisi). Opsional `LOCAL_PROJECT_MAX_ENTRIES=300`.
+3. `docker compose up -d` untuk recreate container (env dibaca saat container dibuat).
+4. Login sebagai admin → `/apps/create` → tab **Folder project** → pilih folder (compose harus di root folder) → konfirmasi.
+
+Rames menulis override-nya ke `<folder>/.rames/` dan **tidak pernah** menimpa compose milik Anda; menghapus app hanya **melepas record** (container & folder tetap berjalan). Syarat & batasan lengkap: [`SPECS.md` §7.2d](./docs/SPECS.md) · [`DETAILS.md`](./DETAILS.md#konfigurasi-env).
 
 ## Dokumentasi Lain
 

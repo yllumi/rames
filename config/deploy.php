@@ -45,6 +45,28 @@ if (!in_array($ramesMode, ['dashboard', 'agent'], true)) {
     $ramesMode = 'dashboard';
 }
 
+// Root folder project yang boleh didaftarkan lewat mode "Folder project" di
+// /apps/create (deploy in-place). `LOCAL_PROJECTS_ROOTS` (banyak root, dipisah
+// `:` atau `,`) menang atas `LOCAL_PROJECTS_ROOT` (satu root). Kosong ⇒ fitur
+// nonaktif (tab tidak tampil). Nilai wajib path absolut di host dan **wajib
+// di-mount path-identik** ke container dashboard — path yang tidak terlihat dari
+// container diperlakukan tidak ada (tanpa fallback ke path lain).
+$localProjectRootsRaw = getenv('LOCAL_PROJECTS_ROOTS');
+if (!is_string($localProjectRootsRaw) || trim($localProjectRootsRaw) === '') {
+    $localProjectRootsRaw = getenv('LOCAL_PROJECTS_ROOT');
+}
+$localProjectRoots = [];
+if (is_string($localProjectRootsRaw) && trim($localProjectRootsRaw) !== '') {
+    foreach (preg_split('/[:,]/', $localProjectRootsRaw) ?: [] as $localProjectRoot) {
+        $localProjectRoot = rtrim(str_replace('\\', '/', trim($localProjectRoot)), '/');
+        if ($localProjectRoot === '' || $localProjectRoot === '/' || !str_starts_with($localProjectRoot, '/')) {
+            continue;
+        }
+        $localProjectRoots[] = $localProjectRoot;
+    }
+    $localProjectRoots = array_values(array_unique($localProjectRoots));
+}
+
 // Lokasi basis data SQLite (fondasi migrasi JSON → SQLite). `database_path`
 // tetap dipakai untuk keys/env/restic, jadi tidak diubah.
 $sqliteDir = getenv('RAMES_DB_DIR') ?: (base_path() . '/database');
@@ -82,6 +104,14 @@ return [
 
     // Domain dasar; subdomain app = {name}.{app_domain}
     'app_domain' => getenv('APP_DOMAIN') ?: 'example.com',
+
+    // Izinkan **domain non-publik** (`.local`, `.test`, `.internal`, …) sebagai
+    // custom domain utama & domain tambahan app — khusus lingkungan development
+    // (mis. `demo.dockerdeploy.local`). Default nonaktif: produksi hanya menerima
+    // FQDN publik. SSL/HTTPS TIDAK pernah tersedia untuk domain non-publik
+    // (`SslIssuer::isPublicDomain()` tetap menolak), jadi aktifkan hanya di host
+    // yang memang dilayani lewat HTTP/resolver lokal.
+    'allow_local_domains' => $billingBool('ALLOW_LOCAL_DOMAINS', false),
 
     // Port akses dashboard dari luar (informasional)
     'app_port' => (int) (getenv('APP_PORT') ?: 8000),
@@ -225,6 +255,15 @@ return [
     // Batas ukuran file `.env` yang di-upload di tab Environment (256 KiB —
     // file env hanya berisi pasangan KEY=VALUE, bukan berkas besar).
     'env_upload_max_bytes' => (int) (getenv('ENV_UPLOAD_MAX_BYTES') ?: 262144),
+
+    // Create app mode "folder project" (deploy in-place folder milik user).
+    // Allowlist root (lihat parsing di atas); kosong = fitur nonaktif. Folder di
+    // dalam root ini diinspeksi read-only; berkas override dashboard ditulis ke
+    // `<folder>/.rames/` sehingga isi folder user tidak pernah ditimpa.
+    'local_project_roots' => $localProjectRoots,
+    // Batas jumlah entri per listing modal browser (300 default) agar respons
+    // endpoint browse tetap kecil walau folder berisi ribuan direktori.
+    'local_project_max_entries' => (int) (getenv('LOCAL_PROJECT_MAX_ENTRIES') ?: 300),
 
     // Galeri template app siap-pakai (docs/SPECS.md §7.2b). Satu template = satu
     // direktori di bawah path ini: `template.yml` (metadata + deklarasi env),

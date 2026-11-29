@@ -2,7 +2,7 @@
   <div class="tab-pane fade" id="tab-env" role="tabpanel" aria-labelledby="tab-env-btn">
     <?php
     $envVars = is_array($app['env'] ?? null) ? $app['env'] : [];
-    $envExampleExists = empty($isRemoteServer) && is_file((string) config('deploy.apps_path') . '/' . $app['name'] . '/.env.example');
+    $envExampleExists = empty($isRemoteServer) && is_file(\app\library\Deploy\AppDirectory::of($app) . '/.env.example');
     ?>
 
     <section class="card mb-4">

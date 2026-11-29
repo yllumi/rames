@@ -6,6 +6,8 @@ namespace app\controller\app;
 use app\library\Agent\AgentError;
 use app\library\Billing\InsufficientCredits;
 use app\library\Deploy\AgentDeployer;
+use app\library\Deploy\AppDirectory;
+use app\library\Deploy\ComposeOverrides;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\ContainerNames;
 use app\library\Deploy\DeployerFactory;
@@ -120,17 +122,28 @@ class ContainerController extends AppArtifactControllerBase
         }
 
         try {
+            // Layout berkas override app ini (`.rames/` untuk app folder project).
+            $overrides = ComposeOverrides::forApp($app, $dir);
+
             // 1) Tulis override dulu — gagal => state apps.json tidak berubah.
             $composeFiles = $app['compose_files'] ?? ['docker-compose.yml'];
-            (new NetworkManager())->sync(['name' => $app['name'], 'external_networks' => $selected], $dir, $composeFiles);
+            // Dokumen app penuh (bukan array parsial): `NetworkManager` membaca
+            // `external_networks` dari record, dan layout menentukan direktori
+            // tulis override.
+            $networksApp = $app;
+            $networksApp['external_networks'] = $selected;
+            (new NetworkManager())->sync($networksApp, $dir, $composeFiles, $overrides);
 
             // 2) Persist ke apps.json (external_networks + compose_files).
-            $store->update($id, function (array &$s) use ($selected): void {
+            //    Entri lama dibandingkan dengan **nama lengkap** layout ini agar
+            //    `docker-compose.override.yml` milik user folder tetap utuh.
+            $networkEntry = $overrides->name(NetworkManager::OVERRIDE_FILE);
+            $store->update($id, function (array &$s) use ($selected, $networkEntry): void {
                 $s['external_networks'] = $selected;
                 $files = $s['compose_files'] ?? ['docker-compose.yml'];
-                $files = array_values(array_filter($files, static fn (string $f): bool => $f !== NetworkManager::OVERRIDE_FILE));
+                $files = array_values(array_filter($files, static fn (string $f): bool => $f !== $networkEntry));
                 if ($selected !== []) {
-                    $files[] = NetworkManager::OVERRIDE_FILE; // selalu terakhir
+                    $files[] = $networkEntry; // selalu terakhir
                 }
                 $s['compose_files'] = $files;
             });
@@ -198,29 +211,41 @@ class ContainerController extends AppArtifactControllerBase
             return $this->billingBlocked($request, $e);
         }
 
+        // Layout berkas override app ini (`.rames/` untuk app folder project).
+        $overrides = ComposeOverrides::forApp($app, $dir);
+
         try {
             $prefix = $this->resolveContainerPrefix(
                 (string) $app['name'],
                 ComposeSource::resolveMainFile($dir, $app),
-                (string) $request->post('container_prefix', '')
+                (string) $request->post('container_prefix', ''),
+                '',
+                $dir
             );
 
             // 1) Tulis file dulu — gagal => state apps.json tidak berubah.
             if ($prefix === '') {
-                ContainerNames::removeOverride($dir);
+                ContainerNames::removeOverride($dir, $overrides);
             } else {
-                ContainerNames::writeOverride($dir, array_keys(ContainerNames::services($dir, $composeFiles)), $prefix);
+                ContainerNames::writeOverride(
+                    $dir,
+                    array_keys(ContainerNames::services($dir, $composeFiles)),
+                    $prefix,
+                    $overrides
+                );
             }
 
             // 2) Persist prefix + compose_files (urutan tetap: reset → ports → names → lain).
-            $store->update($id, function (array &$s) use ($prefix, $composeFiles): void {
+            //    Perbandingan memakai nama lengkap layout ini, bukan basename.
+            $namesEntry = $overrides->name(ContainerNames::OVERRIDE_FILE);
+            $store->update($id, function (array &$s) use ($prefix, $composeFiles, $namesEntry): void {
                 $s['container_prefix'] = $prefix !== '' ? $prefix : null;
                 $files = array_values(array_filter(
                     $composeFiles,
-                    static fn (string $f): bool => $f !== ContainerNames::OVERRIDE_FILE
+                    static fn (string $f): bool => $f !== $namesEntry
                 ));
                 if ($prefix !== '') {
-                    $files[] = ContainerNames::OVERRIDE_FILE;
+                    $files[] = $namesEntry;
                 }
                 $s['compose_files'] = $this->orderComposeFiles($files);
             });
@@ -318,7 +343,13 @@ class ContainerController extends AppArtifactControllerBase
 
         try {
             // 1) Validasi → tulis/hapus file override → persist state (di library).
-            $result = ResourceLimits::persist($store, $app, $dir, (array) $request->post('limits', []));
+            $result = ResourceLimits::persist(
+                $store,
+                $app,
+                $dir,
+                (array) $request->post('limits', []),
+                ComposeOverrides::forApp($app, $dir)
+            );
             $limits = $result['limits'];
 
             // 2) Recreate container agar batas baru dipakai (tanpa build).
@@ -409,7 +440,8 @@ class ContainerController extends AppArtifactControllerBase
                 $store,
                 $app,
                 (array) $request->post('limits', []),
-                $services
+                $services,
+                ComposeOverrides::forApp($app, AppDirectory::of($app))
             );
             $limits = $result['limits'];
 
@@ -542,7 +574,14 @@ class ContainerController extends AppArtifactControllerBase
                 //    `$usedPorts` = [] : host port tidak berubah, jadi tidak ada
                 //    konflik host baru yang perlu diperiksa (parameter signature
                 //    `PortOverrides::persist()` dipertahankan).
-                $result = PortOverrides::persist($store, $app, $dir, $posted, []);
+                $result = PortOverrides::persist(
+                    $store,
+                    $app,
+                    $dir,
+                    $posted,
+                    [],
+                    ComposeOverrides::forApp($app, $dir)
+                );
                 $app = $result['app'];
 
                 // 2) Recreate container tanpa build; host port (target
@@ -602,7 +641,14 @@ class ContainerController extends AppArtifactControllerBase
 
             // 1) Validasi + persist metadata saja (tidak ada artefak lokal).
             //    `$usedPorts` = [] : host port tidak berubah.
-            PortOverrides::persistMetadata($store, $app, $posted, $rows, []);
+            PortOverrides::persistMetadata(
+                $store,
+                $app,
+                $posted,
+                $rows,
+                [],
+                ComposeOverrides::forApp($app, AppDirectory::of($app))
+            );
 
             // 2) Serahkan penerapan ke worker agent (`up -d` tanpa build).
             $store->update($id, static function (array &$s): void {

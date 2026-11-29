@@ -12,6 +12,7 @@ use app\library\Billing\InsufficientCredits;
 use app\library\Billing\Pricing;
 use app\library\Billing\ServerRates;
 use app\library\Deploy\AgentDeployer;
+use app\library\Deploy\AppDirectory;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeploySpawner;
@@ -159,7 +160,9 @@ abstract class AppControllerBase
             return null;
         }
 
-        $dir = (string) config('deploy.apps_path') . '/' . (string) ($app['name'] ?? '');
+        // Direktori kerja app dari satu sumber kebenaran: app folder project
+        // memakai folder user-nya (`compose_dir`), app lain `apps_path/{name}`.
+        $dir = AppDirectory::of($app);
         if (!is_dir($dir)) {
             flash_set('error', 'Direktori app tidak ada. App mungkin sudah dihapus.');
 

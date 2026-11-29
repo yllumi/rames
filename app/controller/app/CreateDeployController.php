@@ -4,8 +4,11 @@ declare(strict_types=1);
 namespace app\controller\app;
 
 use app\library\Agent\AgentClient;
+use app\library\Auth\AppAccessDenied;
 use app\library\Billing\InsufficientCredits;
 use app\library\Billing\Pricing;
+use app\library\Deploy\AppDirectory;
+use app\library\Deploy\ComposeOverrides;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeployWorkerLauncher;
@@ -53,6 +56,14 @@ class CreateDeployController extends CreateController
             return redirect('/apps/create');
         }
 
+        // Mode "Folder project" admin-only. `pending_app` folder bisa bertahan di
+        // session setelah user diturunkan dari admin (role disinkronkan tiap
+        // request, pending tidak) → tolak di sini dengan 404, bukan 403.
+        if (AppDirectory::isFolder((array) $pending) && !is_admin(current_user())) {
+            $request->session()->delete('pending_app');
+            throw new AppAccessDenied();
+        }
+
         // Server target yang dipilih di langkah analisis (kosong = server lokal).
         // Validasi ulang fail-fast: registry server bisa berubah di antara dua
         // langkah (server dihapus/dinonaktifkan) — jangan sampai halaman
@@ -69,7 +80,9 @@ class CreateDeployController extends CreateController
         $pending['server_id'] = $serverId;
 
         // Base compose sudah ada di disk (hasil clone/upload langkah analisis).
-        $dir = (string) config('deploy.apps_path') . '/' . $pending['name'];
+        // App folder project memakai folder user itu sendiri sebagai direktori
+        // kerja (`AppDirectory`, satu sumber kebenaran).
+        $dir = AppDirectory::ofPending($pending);
 
         // Data subdomain untuk ditampilkan/diedit di halaman konfirmasi: FQDN
         // efektif + label + flag "eksplisit" (field terisi, bukan fallback name).
@@ -113,6 +126,13 @@ class CreateDeployController extends CreateController
             return redirect('/apps/create');
         }
 
+        // Mode "Folder project" admin-only (cek OTORISASI sebelum efek samping
+        // apa pun: `createAndDeploy()` menulis `<folder>/.rames/` di host).
+        if (AppDirectory::isFolder((array) $pending) && !is_admin(current_user())) {
+            $request->session()->delete('pending_app');
+            throw new AppAccessDenied();
+        }
+
         $serviceInput = (array) $request->post('services', []);
         $primarySelection = (string) $request->post('primary', '');
 
@@ -151,7 +171,8 @@ class CreateDeployController extends CreateController
                 (string) $pending['name'],
                 (string) $pending['compose_file'],
                 (string) $request->post('container_prefix', ''),
-                $serverId
+                $serverId,
+                AppDirectory::ofPending($pending)
             );
         } catch (\Throwable $e) {
             $this->persistEnvDraft($request, $pending, $envInput);
@@ -388,7 +409,12 @@ class CreateDeployController extends CreateController
             DeployerFactory::createFor($server)->ensureWritable();
         }
 
-        $dir = (string) config('deploy.apps_path') . '/' . $pending['name'];
+        // Direktori kerja app: folder user untuk app folder project, atau
+        // `apps_path/{name}` untuk app clone/upload compose (perilaku lama).
+        $dir = AppDirectory::ofPending($pending);
+        // Layout berkas override milik Rames: `<folder>/.rames/` untuk app folder,
+        // direktori app itu sendiri untuk app lain.
+        $overrides = ComposeOverrides::forPending($pending, $dir);
         $agentServer = !ServerResolver::isLocal($server);
 
         // Rencana host port pilihan user (server **agent**): disimpan di metadata
@@ -407,7 +433,13 @@ class CreateDeployController extends CreateController
         // dibuat worker di agent dari metadata app ini.
         $localArtifacts = is_dir($dir) && !$agentServer;
 
-        $composeFiles = [$pending['compose_file']];
+        // Daftar awal compose milik app: base compose + override milik user
+        // (mode folder project mendaftarkan `docker-compose.override.yml` user
+        // sebagai file compose read-only agar semantik compose-nya dihormati).
+        $composeFiles = array_values(array_map(
+            'strval',
+            (array) ($pending['compose_files'] ?? [$pending['compose_file']])
+        ));
         if ($agentServer) {
             $composeFiles = $this->agentComposeFiles(
                 (string) $pending['compose_file'],
@@ -424,17 +456,17 @@ class CreateDeployController extends CreateController
 
             // Batas CPU/memori (admin saja) — file override ditulis SEBELUM entri
             // apps.json dibuat; kegagalan ⇒ pemanggil membersihkan direktori app.
-            if ($localArtifacts && ResourceLimits::writeOverride($dir, [$pending['compose_file']], $limits)) {
-                $composeFiles[] = ResourceLimits::OVERRIDE_FILE;
+            if ($localArtifacts && ResourceLimits::writeOverride($dir, [$pending['compose_file']], $limits, $overrides)) {
+                $composeFiles[] = $overrides->name(ResourceLimits::OVERRIDE_FILE);
             }
 
             if ($env !== [] && $localArtifacts) {
-                $composeFiles[] = EnvManager::OVERRIDE_FILE;
+                $composeFiles[] = $overrides->name(EnvManager::OVERRIDE_FILE);
                 $composeFiles = $this->orderComposeFiles($composeFiles);
 
                 $envManager = new EnvManager();
                 $envManager->write((string) $pending['name'], $env);
-                $envManager->writeOverride($dir, $composeFiles, $env);
+                $envManager->writeOverride($dir, $composeFiles, $env, $overrides);
             } else {
                 // Nilai env tetap dipersist di `apps.json` (`$appData['env']`) supaya
                 // worker di server target bisa menulis override-nya sendiri.
@@ -470,6 +502,15 @@ class CreateDeployController extends CreateController
             'ssh_key' => $pending['ssh_key'] ?? null,
             'containers' => [],
         ];
+
+        // App folder project: penanda origin + direktori kerja (folder user) +
+        // waktu pendaftaran. `compose_files` di atas memakai entri berprefiks
+        // `.rames/`, jadi seluruh pembaca lama (`$dir . '/' . $file`) tetap benar.
+        if (AppDirectory::isFolder($pending)) {
+            $appData['origin'] = AppDirectory::ORIGIN_FOLDER;
+            $appData['compose_dir'] = $dir;
+            $appData['folder_registered_at'] = date('c');
+        }
 
         // Rencana host port (server agent) ikut metadata app: `AgentArtifactPackager`
         // membangkitkan override port dari field ini saat job berangkat, sehingga

@@ -1,12 +1,16 @@
 <?php $pageTitle = 'Create App'; $active = 'apps'; ?>
 <?php
-// Tiga mode create app:
+// Empat mode create app:
 //   git      — clone repo yang berisi docker-compose.yml (default)
 //   compose  — paste/upload docker-compose.yml + file pendukung (tanpa repo Git),
 //              untuk app dengan image prebuilt (tanpa build context).
 //   template — galeri template app siap-pakai (compose prebuilt yang sudah
 //              disiapkan di folder `templates/<slug>/`, docs/SPECS.md §7.2b).
-$mode = in_array(($mode ?? 'git'), ['compose', 'template'], true) ? (string) $mode : 'git';
+//   folder   — daftarkan project compose yang SUDAH ADA di folder server lokal
+//              (deploy in-place, `build:` didukung). Admin-only dan hanya aktif
+//              bila allowlist env `LOCAL_PROJECTS_ROOTS` diisi; Rames menulis
+//              berkas override-nya ke `<folder>/.rames/` (docs/SPECS.md §7.2).
+$mode = in_array(($mode ?? 'git'), ['compose', 'template', 'folder'], true) ? (string) $mode : 'git';
 $templates = $templates ?? [];
 
 // State tambahan: saat clone repo private gagal, form dirender ulang bersama
@@ -24,6 +28,29 @@ $formBranch = $form_branch ?? 'main';
 // Nilai form mode compose dipertahankan saat validasi gagal.
 $formCompose = $form_compose ?? '';
 $composeError = $compose_error ?? null;
+
+// Mode "Folder project" (deploy in-place). Semua variabel opsional: view tetap
+// aman bila controller belum mengirimnya (mode folder otomatis tidak aktif).
+$folderAvailable = (bool) ($folderAvailable ?? false);
+$folderRoots = is_array($folderRoots ?? null)
+    ? array_values(array_filter(
+        $folderRoots,
+        static fn (mixed $root): bool => is_string($root) && trim($root) !== ''
+    ))
+    : [];
+$folderErrorValue = $folderError ?? null;
+$folderError = is_string($folderErrorValue) && trim($folderErrorValue) !== ''
+    ? trim($folderErrorValue)
+    : null;
+// Path folder yang dipertahankan saat validasi gagal (bukan path final —
+// server memvalidasi ulang allowlist & isi folder).
+$formFolder = is_string($formFolder ?? null) ? trim((string) $formFolder) : '';
+if ($mode === 'folder' && !$folderAvailable) {
+    // Pertahanan berlapis: tab folder tidak dirender tanpa allowlist env, jadi URL
+    // `?mode=folder` yang diketik manual jatuh kembali ke mode Git. Server tetap
+    // menolak `POST /apps/create/folder` (otorisasi + allowlist).
+    $mode = 'git';
+}
 
 // Pemilih server tujuan (multi-server: docs/SPECS.md §2a, docs/ARCHITECTURE.md §5.22).
 // Payload dari `CreateController::serverFormContext()`: `servers`,
@@ -150,7 +177,7 @@ $breadcrumbs = [
 <div class="page-head mb-4">
   <div>
     <h1 class="h3 mb-1">Create App</h1>
-    <p class="text-muted mb-0">Pilih sumber app: clone repo Git, paste/upload <code>docker-compose.yml</code>, atau pakai template siap-pakai.</p>
+    <p class="text-muted mb-0">Pilih sumber app: clone repo Git, paste/upload <code>docker-compose.yml</code>, pakai template siap-pakai<?= $folderAvailable ? ', atau daftarkan folder project yang sudah ada di server' : '' ?>.</p>
   </div>
 </div>
 
@@ -165,6 +192,12 @@ $breadcrumbs = [
   <li class="nav-item">
     <a class="nav-link <?= $mode === 'compose' ? 'active' : '' ?>" href="<?= e($wizardNavUrl('/apps/create?mode=compose')) ?>" <?= $mode === 'compose' ? 'aria-current="page"' : '' ?>>Compose (paste / upload)</a>
   </li>
+  <?php // Tab folder paling kanan dan hanya dirender bila allowlist folder aktif. ?>
+  <?php if ($folderAvailable): ?>
+  <li class="nav-item">
+    <a class="nav-link <?= $mode === 'folder' ? 'active' : '' ?>" href="<?= e($wizardNavUrl('/apps/create?mode=folder')) ?>" <?= $mode === 'folder' ? 'aria-current="page"' : '' ?>>Folder project</a>
+  </li>
+  <?php endif; ?>
 </ul>
 </nav>
 
@@ -401,6 +434,99 @@ $logoMap = template_logo_map();
 <?php endforeach; ?>
 <?php endif; ?>
 
+<?php elseif ($mode === 'folder'): ?>
+<div class="card form-card">
+  <div class="card-body p-4">
+    <p class="text-muted small">
+      Daftarkan project <strong>docker compose yang sudah ada di folder server lokal ini</strong>. Rames
+      menjalankan <code>docker compose</code> langsung di folder tersebut (<em>in-place</em>) lalu mengelola
+      port, domain, SSL, env, dan limit resource lewat berkas override-nya sendiri.
+    </p>
+
+    <?php if ($folderError !== null): ?>
+    <div class="alert alert-warning" role="alert">
+      <strong>Folder ditolak:</strong> <?= e($folderError) ?>
+    </div>
+    <?php endif; ?>
+
+    <div class="mb-3">
+      <label class="form-label">Server tujuan</label>
+      <p class="form-text mb-0">
+        Hanya server <strong>lokal</strong> — folder project harus terlihat oleh dashboard ini. Untuk app di
+        server lain, gunakan mode <a href="<?= e($wizardNavUrl('/apps/create')) ?>">Clone repo Git</a>.
+      </p>
+    </div>
+
+    <form method="post" action="/apps/create/folder">
+      <?= csrf_field() ?>
+
+      <div class="mb-3">
+        <label class="form-label" for="folder-name">Nama app (slug)</label>
+        <input type="text" class="form-control" id="folder-name" name="name" placeholder="myapp" value="<?= e($formName) ?>" required>
+        <div class="form-text">
+          Hanya huruf kecil a-z, angka, dan strip (-). Dipakai sebagai nama <strong>project compose</strong>
+          (bukan nama folder) dan subdomain default.
+        </div>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="folder-subdomain">Subdomain <span class="text-muted small">(opsional)</span></label>
+        <input type="text" class="form-control mono" id="folder-subdomain" name="subdomain" value="<?= e($formSubdomain) ?>"
+               placeholder="myapp-7k2x9p" pattern="[a-z0-9](?:[a-z0-9-]*[a-z0-9])?" maxlength="63" autocomplete="off"
+               title="Huruf kecil a-z, angka, dan strip (-) saja; tidak boleh diawali/diakhiri strip; maksimal 63 karakter."
+               style="max-width:360px;">
+        <div class="form-text">
+          Kosongkan = pakai nama app. Dipakai untuk vhost Nginx &amp; sertifikat SSL
+          (<span class="mono">{subdomain}.<?= e((string) config('deploy.app_domain')) ?></span>).
+          Terisi otomatis saat Anda mengetik nama app — boleh diubah.
+        </div>
+      </div>
+
+      <div class="mb-3">
+        <label class="form-label" for="folder-path">Path folder project</label>
+        <div class="d-flex flex-wrap align-items-start gap-2">
+          <input type="text" class="form-control mono" id="folder-path" name="folder" value="<?= e($formFolder) ?>"
+                 placeholder="/srv/projects/myapp" required autocomplete="off" spellcheck="false"
+                 aria-describedby="folder-path-help" style="max-width:520px;">
+          <?php // Tombol hanya jalan pintas: tanpa JS, path absolut bisa diketik langsung. ?>
+          <button type="button" class="btn btn-outline-secondary" id="folder-browse"
+                  aria-haspopup="dialog" aria-controls="folder-picker-modal"
+                  title="Telusuri folder di server" aria-label="Telusuri folder di server"><?= svg_icon('folder') ?> Telusuri</button>
+        </div>
+        <div class="form-text" id="folder-path-help">
+          Path <strong>absolut</strong> folder yang berisi <code>docker-compose.yml</code> di level teratas folder
+          itu. Boleh diketik langsung; tombol <em>Telusuri</em> hanya membantu memilih.
+        </div>
+        <?php if ($folderRoots !== []): ?>
+        <div class="form-text">
+          Folder yang diizinkan (allowlist server):
+          <ul class="mb-0 ps-3">
+            <?php foreach ($folderRoots as $folderRoot): ?>
+            <li class="mono text-break"><?= e($folderRoot) ?></li>
+            <?php endforeach; ?>
+          </ul>
+        </div>
+        <?php endif; ?>
+      </div>
+
+      <div class="alert alert-secondary small" role="alert">
+        <ul class="mb-0 ps-3">
+          <li><code>docker-compose.yml</code> dibaca di <strong>root folder</strong> — sub-folder tidak dicari.</li>
+          <li><code>build:</code> didukung: image di-build in-place dari konteks di folder ini.</li>
+          <li>Rames menulis berkas override ke <span class="mono">&lt;folder&gt;/.rames/</span>; berkas compose milik Anda tidak ditimpa.</li>
+          <li>Project compose memakai <strong>nama app</strong> di atas, jadi container lama dengan nama project lain tidak dipakai ulang.</li>
+          <li>Folder project <strong>tidak dihapus</strong> saat app dihapus dari Rames (hanya record &amp; konfigurasi Rames yang dilepas).</li>
+        </ul>
+      </div>
+
+      <div class="d-flex gap-2">
+        <button type="submit" class="btn btn-primary">Daftarkan Folder</button>
+        <a class="btn btn-outline-secondary" href="/apps">Batal</a>
+      </div>
+    </form>
+  </div>
+</div>
+
 <?php else: ?>
 <div class="card form-card">
   <div class="card-body p-4">
@@ -506,6 +632,42 @@ $logoMap = template_logo_map();
 </div>
 <?php endif; ?>
 
+<?php if ($mode === 'folder'): ?>
+<!-- Pemilih folder project: daftar direktori dari GET /api/local-projects (dibatasi
+     allowlist server). Logika di /js/local-folder.js; semua teks dari server
+     dirender lewat textContent/createTextNode (anti-XSS), ikon via ramesIconNode(). -->
+<div class="modal fade" id="folder-picker-modal" tabindex="-1" aria-labelledby="folder-picker-title" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5 mb-0" id="folder-picker-title"><?= svg_icon('folder') ?> Pilih folder project</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
+      </div>
+      <div class="modal-body">
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="folder-picker-up"
+                  title="Naik ke folder induk" aria-label="Naik ke folder induk" disabled><?= svg_icon('arrow-up') ?> Naik</button>
+          <nav aria-label="Lokasi folder" class="flex-grow-1" style="min-width:0;">
+            <ol class="breadcrumb mb-0 small flex-nowrap" id="folder-picker-breadcrumb" style="overflow-x:auto;"></ol>
+          </nav>
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="folder-picker-refresh"
+                  title="Muat ulang daftar folder" aria-label="Muat ulang daftar folder"><?= svg_icon('refresh') ?> Muat ulang</button>
+        </div>
+        <div class="d-flex flex-wrap gap-2 mb-2" id="folder-picker-roots"></div>
+        <div id="folder-picker-alert" class="alert alert-danger py-2 small d-none" role="alert"></div>
+        <ul class="list-group list-group-flush" id="folder-picker-entries" aria-label="Daftar sub-folder" tabindex="-1"></ul>
+        <p class="text-muted small mb-0 mt-2" id="folder-picker-status" role="status" aria-live="polite"></p>
+      </div>
+      <div class="modal-footer">
+        <span class="me-auto small text-muted mono text-break" id="folder-picker-current"></span>
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Batal</button>
+        <button type="button" class="btn btn-primary" id="folder-picker-choose" disabled>Pilih folder ini</button>
+      </div>
+    </div>
+  </div>
+</div>
+<?php endif; ?>
+
 <script>
 function copyFormKey() {
   var t = document.getElementById('ssh-pubkey-form');
@@ -561,7 +723,12 @@ function copyFormKey() {
 
   wire('name', 'subdomain');
   wire('compose-name', 'compose-subdomain');
+  wire('folder-name', 'folder-subdomain');
 })();
 </script>
+
+<?php if ($mode === 'folder'): ?>
+<script src="/js/local-folder.js?v=1"></script>
+<?php endif; ?>
 
 <?php include app_path() . '/view/partials/footer.php'; ?>

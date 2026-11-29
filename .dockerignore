@@ -24,6 +24,9 @@
 /database/
 /webroot/
 /secrets/
+# Root folder project mode "Folder project" (/apps/create) — isi folder user
+# (sumber, .env, kunci) TIDAK boleh ikut menjadi build context image dashboard.
+/.local-projects/
 
 # Riwayat git, dependensi, dan tes tidak dipakai untuk membangun image
 /.git/

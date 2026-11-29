@@ -42,9 +42,12 @@ use RuntimeException;
  * menyentuh store) — pemanggil yang menentukan cakupan server lewat
  * `$onlyServerId` (biasanya `AppStore::serverIdOf()`).
  *
- * Validasi input memakai {@see SslIssuer::isPublicDomain()} (sumber yang sama
- * dengan jalur SSL) supaya alias yang tersimpan pasti bisa di-SSL-kan; nama
- * dengan TLD `.local`/`.internal` dsb. ditolak — sama seperti `custom_domain`.
+ * Validasi input memakai {@see self::isValidFqdn()}: domain publik (sumber yang
+ * sama dengan jalur SSL) diterima selalu; domain **non-publik** (`.local`,
+ * `.test`, `.internal`, …) hanya diterima bila `ALLOW_LOCAL_DOMAINS` aktif —
+ * opsi khusus lingkungan development. Untuk domain non-publik, SSL tetap
+ * **tidak** tersedia (Let's Encrypt tidak menerbitkan sertifikatnya), lihat
+ * {@see SslIssuer::isPublicDomain()}.
  */
 final class AppDomains
 {
@@ -73,17 +76,60 @@ final class AppDomains
     }
 
     /**
-     * FQDN publik yang sah? (wajib ber-titik — minimal dua label — dan lolos
-     * {@see SslIssuer::isPublicDomain()}).
+     * FQDN yang sah untuk dipakai sebagai domain app?
+     *
+     *  - domain **publik** (lolos {@see SslIssuer::isPublicDomain()}) → selalu
+     *    diterima (wajib ber-titik / minimal dua label);
+     *  - domain **non-publik** (akhiran {@see SslIssuer::RESERVED_SUFFIXES},
+     *    mis. `demo.dockerdeploy.local`) → hanya diterima bila
+     *    `deploy.allow_local_domains` (`ALLOW_LOCAL_DOMAINS`) aktif **dan**
+     *    sintaksnya FQDN yang aman untuk `server_name` Nginx.
+     *
+     * @param bool|null $allowLocal null = baca config `deploy.allow_local_domains`
+     *                              (seam uji: bisa dipaksa tanpa mengubah env)
      */
-    public static function isValidFqdn(string $domain): bool
+    public static function isValidFqdn(string $domain, ?bool $allowLocal = null): bool
     {
         $domain = self::normalizeDomain($domain);
         if ($domain === '' || !str_contains($domain, '.')) {
             return false;
         }
+        if (SslIssuer::isPublicDomain($domain)) {
+            return true;
+        }
 
-        return SslIssuer::isPublicDomain($domain);
+        $allowLocal ??= (bool) config('deploy.allow_local_domains', false);
+
+        return $allowLocal && self::isReservedFqdn($domain);
+    }
+
+    /**
+     * FQDN berakhiran domain non-publik (dev) dengan sintaks aman untuk
+     * `server_name` Nginx: label `[a-z0-9-]`, tanpa wildcard/skema/path/`..`,
+     * bukan IP literal, maks 253 byte, TLD alfabet ≥2.
+     */
+    public static function isReservedFqdn(string $domain): bool
+    {
+        $d = self::normalizeDomain($domain);
+        if ($d === '' || strlen($d) > 253 || str_contains($d, '..') || $d === 'localhost') {
+            return false;
+        }
+        if (filter_var($d, FILTER_VALIDATE_IP) !== false) {
+            return false;
+        }
+
+        $reserved = false;
+        foreach (SslIssuer::RESERVED_SUFFIXES as $suffix) {
+            if (str_ends_with($d, $suffix)) {
+                $reserved = true;
+                break;
+            }
+        }
+        if (!$reserved) {
+            return false;
+        }
+
+        return preg_match('/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/', $d) === 1;
     }
 
     /**
@@ -372,16 +418,18 @@ final class AppDomains
      * Pastikan `$domain` boleh ditambahkan sebagai alias app ini.
      *
      * @param array<string,mixed> $app
+     * @param bool|null           $allowLocal null = config `deploy.allow_local_domains`
      * @throws RuntimeException FQDN tidak valid, duplikat, sama dengan
      *                          subdomain/domain utama app ini, atau batas
      *                          {@see self::MAX_ALIASES} tercapai.
      */
-    public static function assertAliasAddable(array $app, string $domain): void
+    public static function assertAliasAddable(array $app, string $domain, ?bool $allowLocal = null): void
     {
         $domain = self::normalizeDomain($domain);
+        $allowLocal ??= (bool) config('deploy.allow_local_domains', false);
 
-        if (!self::isValidFqdn($domain)) {
-            throw new RuntimeException('Domain tambahan harus FQDN publik yang valid (mis. alias.example.org).');
+        if (!self::isValidFqdn($domain, $allowLocal)) {
+            throw new RuntimeException(self::invalidDomainMessage($allowLocal, 'Domain tambahan'));
         }
 
         if (self::hasAlias($app, $domain)) {
@@ -400,6 +448,24 @@ final class AppDomains
         if (count(self::aliases($app)) >= self::MAX_ALIASES) {
             throw new RuntimeException('Maksimal ' . self::MAX_ALIASES . ' domain tambahan per app.');
         }
+    }
+
+    /**
+     * Pesan penolakan domain yang seragam untuk alias & domain utama.
+     *
+     * Saat `ALLOW_LOCAL_DOMAINS` aktif, pesan menyebut domain non-publik
+     * diperbolehkan (sekaligus mengingatkan SSL tidak tersedia untuknya) supaya
+     * pengguna development tahu batasnya.
+     */
+    public static function invalidDomainMessage(bool $allowLocal, string $label = 'Domain'): string
+    {
+        if ($allowLocal) {
+            return $label . ' harus FQDN valid tanpa wildcard/skema/path — domain publik (mis. alias.example.org) '
+                . 'atau domain non-publik untuk development (mis. app.' . (string) config('deploy.app_domain', 'example.local') . '). '
+                . 'SSL/HTTPS tidak tersedia untuk domain non-publik.';
+        }
+
+        return $label . ' harus FQDN publik yang valid (mis. alias.example.org).';
     }
 
     /**
