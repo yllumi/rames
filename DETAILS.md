@@ -581,6 +581,9 @@ app/
 │   │                            #   ServerResolver, DeployWorkerLauncher, PortOverrides,
 │   │                            #   AppDirectory (direktori app), ComposeOverrides (layout `.rames/`),
 │   │                            #   LocalProjectFolder (allowlist mode folder project)
+│   ├── Deploy/Remote/           # pecahan operasi server agent: AgentContext, AgentService,
+│   │                            #   AgentJobRunner, AgentFileOps, AgentNetworkOps, AgentNginxSslOps,
+│   │                            #   AgentBackupOps (facade AgentDeployer hanya mendelegasikan)
 │   ├── Docker/                  # ComposeParser, DockerClient, DockerComposeRunner, PortManager, AppContainers
 │   ├── Errors/                  # Rekam Error: ErrorStore, ErrorReporter, ErrorRedactor,
 │   │                            #   ErrorRateLimiter, ErrorInput, ErrorFingerprint, ErrorQuery

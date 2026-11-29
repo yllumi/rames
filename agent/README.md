@@ -44,9 +44,9 @@ Installer **tidak memasang paket apa pun** dan **tidak mengedit `nginx.conf`**
 ### Prasyarat SSL (sertifikat app di server ini)
 
 Penerbitan SSL app di server ini dijalankan **di server ini**, bukan di
-dashboard: tombol SSL → `AgentDeployer::issueSsl()` (`app/library/Deploy/AgentDeployer.php:1542`)
-→ job `ssl_issue` → `cli/deploy.php` mode `ssl_issue` → `SslIssuer` dengan
-**konfigurasi server ini**.
+dashboard: tombol SSL → `AgentDeployer::issueSsl()` → job `ssl_issue` di agent
+(`app/library/Deploy/Remote/AgentNginxSslOps.php`) → `cli/deploy.php` mode
+`ssl_issue` → `SslIssuer` dengan **konfigurasi server ini**.
 
 - **Port web publik `80` & `443` terbuka di firewall server ini** — HTTP-01
   `--webroot` divalidasi Let's Encrypt **dari internet**, jadi allowlist IP di

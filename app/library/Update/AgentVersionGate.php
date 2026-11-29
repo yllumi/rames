@@ -32,7 +32,8 @@ use app\library\Agent\AgentError;
  * (allowlist `AgentJobController::OPS`), bukan di tebakan control plane.
  *
  * Kelas ini statis murni (tanpa I/O, tanpa jaringan) ⇒ aman dipanggil di worker
- * Webman persistent dan dipakai bersama oleh `AgentDeployer` (op app),
+ * Webman persistent dan dipakai bersama oleh `Remote\AgentJobRunner`
+ * (op app & op server), `Remote\AgentBackupOps` (restore arsip),
  * `ServerController` (status + aksi update agen), dan `cli/deploy.php`
  * (pemeriksaan sisi agen).
  */
