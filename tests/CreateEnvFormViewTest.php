@@ -17,7 +17,11 @@ use PHPUnit\Framework\TestCase;
  *  (iii) draft isian user (setelah create gagal) menimpa nilai prefill,
  *  (iv)  data template rusak (key tidak valid / bentuk aneh) diabaikan tanpa
  *        warning PHP — harness mengubah warning menjadi exception,
- *  (v)   tombol "Tambah variabel" (`env_extra[...]`) selalu tersedia.
+ *  (v)   tombol "Tambah variabel" (`env_extra[...]`) selalu tersedia,
+ *  (vi)  tombol global `#create-env-toggle-all` ada, label awalnya
+ *        "Tampilkan semua" (`aria-pressed="false"`), dan setiap baris env
+ *        bertanda `data-env-row` agar toggle global menjangkau semuanya —
+ *        sama seperti tab Environment halaman detail app.
  *
  * Sama seperti `CreateWizardServerPickerTest`: view dirender di proses terpisah
  * dengan helper global di-stub, tanpa menyentuh store/Docker/database.
@@ -189,6 +193,27 @@ final class CreateEnvFormViewTest extends TestCase
         self::assertStringContainsString('id="create-env-add-row"', $html);
         self::assertStringContainsString('env_extra[', $html);
         self::assertStringContainsString('docker-compose.yml', $html);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testTombolTampilkanSembunyikanSemuaNilaiEnv(): void
+    {
+        $html = $this->renderConfirm([
+            'source' => 'compose',
+            'vars' => [
+                ['key' => 'DB_HOST', 'value' => 'localhost', 'default' => 'localhost', 'required' => false],
+                ['key' => 'DB_PASS', 'value' => 'rahasia', 'default' => null, 'required' => true],
+            ],
+        ]);
+
+        self::assertStringContainsString('id="create-env-toggle-all"', $html);
+        self::assertStringContainsString('aria-pressed="false"', $html);
+        self::assertStringContainsString('Tampilkan semua nilai variabel', $html);
+        self::assertStringContainsString('Sembunyikan semua', $html);
+        // Toggle global & status baris baru bersandar pada penanda baris ini.
+        self::assertSame(2, substr_count($html, '<tr data-env-row>'));
+        self::assertStringContainsString('env-reveal', $html);
     }
 
     #[RunInSeparateProcess]

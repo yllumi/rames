@@ -275,7 +275,7 @@ $breadcrumbs = [
                   : (is_scalar($envSpec['value'] ?? null) ? (string) $envSpec['value'] : '');
               $envDefault = is_scalar($envSpec['default'] ?? null) ? (string) $envSpec['default'] : null;
             ?>
-            <tr>
+            <tr data-env-row>
               <td>
                 <span class="mono"><?= e($envKey) ?></span>
                 <?php if ($envRequired): ?><span class="badge text-bg-danger ms-1">wajib</span><?php endif; ?>
@@ -298,7 +298,10 @@ $breadcrumbs = [
         </table>
       </div>
 
-      <button type="button" class="btn btn-outline-secondary btn-sm" id="create-env-add-row"><?= svg_icon('plus') ?> Tambah variabel</button>
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="create-env-toggle-all" aria-pressed="false" title="Tampilkan semua nilai variabel"><?= svg_icon('eye') ?> Tampilkan semua</button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="create-env-add-row"><?= svg_icon('plus') ?> Tambah variabel</button>
+      </div>
       <p class="form-text mb-0 mt-2">
         Variabel tambahan juga bisa diubah kapan saja di tab <strong>Environment</strong> halaman detail app.
       </p>
@@ -311,9 +314,59 @@ $breadcrumbs = [
     var addBtn = document.getElementById('create-env-add-row');
     if (!table || !addBtn) return;
 
+    var toggleAllBtn = document.getElementById('create-env-toggle-all');
+    // Status global "semua nilai sedang tampil" — baris baru ikut aturan ini dan
+    // label tombol diselaraskan tiap kali ikon mata per baris diklik.
+    var revealedAll = false;
     var rowIndex = 0;
+
+    function envValues() {
+      var tbody = table.querySelector('tbody');
+      if (!tbody) return [];
+      return Array.prototype.slice.call(tbody.querySelectorAll('.env-value'));
+    }
+
+    function isAllRevealed() {
+      var values = envValues();
+      if (!values.length) return false;
+      return values.every(function (input) { return input.type === 'text'; });
+    }
+
+    function setRowRevealed(tr, reveal) {
+      var input = tr.querySelector('.env-value');
+      if (!input) return;
+      input.type = reveal ? 'text' : 'password';
+      var btn = tr.querySelector('.env-reveal');
+      if (btn) btn.replaceChildren(ramesIconNode(reveal ? 'eye-off' : 'eye'));
+    }
+
+    function syncToggleAll() {
+      if (!toggleAllBtn) return;
+      revealedAll = isAllRevealed();
+      toggleAllBtn.replaceChildren(
+        ramesIconNode(revealedAll ? 'eye-off' : 'eye'),
+        document.createTextNode(revealedAll ? ' Sembunyikan semua' : ' Tampilkan semua')
+      );
+      toggleAllBtn.setAttribute('aria-pressed', revealedAll ? 'true' : 'false');
+      toggleAllBtn.title = revealedAll ? 'Sembunyikan semua nilai variabel' : 'Tampilkan semua nilai variabel';
+    }
+
+    if (toggleAllBtn) {
+      // Tampilkan/sembunyikan SEMUA nilai sekaligus (tidak submit, tidak ubah nilai).
+      toggleAllBtn.addEventListener('click', function () {
+        var reveal = !isAllRevealed();
+        var rows = table.querySelectorAll('tbody tr[data-env-row]');
+        for (var i = 0; i < rows.length; i++) setRowRevealed(rows[i], reveal);
+        syncToggleAll();
+      });
+
+      // Label awal selalu konsisten dengan kondisi DOM (mis. browser me-restore form).
+      syncToggleAll();
+    }
+
     addBtn.addEventListener('click', function () {
       var tr = document.createElement('tr');
+      tr.setAttribute('data-env-row', '');
       // Markup baris statis (tanpa data pengguna) — ikonnya sprite aplikasi
       // sendiri (`ramesIcon()`), jadi aman lewat innerHTML. Ikon yang berubah
       // dinamis (tombol mata) tetap dibangun sebagai Node (`ramesIconNode()`).
@@ -324,7 +377,10 @@ $breadcrumbs = [
           '<button type="button" class="btn btn-outline-secondary env-reveal" tabindex="-1" title="Tampilkan / sembunyikan nilai">' + ramesIcon('eye') + '</button>' +
         '</div></td>';
       table.querySelector('tbody').appendChild(tr);
+      // Baris baru ikut status global: bila semua sedang tampil, langsung tampil.
+      setRowRevealed(tr, revealedAll);
       rowIndex++;
+      syncToggleAll();
     });
 
     // Reveal/sembunyikan nilai (delegasi — ikut berlaku untuk baris baru).
@@ -336,6 +392,8 @@ $breadcrumbs = [
       if (!input) return;
       input.type = input.type === 'password' ? 'text' : 'password';
       btn.replaceChildren(ramesIconNode(input.type === 'password' ? 'eye' : 'eye-off'));
+      // Jangan biarkan label tombol global berbohong setelah toggle per baris.
+      syncToggleAll();
     });
   })();
   </script>
