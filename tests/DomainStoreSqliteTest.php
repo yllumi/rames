@@ -119,9 +119,9 @@ class DomainStoreSqliteTest extends TestCase
         $orders = $this->rows('billing', 'orders');
         $this->assertSame('pending', $orders[0]['status'], 'kolom turunan status terisi');
 
-        // Bentuk baca tetap {version, users, usage, orders}.
+        // Bentuk baca `{version, users, usage, orders, notices}` (v2 menambah audit notifikasi).
         $read = $store->read();
-        $this->assertSame(1, $read['version']);
+        $this->assertSame(2, $read['version']);
         $this->assertSame(12.5, $read['users']['u2']['balance']);
     }
 

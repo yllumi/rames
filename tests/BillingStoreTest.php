@@ -48,10 +48,14 @@ class BillingStoreTest extends TestCase
         $store = new BillingStore($this->path);
 
         $this->assertSame($this->path, $store->path());
-        $this->assertSame(['version' => 1, 'users' => [], 'usage' => [], 'orders' => []], $store->read());
+        $this->assertSame(
+            ['version' => 2, 'users' => [], 'usage' => [], 'orders' => [], 'notices' => []],
+            $store->read()
+        );
         $this->assertSame([], $store->users());
         $this->assertSame([], $store->usage());
         $this->assertSame([], $store->orders());
+        $this->assertSame([], $store->notices());
     }
 
     public function testUpdatePersistsCanonicalStructure(): void
@@ -62,8 +66,8 @@ class BillingStoreTest extends TestCase
         });
 
         $raw = $store->read();
-        $this->assertSame(1, $raw['version']);
-        $this->assertSame(['version', 'users', 'usage', 'orders'], array_keys($raw));
+        $this->assertSame(2, $raw['version']);
+        $this->assertSame(['version', 'users', 'usage', 'orders', 'notices'], array_keys($raw));
 
         // Saldo dinormalisasi ke 2 desimal saat baca (0.125 → 0.13).
         $this->assertSame(0.13, $store->users()['u2']['balance']);
@@ -80,10 +84,11 @@ class BillingStoreTest extends TestCase
         });
 
         $raw = $store->read();
-        $this->assertSame(1, $raw['version']);
+        $this->assertSame(2, $raw['version']);
         $this->assertSame([], $raw['users']);
         $this->assertSame('app1', array_key_first($raw['usage']));
         $this->assertSame('pending', $raw['orders']['ord1']['status']);
+        $this->assertSame([], $raw['notices']);
     }
 
     public function testLedgerIsPrunedToKeepLimit(): void
@@ -105,7 +110,7 @@ class BillingStoreTest extends TestCase
         $this->assertSame('205', $kept[199]['id']);
     }
 
-    public function testVersionIsAlwaysOne(): void
+    public function testVersionIsAlwaysTwo(): void
     {
         $store = new BillingStore($this->path);
         $store->update(function (array &$data): void {
@@ -114,8 +119,47 @@ class BillingStoreTest extends TestCase
         });
 
         $raw = $store->read();
-        $this->assertSame(1, $raw['version']);
+        $this->assertSame(2, $raw['version']);
         $this->assertSame('pending', $raw['orders']['ord1']['status']);
+    }
+
+    /**
+     * Audit `notices` (notifikasi kredit tidak cukup): `attempts` di-cast int,
+     * nominal 2 desimal, dan kunci tak dikenal dipertahankan utuh.
+     */
+    public function testNoticesAreNormalizedAndPreserved(): void
+    {
+        $store = new BillingStore($this->path);
+        $store->update(function (array &$data): void {
+            $data['notices']['u2:2026-11'] = [
+                'user_id' => 'u2',
+                'period' => '2026-11',
+                'target_period' => '2026-12',
+                'status' => 'sent',
+                'attempts' => '2',
+                'balance' => 1.005,
+                'pending' => 4.444,
+                'next_month' => 10.0,
+                'required' => 14.449,
+                'deficit' => 13.444,
+                'error' => '',
+                'catatan_tambahan' => 'dipertahankan',
+            ];
+        });
+
+        $notice = $store->notices()['u2:2026-11'];
+        $this->assertSame('u2:2026-11', $notice['id'], 'id diisi dari kunci map');
+        $this->assertSame(2, $notice['attempts']);
+        $this->assertSame(1.01, $notice['balance']);
+        $this->assertSame(4.44, $notice['pending']);
+        $this->assertSame(14.45, $notice['required']);
+        $this->assertSame(13.44, $notice['deficit']);
+        $this->assertSame('dipertahankan', $notice['catatan_tambahan']);
+
+        // Tetap bertahan setelah tulis-baca ulang lewat store.
+        $store->update(static function (array &$data): void {
+        });
+        $this->assertSame('sent', $store->notices()['u2:2026-11']['status']);
     }
 
     /**

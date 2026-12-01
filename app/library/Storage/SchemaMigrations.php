@@ -22,7 +22,7 @@ use Throwable;
 final class SchemaMigrations
 {
     /** Versi skema terakhir yang dikenal. */
-    public const LATEST = 6;
+    public const LATEST = 7;
 
     /**
      * Daftar migrasi berversi. Kunci = nomor versi (menaik), nilai = callable.
@@ -227,6 +227,18 @@ final class SchemaMigrations
                     . ' ON "provision_jobs" ("server_id")'
                 );
             },
+            7 => static function (PDO $pdo): void {
+                // Notifikasi kredit tidak cukup (docs/SPECS.md §7.12): koleksi
+                // audit `notices` pada store `billing`. Koleksi ini berstruktur
+                // SqliteStore biasa (bukan tabel khusus), tetapi DB lama
+                // (v1..v6) belum punya tabelnya — migrasi 1 hanya membuat
+                // koleksi yang terdaftar saat itu. Idempoten
+                // (`CREATE ... IF NOT EXISTS`); `ensure()` seluruh koleksi
+                // billing sekaligus aman diulang.
+                foreach (self::storeDefinitions()['billing'] as $collection) {
+                    self::ensure($pdo, 'billing', $collection);
+                }
+            },
         ];
     }
 
@@ -306,6 +318,8 @@ final class SchemaMigrations
                 ['table' => 'users', 'path' => 'users', 'idField' => null, 'columns' => []],
                 ['table' => 'usage', 'path' => 'usage', 'idField' => null, 'columns' => ['owner_id', 'period']],
                 ['table' => 'orders', 'path' => 'orders', 'idField' => null, 'columns' => ['user_id', 'status']],
+                // Audit notifikasi kredit tidak cukup (id `"{user_id}:{period}"`).
+                ['table' => 'notices', 'path' => 'notices', 'idField' => null, 'columns' => ['user_id', 'period', 'status']],
             ],
             'backup' => [
                 ['table' => 'volumes', 'path' => 'volumes', 'idField' => null, 'columns' => ['scheduled']],

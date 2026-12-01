@@ -521,6 +521,17 @@ token admin global — dokumentasi `/api-docs` wajib login.
 | `BILLING_DUITKU_STATUS_MIN_INTERVAL` | `900` | Jeda minimum cek `transactionStatus` per order (detik; hindari blokir hit-rate) |
 | `BILLING_DUITKU_FORCED_MIN_INTERVAL` | `15` | Floor jeda cek status saat pemicu user/halaman return (detik; efektif ≥1; throttle normal worker tetap `BILLING_DUITKU_STATUS_MIN_INTERVAL`) |
 | `BILLING_DUITKU_STATUS_MAX_PER_TICK` | `20` | Maksimum order yang dicek statusnya per tick meteran |
+| `BILLING_NOTICE_ENABLED` | `true` | Aktifkan notifikasi email "kredit tidak cukup untuk bulan depan" — dijalankan tick billing **setelah** penagihan (SPECS §7.12); `notify --force` melewati flag ini |
+| `BILLING_NOTICE_DAY` | `25` | Tanggal kirim notifikasi (dijepit 1–28); sekali per periode `YYYY-MM` **bulan pengiriman**, catch-up bila dashboard sempat mati |
+| `APP_URL` | (kosong) | Basis URL publik untuk tautan `/credits` di email (kosong = tanpa tautan) |
+| `MAIL_HOST` | (kosong) | Host SMTP; kosong ⇒ notifikasi `skipped` (`mail_unconfigured`), bukan error |
+| `MAIL_PORT` | `587` | Port SMTP (587 STARTTLS, 465 TLS implisit) |
+| `MAIL_USERNAME` | (kosong) | User SMTP (kosong = tanpa autentikasi) |
+| `MAIL_PASSWORD` | (kosong) | **RAHASIA** — password SMTP; jangan commit/log/tampilkan |
+| `MAIL_ENCRYPTION` | `tls` | `none` / `tls` (STARTTLS) / `ssl` (TLS implisit); nilai lain jatuh ke `tls` |
+| `MAIL_FROM` | (kosong) | Alamat pengirim valid; wajib diisi agar notifikasi terkirim |
+| `MAIL_FROM_NAME` | (kosong) | Nama tampilan pengirim |
+| `MAIL_TIMEOUT` | `10` | Timeout socket SMTP (detik; dijepit 1–30 sesuai batas repo) |
 | `ERROR_LOG_RETENTION_DAYS` | `30` | Retensi grup & event error (hari); `0` = bersihkan semua data saat prune (SPECS §7.18) |
 | `ERROR_LOG_MAX_EVENTS` | `5000` | Plafon total event error tersimpan; event tertua dibuang lebih dulu |
 | `ERROR_LOG_MAX_SAMPLES` | `20` | Plafon sampel event per grup (tertua dibuang) |
@@ -533,6 +544,36 @@ token admin global — dokumentasi `/api-docs` wajib login.
 | `PROVISION_STALE_SECONDS` | `3600` | Job `running` lebih tua dari ini dianggap macet (worker hilang) ⇒ ditandai `error` oleh worker berikutnya |
 | `PROVISION_AUTO_REGISTER` | `true` | Daftarkan server otomatis setelah playbook `provision-agent` sukses (verifikasi `GET /version` tetap wajib) |
 | `PROVISION_KNOWN_HOSTS` | `{proyek}/database/keys/known_hosts` | `known_hosts` untuk SSH provisioning (default sama dengan `GIT_KNOWN_HOSTS`; dipisah bila ingin isolasi alur) |
+
+### Notifikasi email kredit
+
+Fitur role `member` (SPECS §7.12): peringatan "saldo kredit tidak cukup untuk bulan berikutnya" dikirim **setelah** penagihan (default tanggal **25**, `BILLING_NOTICE_DAY`) dan sekali per periode `YYYY-MM`. Isi email: saldo, pemakaian tertunggak (`pending`), proyeksi bulan depan (hanya app `running`), kekurangan kredit, dan tautan `/credits` bila `APP_URL` diisi. Kegagalan email tidak menggagalkan tick billing dan bukan pengaman otorisasi.
+
+```bash
+# .env — contoh STARTTLS (port 587)
+APP_URL=https://panel.example.com
+BILLING_NOTICE_ENABLED=true
+BILLING_NOTICE_DAY=25
+
+MAIL_HOST=smtp.example.com
+MAIL_PORT=587
+MAIL_USERNAME=notify@example.com
+MAIL_PASSWORD=            # RAHASIA — jangan commit/log/tampilkan
+MAIL_ENCRYPTION=tls       # tls = STARTTLS; ssl = TLS implisit; none = SMTP lokal tanpa TLS
+MAIL_FROM=notify@example.com
+MAIL_FROM_NAME=Rames Billing
+MAIL_TIMEOUT=10
+```
+
+Variasi: **TLS implisit** ⇒ `MAIL_PORT=465` + `MAIL_ENCRYPTION=ssl`; **SMTP lokal tanpa TLS** (mis. MailHog) ⇒ `MAIL_ENCRYPTION=none`. Env dibaca saat container dibuat ⇒ jalankan **recreate** dashboard (`docker compose up -d`) setelah mengubahnya.
+
+Uji manual — melewati gate tanggal **dan** flag `BILLING_NOTICE_ENABLED`, tetapi tetap idempoten per periode dan retry maksimum 1×/hari per user:
+
+```bash
+docker exec -it rames-webman php cli/billing.php notify --force
+```
+
+Tanpa `MAIL_HOST`/`MAIL_FROM` valid, hasilnya `skipped` (`mail_unconfigured`) — bukan error; kegagalan SMTP dicatat `failed` di koleksi `notices` store billing.
 
 **Mengaktifkan mode "Folder project"** (SPECS §7.2d, ARCHITECTURE §5.46). Default aman: root `{proyek}/.local-projects` sudah di-mount otomatis oleh `docker-compose.yml`, jadi cukup taruh folder project di sana. Untuk root lain, mount **path-identik** (source == target) — daemon Docker ada di host sementara `docker compose` dijalankan di container:
 

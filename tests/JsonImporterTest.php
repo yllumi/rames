@@ -89,6 +89,12 @@ class JsonImporterTest extends TestCase
             'users' => ['u2' => ['balance' => 100000.5, 'updated_at' => '2026-10-01T00:00:00+07:00', 'ledger' => []]],
             'usage' => ['a2' => ['owner_id' => 'u2', 'period' => '2026-10', 'seconds_pending' => 4200, 'credits_pending' => 55.25]],
             'orders' => ['o1' => ['user_id' => 'u2', 'status' => 'pending', 'amount' => 50000]],
+            'notices' => ['u2:2026-10' => [
+                'id' => 'u2:2026-10',
+                'user_id' => 'u2',
+                'period' => '2026-10',
+                'status' => 'sent',
+            ]],
         ];
     }
 
@@ -129,6 +135,7 @@ class JsonImporterTest extends TestCase
         $this->assertSame($this->sampleBilling()['users'], $billing['users']);
         $this->assertSame($this->sampleBilling()['usage'], $billing['usage']);
         $this->assertSame($this->sampleBilling()['orders'], $billing['orders']);
+        $this->assertSame($this->sampleBilling()['notices'], $billing['notices']);
 
         $backup = SqliteFixture::readAll($this->file, 'backup');
         $this->assertSame($this->sampleBackup()['volumes'], $backup['volumes']);
@@ -217,10 +224,11 @@ class JsonImporterTest extends TestCase
         $this->assertSame($this->sampleUsers(), json_decode((string) file_get_contents($outDir . '/auth.json'), true));
 
         $billing = json_decode((string) file_get_contents($outDir . '/billing.json'), true);
-        $this->assertSame(1, $billing['version']);
+        $this->assertSame(2, $billing['version']);
         $this->assertSame($this->sampleBilling()['users'], $billing['users']);
         $this->assertSame($this->sampleBilling()['usage'], $billing['usage']);
         $this->assertSame($this->sampleBilling()['orders'], $billing['orders']);
+        $this->assertSame($this->sampleBilling()['notices'], $billing['notices']);
 
         $backup = json_decode((string) file_get_contents($outDir . '/backup.json'), true);
         $this->assertSame($this->sampleBackup()['volumes'], $backup['volumes']);

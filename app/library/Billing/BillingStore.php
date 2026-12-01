@@ -12,20 +12,24 @@ use app\library\Storage\SqliteStore;
  * lewat satu transaksi (`SqliteStore::update()` → `BEGIN IMMEDIATE`) sehingga
  * penulisan lintas tabel (order + saldo + ledger) tetap atomik.
  *
- * Bentuk data yang dibaca pemakai tetap `{version, users, usage, orders}`
+ * Bentuk data yang dibaca pemakai `{version, users, usage, orders, notices}`
  * (`read()` menambahkan `version` sendiri karena `SqliteStore` hanya
  * menyimpan koleksi). `$path` di konstruktor (pola `UserStore`/
  * `BackupSelection`) = berkas .sqlite, supaya bisa di-override saat tes.
  *
- * Normalisasi dijalankan pada setiap baca & tulis: memastikan keempat kunci
+ * Normalisasi dijalankan pada setiap baca & tulis: memastikan kelima kunci
  * ada, saldo dibulatkan 2 desimal, akumulasi backup
- * (`backup_credits_pending`) dibulatkan 4 desimal, dan ledger dipangkas ke
- * `BILLING_LEDGER_KEEP` entri terakhir (nilai ≤ 0 = tanpa batas).
+ * (`backup_credits_pending`) dibulatkan 4 desimal, nominal audit `notices`
+ * dibulatkan 2 desimal, dan ledger dipangkas ke `BILLING_LEDGER_KEEP` entri
+ * terakhir (nilai ≤ 0 = tanpa batas).
  */
 class BillingStore
 {
-    /** Versi skema berkas billing (dipertahankan untuk kompatibilitas bentuk lama). */
-    private const VERSION = 1;
+    /**
+     * Versi skema data billing. Naik ke 2 saat koleksi audit `notices`
+     * (notifikasi kredit tidak cukup) ditambahkan.
+     */
+    private const VERSION = 2;
 
     private SqliteStore $store;
 
@@ -40,9 +44,10 @@ class BillingStore
     }
 
     /**
-     * Isi store lengkap dalam bentuk kanonik `{version, users, usage, orders}`.
+     * Isi store lengkap dalam bentuk kanonik
+     * `{version, users, usage, orders, notices}`.
      *
-     * @return array{version:int,users:array<string,array>,usage:array<string,array>,orders:array<string,array>}
+     * @return array{version:int,users:array<string,array>,usage:array<string,array>,orders:array<string,array>,notices:array<string,array>}
      */
     public function read(): array
     {
@@ -74,10 +79,21 @@ class BillingStore
     }
 
     /**
+     * Audit notifikasi kredit (id `"{user_id}:{period}"`, lihat `CreditNotifier`).
+     *
+     * @return array<string,array>
+     */
+    public function notices(): array
+    {
+        return $this->read()['notices'];
+    }
+
+    /**
      * Update atomik seluruh store. Mutator menerima `array &$data` (struktur
-     * lengkap `{version, users, usage, orders}` yang sudah dinormalisasi) dan
-     * boleh mengubahnya; normalisasi dijalankan ulang setelah mutator sebelum
-     * ditulis. Semua kunci dibaca & ditulis dalam satu transaksi.
+     * lengkap `{version, users, usage, orders, notices}` yang sudah
+     * dinormalisasi) dan boleh mengubahnya; normalisasi dijalankan ulang
+     * setelah mutator sebelum ditulis. Semua kunci dibaca & ditulis dalam satu
+     * transaksi.
      */
     public function update(callable $mutator): void
     {
@@ -89,11 +105,12 @@ class BillingStore
     }
 
     /**
-     * Bentuk kanonik: hanya empat kunci yang dikenal, nilai default bila absen,
-     * saldo dibulatkan 2 desimal, ledger dipangkas.
+     * Bentuk kanonik: hanya lima kunci yang dikenal, nilai default bila absen,
+     * saldo dibulatkan 2 desimal, ledger dipangkas, nominal audit notifikasi
+     * dibulatkan 2 desimal.
      *
      * @param array<string,mixed> $data
-     * @return array{version:int,users:array<string,array>,usage:array<string,array>,orders:array<string,array>}
+     * @return array{version:int,users:array<string,array>,usage:array<string,array>,orders:array<string,array>,notices:array<string,array>}
      */
     private function normalize(array $data): array
     {
@@ -105,6 +122,9 @@ class BillingStore
         }
         if (!is_array($data['orders'] ?? null)) {
             $data['orders'] = [];
+        }
+        if (!is_array($data['notices'] ?? null)) {
+            $data['notices'] = [];
         }
 
         $keep = (int) config('deploy.billing_ledger_keep', 200);
@@ -153,7 +173,36 @@ class BillingStore
             'users' => $users,
             'usage' => $usage,
             'orders' => $data['orders'],
+            'notices' => $this->normalizeNotices($data['notices']),
         ];
+    }
+
+    /**
+     * Normalisasi audit notifikasi: pastikan map, `attempts` int, nominal
+     * 2 desimal; kunci tak dikenal (mis. `reason`, `error`, `sent_at`)
+     * dipertahankan apa adanya — audit tidak boleh kehilangan detail.
+     *
+     * @param array<mixed> $notices
+     * @return array<string,array>
+     */
+    private function normalizeNotices(array $notices): array
+    {
+        $out = [];
+        foreach ($notices as $id => $notice) {
+            if (!is_array($notice)) {
+                continue;
+            }
+            $notice['id'] = (string) ($notice['id'] ?? $id);
+            $notice['attempts'] = (int) ($notice['attempts'] ?? 0);
+            foreach (['balance', 'pending', 'next_month', 'required', 'deficit'] as $field) {
+                if (array_key_exists($field, $notice) && is_numeric($notice[$field])) {
+                    $notice[$field] = round((float) $notice[$field], 2);
+                }
+            }
+            $out[(string) $id] = $notice;
+        }
+
+        return $out;
     }
 
     /**

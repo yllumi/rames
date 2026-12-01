@@ -12,6 +12,11 @@ declare(strict_types=1);
  *   php cli/billing.php tick                      # satu tick penuh (seperti proses timer)
  *   php cli/billing.php invoice [--period=YYYY-MM]# tagih periode tertunggak / periode tertentu
  *   php cli/billing.php expire                    # tandai order top-up pending kedaluwarsa
+ *   php cli/billing.php notify [--force]          # notifikasi email kredit tidak cukup
+ *
+ * `notify` menghormati gate tanggal `BILLING_NOTICE_DAY` (default 25) dan
+ * idempoten sekali per periode `YYYY-MM`; `--force` hanya melewati gate
+ * tanggal (retry harian tetap berlaku). Tidak pernah mencetak kredensial SMTP.
  *
  * Berjalan sebagai proses tepercaya (tanpa session). Log ke
  * runtime/logs/billing/cli.log. **Tidak pernah** menampilkan/menyimpan kredensial
@@ -23,6 +28,7 @@ use app\library\Billing\AppStopper;
 use app\library\Billing\BillingRunner;
 use app\library\Billing\BillingStore;
 use app\library\Billing\CreditAccount;
+use app\library\Billing\CreditNotifier;
 use app\library\Billing\Invoicer;
 use app\library\Billing\Pricing;
 use app\library\Billing\TopUpOrder;
@@ -44,11 +50,12 @@ Usage:
   php cli/billing.php tick
   php cli/billing.php invoice [--period=YYYY-MM]
   php cli/billing.php expire
+  php cli/billing.php notify [--force]
 
 TXT;
 
 $mode = (string) ($argv[1] ?? '');
-if (!in_array($mode, ['status', 'sample', 'tick', 'invoice', 'expire'], true)) {
+if (!in_array($mode, ['status', 'sample', 'tick', 'invoice', 'expire', 'notify'], true)) {
     fwrite(STDERR, $usage);
     exit(1);
 }
@@ -204,18 +211,22 @@ try {
         );
         $summary = $runner->tick();
         $cliLog(sprintf(
-            'tick sampled=%d expired=%d invoiced=%d reconciled=%d',
+            'tick sampled=%d expired=%d invoiced=%d reconciled=%d notices=%d/%d',
             (int) $summary['sampled'],
             (int) $summary['expired'],
             count((array) $summary['invoiced']),
-            (int) $summary['reconciled']
+            (int) $summary['reconciled'],
+            (int) ($summary['notices']['sent'] ?? 0),
+            (int) ($summary['notices']['checked'] ?? 0)
         ));
         $out(sprintf(
-            'Tick selesai: sampled=%d expired=%d invoiced=%d reconciled=%d',
+            'Tick selesai: sampled=%d expired=%d invoiced=%d reconciled=%d notices=%d/%d',
             (int) $summary['sampled'],
             (int) $summary['expired'],
             count((array) $summary['invoiced']),
-            (int) $summary['reconciled']
+            (int) $summary['reconciled'],
+            (int) ($summary['notices']['sent'] ?? 0),
+            (int) ($summary['notices']['checked'] ?? 0)
         ));
         foreach ((array) $summary['invoiced'] as $group) {
             $out(sprintf(
@@ -259,6 +270,45 @@ try {
                 Pricing::format((float) ($group['amount'] ?? 0.0)),
                 (int) ($group['apps_stopped'] ?? 0)
             ));
+        }
+        exit(0);
+    }
+
+    if ($mode === 'notify') {
+        $force = in_array('--force', array_slice($argv, 2), true);
+        if (!(bool) config('deploy.billing_notice_enabled', true) && !$force) {
+            $cliLog('notify dilewati: BILLING_NOTICE_ENABLED=false');
+            $out('Notifikasi kredit dimatikan (BILLING_NOTICE_ENABLED=false) — pakai --force untuk tetap menjalankan.');
+            exit(0);
+        }
+        $notifier = new CreditNotifier(
+            $store,
+            $apps,
+            $users,
+            null,
+            null,
+            $cliLog,
+            new UsageMeter($apps, $store, $users)
+        );
+        $summary = $notifier->run(null, $force);
+        $cliLog(sprintf(
+            'notify force=%d checked=%d sent=%d skipped=%d failed=%d',
+            $force ? 1 : 0,
+            (int) $summary['checked'],
+            (int) $summary['sent'],
+            (int) $summary['skipped'],
+            (int) $summary['failed']
+        ));
+        $out(sprintf(
+            'Notifikasi kredit: checked=%d sent=%d skipped=%d failed=%d%s',
+            (int) $summary['checked'],
+            (int) $summary['sent'],
+            (int) $summary['skipped'],
+            (int) $summary['failed'],
+            $force ? ' (force)' : ''
+        ));
+        foreach ($summary['recipients'] as $recipient) {
+            $out('  terkirim: ' . (string) $recipient);
         }
         exit(0);
     }

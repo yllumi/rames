@@ -84,6 +84,16 @@ final class BillingPeriod
     }
 
     /**
+     * Periode berikutnya (`2026-01` → `2026-02`, `2026-12` → `2027-01`).
+     */
+    public static function next(string $period): string
+    {
+        [$year, $month] = self::split($period);
+
+        return self::at($year, $month)->modify('+1 month')->format('Y-m');
+    }
+
+    /**
      * Awal periode berikutnya sebagai ISO 8601, mis. "2026-11-01T00:00:00+07:00".
      */
     public static function nextPeriodStart(string $period): string

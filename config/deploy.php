@@ -410,6 +410,27 @@ return [
     // Batas jumlah entri ledger terakhir per user (0 / negatif = tanpa batas).
     'billing_ledger_keep' => $billingInt('BILLING_LEDGER_KEEP', 200),
 
+    // ---- Notifikasi saldo kredit tidak cukup (email) ----
+    // Diperiksa `BillingRunner::tick()` pada/setelah tanggal ini (dijepit 1..28
+    // oleh `CreditNotifier`) dan sekali per periode `YYYY-MM` (bulan kirim).
+    'billing_notice_enabled' => $billingBool('BILLING_NOTICE_ENABLED', true),
+    'billing_notice_day' => $billingInt('BILLING_NOTICE_DAY', 25),
+    // Basis URL publik untuk tautan `/credits` di email (kosong = tanpa tautan).
+    'app_url' => rtrim(getenv('APP_URL') ?: '', '/'),
+    // Transport email (symfony/mailer). Tanpa `MAIL_HOST` notifikasi berstatus
+    // `skipped` + log (fitur lain tetap jalan).
+    'mail_host' => getenv('MAIL_HOST') ?: '',
+    'mail_port' => $billingInt('MAIL_PORT', 587),
+    'mail_username' => getenv('MAIL_USERNAME') ?: '',
+    // RAHASIA: jangan pernah di-log/tampilkan.
+    'mail_password' => getenv('MAIL_PASSWORD') ?: '',
+    // none | tls (STARTTLS) | ssl (TLS implisit); nilai lain jatuh ke tls.
+    'mail_encryption' => strtolower(trim(getenv('MAIL_ENCRYPTION') ?: 'tls')),
+    'mail_from' => getenv('MAIL_FROM') ?: '',
+    'mail_from_name' => getenv('MAIL_FROM_NAME') ?: '',
+    // Timeout koneksi SMTP (detik) — DI-CAP ≤30 sesuai larangan repo #7.
+    'mail_timeout' => min(30, max(1, $billingInt('MAIL_TIMEOUT', 10))),
+
     // Direktori log billing (meteran/auto-stop/callback & CLI). Kosong =
     // `runtime/logs/billing`. Dipakai juga sebagai seam pengujian.
     'billing_log_path' => getenv('BILLING_LOG_PATH') ?: '',

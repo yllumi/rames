@@ -5,6 +5,7 @@ namespace app\library\Billing;
 
 use app\library\Auth\UserStore;
 use app\library\Storage\AppStore;
+use Throwable;
 
 /**
  * Orkestrator satu tick penjadwal billing (docs/SPECS.md §7.12).
@@ -13,15 +14,22 @@ use app\library\Storage\AppStore;
  *   1. `expired`   — tandai order top-up kedaluwarsa (bila top-up aktif);
  *   2. `sampled`   — akrual meteran `billing_sample_seconds` detik;
  *   3. `invoiced`  — penagihan periode tertunggak (`Invoicer::runDue()`) + auto-stop;
- *   4. `reconciled`— konsiliasi order pending ke gateway (bila top-up aktif).
+ *   4. `reconciled`— konsiliasi order pending ke gateway (bila top-up aktif);
+ *   5. `notices`   — notifikasi email kredit tidak cukup (`CreditNotifier`),
+ *      pada/setelah `BILLING_NOTICE_DAY` & sekali per periode `YYYY-MM`.
+ *
+ * `notices` sengaja dijalankan **setelah** penagihan supaya `pending` tidak
+ * memuat periode lampau yang baru saja ditagih (tidak dihitung dua kali dengan
+ * saldo yang sudah dipotong).
  *
  * Kelas ini **stateless** (tanpa properti statik / cache lintas-request) dan
  * **tidak** menyentuh Docker maupun jaringan secara langsung: auto-stop
  * diserahkan ke `AppStopper`, sedangkan konsiliasi/kedaluwarsa order diserahkan
  * ke callable yang di-inject pemanggil (proses timer / CLI). Pembacaan metrik
  * server (multi-server F4) diserahkan ke `UsageProbe` — boleh disuntik lewat
- * parameter terakhir konstruktor `$probe` (seam uji; produksi memakai probe
- * bawaan yang sadar server). Dengan begitu seluruh tick dapat diuji tanpa daemon
+ * parameter `$probe` (seam uji; produksi memakai probe bawaan yang sadar
+ * server); notifikasi email boleh disuntik lewat parameter terakhir
+ * `$creditNotifier`. Dengan begitu seluruh tick dapat diuji tanpa daemon
  * Docker dan tanpa jaringan.
  *
  * `tick()` boleh melempar exception — pemanggil (proses/CLI) yang menangkap &
@@ -34,6 +42,7 @@ class BillingRunner
     private UserStore $users;
     private ?AppStopper $stopper;
     private ?UsageProbe $probe;
+    private ?CreditNotifier $creditNotifier;
 
     /** @var callable|null fn(int $max, ?string $now): int */
     private $reconcileOrders;
@@ -53,6 +62,7 @@ class BillingRunner
         ?callable $expireOrders = null,
         ?callable $logger = null,
         ?UsageProbe $probe = null,
+        ?CreditNotifier $creditNotifier = null,
     ) {
         $this->store = $store ?? new BillingStore();
         $this->apps = $apps ?? new AppStore();
@@ -62,6 +72,7 @@ class BillingRunner
         $this->reconcileOrders = $reconcileOrders;
         $this->expireOrders = $expireOrders;
         $this->logger = $logger;
+        $this->creditNotifier = $creditNotifier;
     }
 
     /**
@@ -75,11 +86,17 @@ class BillingRunner
     /**
      * Jalankan satu tick penuh.
      *
-     * @return array{sampled:int,expired:int,invoiced:array,reconciled:int}
+     * @return array{sampled:int,expired:int,invoiced:array,reconciled:int,notices:array{checked:int,sent:int,failed:int,skipped:int,recipients:array<int,string>}}
      */
     public function tick(?string $now = null): array
     {
-        $summary = ['sampled' => 0, 'expired' => 0, 'invoiced' => [], 'reconciled' => 0];
+        $summary = [
+            'sampled' => 0,
+            'expired' => 0,
+            'invoiced' => [],
+            'reconciled' => 0,
+            'notices' => ['checked' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0, 'recipients' => []],
+        ];
 
         // Billing mati total: kembalikan bentuk yang sama TANPA efek samping.
         if (!(bool) config('deploy.billing_enabled', true)) {
@@ -130,15 +147,31 @@ class BillingRunner
             $summary['reconciled'] = (int) ($this->reconcileOrders)($max, $now);
         }
 
+        // 5. Notifikasi email kredit tidak cukup (di luar bulan/tanggal gate ini
+        //    notifier mengembalikan nol). Kegagalan email TIDAK boleh
+        //    menggagalkan tick: ditangkap & dicatat.
+        if ((bool) config('deploy.billing_notice_enabled', true)) {
+            $notifier = $this->creditNotifier
+                ?? new CreditNotifier($this->store, $this->apps, $this->users, null, null, $this->logger);
+            try {
+                $summary['notices'] = $notifier->run($now);
+            } catch (Throwable $e) {
+                $this->log('notifikasi kredit gagal: ' . $e->getMessage());
+            }
+        }
+
         if ($summary['expired'] > 0 || $summary['sampled'] > 0 || $skipped > 0
-            || $summary['invoiced'] !== [] || $summary['reconciled'] > 0) {
+            || $summary['invoiced'] !== [] || $summary['reconciled'] > 0
+            || $summary['notices']['checked'] > 0) {
             $this->log(sprintf(
-                'tick sampled=%d skipped=%d expired=%d invoiced=%d reconciled=%d',
+                'tick sampled=%d skipped=%d expired=%d invoiced=%d reconciled=%d notices=%d/%d',
                 $summary['sampled'],
                 $skipped,
                 $summary['expired'],
                 count($summary['invoiced']),
-                $summary['reconciled']
+                $summary['reconciled'],
+                (int) $summary['notices']['sent'],
+                (int) $summary['notices']['checked']
             ));
         }
 

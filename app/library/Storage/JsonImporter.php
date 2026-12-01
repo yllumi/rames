@@ -81,13 +81,15 @@ final class JsonImporter
             $users = count($list);
         }
 
-        // billing.json → store `billing` (users/usage/orders)
+        // billing.json → store `billing` (users/usage/orders/notices)
         $legacy = $this->readLegacy('billing.json');
         if (is_array($legacy) && !$this->storeHasRows($pdo, 'billing')) {
             $this->store('billing', $file)->write([
                 'users' => $this->asMap($legacy['users'] ?? []),
                 'usage' => $this->asMap($legacy['usage'] ?? []),
                 'orders' => $this->asMap($legacy['orders'] ?? []),
+                // Berkas lama (sebelum notifikasi kredit) tidak punya kunci ini.
+                'notices' => $this->asMap($legacy['notices'] ?? []),
             ]);
             $billing = true;
         }
@@ -136,10 +138,11 @@ final class JsonImporter
         $files[] = $this->writeJson($dir . '/apps.json', $apps);
         $files[] = $this->writeJson($dir . '/auth.json', $auth);
         $files[] = $this->writeJson($dir . '/billing.json', [
-            'version' => 1,
+            'version' => 2,
             'users' => $billing['users'] ?? [],
             'usage' => $billing['usage'] ?? [],
             'orders' => $billing['orders'] ?? [],
+            'notices' => $billing['notices'] ?? [],
         ]);
         $files[] = $this->writeJson($dir . '/backup.json', [
             'version' => 1,

@@ -46,6 +46,13 @@ class BillingPeriodTest extends TestCase
         $this->assertSame('2025-12', BillingPeriod::previous('2026-01'));
     }
 
+    public function testNextHandlesYearBoundary(): void
+    {
+        $this->assertSame('2026-11', BillingPeriod::next('2026-10'));
+        $this->assertSame('2027-01', BillingPeriod::next('2026-12'));
+        $this->assertSame('2026-01', BillingPeriod::next('2025-12'));
+    }
+
     public function testNextPeriodStart(): void
     {
         $this->assertSame('2026-11-01T00:00:00+07:00', BillingPeriod::nextPeriodStart('2026-10'));

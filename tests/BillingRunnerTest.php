@@ -7,7 +7,10 @@ use app\library\Auth\UserStore;
 use app\library\Billing\AppStopper;
 use app\library\Billing\BillingRunner;
 use app\library\Billing\BillingStore;
+use app\library\Billing\CreditNotifier;
+use app\library\Billing\UsageMeter;
 use app\library\Billing\UsageProbe;
+use app\library\Mail\Mailer;
 use app\library\Deploy\ServerResolver;
 use app\library\Storage\AppStore;
 use app\library\Storage\ServerStore;
@@ -54,7 +57,7 @@ class BillingRunnerTest extends TestCase
         $db = $this->tmp . '/rames-runner.sqlite';
         SqliteFixture::users($db, [
             ['id' => 'u1', 'username' => 'admin', 'password_hash' => 'x', 'role' => 'admin', 'created_at' => ''],
-            ['id' => 'u2', 'username' => 'member', 'password_hash' => 'x', 'role' => 'member', 'created_at' => ''],
+            ['id' => 'u2', 'username' => 'member', 'password_hash' => 'x', 'role' => 'member', 'created_at' => '', 'email' => 'member@example.test'],
         ]);
 
         $this->apps = new AppStore($db);
@@ -99,7 +102,8 @@ class BillingRunnerTest extends TestCase
     private function runner(
         ?callable $logger = null,
         ?callable $expireOrders = null,
-        ?callable $reconcileOrders = null
+        ?callable $reconcileOrders = null,
+        ?CreditNotifier $notifier = null
     ): BillingRunner {
         $self = $this;
         $stopper = new AppStopper($this->apps, function (array $app) use ($self): void {
@@ -114,7 +118,8 @@ class BillingRunnerTest extends TestCase
             $reconcileOrders,
             $expireOrders,
             $logger,
-            $this->probe()
+            $this->probe(),
+            $notifier
         );
     }
 
@@ -146,11 +151,15 @@ class BillingRunnerTest extends TestCase
 
         $summary = $this->runner()->tick(self::NOW);
 
-        $this->assertSame(['sampled', 'expired', 'invoiced', 'reconciled'], array_keys($summary));
+        $this->assertSame(['sampled', 'expired', 'invoiced', 'reconciled', 'notices'], array_keys($summary));
         $this->assertSame(1, $summary['sampled']);
         $this->assertSame(0, $summary['expired']);
         $this->assertSame([], $summary['invoiced']);
         $this->assertSame(0, $summary['reconciled']);
+        $this->assertSame(
+            ['checked' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0, 'recipients' => []],
+            $summary['notices']
+        );
 
         $usage = $this->billing->usage();
         $appId = (string) $this->apps->all()[0]['id'];
@@ -212,7 +221,13 @@ class BillingRunnerTest extends TestCase
         $summary = $this->runner(null, $fail, $fail)->tick(self::NOW);
 
         $this->assertSame(
-            ['sampled' => 0, 'expired' => 0, 'invoiced' => [], 'reconciled' => 0],
+            [
+                'sampled' => 0,
+                'expired' => 0,
+                'invoiced' => [],
+                'reconciled' => 0,
+                'notices' => ['checked' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0, 'recipients' => []],
+            ],
             $summary
         );
         $this->assertSame([], $this->billing->usage());
@@ -313,6 +328,101 @@ class BillingRunnerTest extends TestCase
 
         $this->assertNotEmpty($logs);
         $this->assertStringContainsString('sampled=1', $logs[0]);
+    }
+
+    /**
+     * Langkah notifikasi berjalan di dalam tick dengan notifier + mailer palsu
+     * (tanpa jaringan) dan idempoten pada tick berikutnya di hari yang sama.
+     */
+    public function testNotifierRunsInTickWithFakeMailer(): void
+    {
+        $this->useConfig(['billing_sample_seconds' => 0, 'billing_notice_day' => 25]);
+        $app = $this->runningApp('web', 'u2', ['web' => ['cpus' => 1.0, 'memory_mb' => 1024]]);
+        $this->seedUsage($app['id'], 'u2', '2026-10', 3600, 60.0);
+
+        $fake = new class implements Mailer {
+            /** @var array<int,array{to:string,subject:string}> */
+            public array $sent = [];
+
+            public function send(string $to, string $subject, string $text, string $html = ''): void
+            {
+                $this->sent[] = ['to' => $to, 'subject' => $subject];
+            }
+        };
+        $notifier = new CreditNotifier(
+            $this->billing,
+            $this->apps,
+            $this->users,
+            null,
+            $fake,
+            null,
+            new UsageMeter($this->apps, $this->billing, $this->users),
+            'Rames'
+        );
+
+        $summary = $this->runner(notifier: $notifier)->tick('2026-10-25T10:00:00+07:00');
+
+        $this->assertSame(1, $summary['notices']['checked']);
+        $this->assertSame(1, $summary['notices']['sent']);
+        $this->assertSame(['member@example.test'], $summary['notices']['recipients']);
+        $this->assertCount(1, $fake->sent);
+        $this->assertStringContainsString('Kredit tidak cukup', $fake->sent[0]['subject']);
+
+        // Tick kedua di hari yang sama: tidak mengirim ulang (status sent terminal).
+        $again = $this->runner(notifier: $notifier)->tick('2026-10-25T12:00:00+07:00');
+        $this->assertSame(1, $again['notices']['checked']);
+        $this->assertSame(0, $again['notices']['sent']);
+        $this->assertCount(1, $fake->sent);
+
+        $notice = $this->billing->notices()['u2:2026-10'];
+        $this->assertSame('sent', $notice['status']);
+        $this->assertSame('member@example.test', $notice['email']);
+        $this->assertSame('2026-11', $notice['target_period']);
+    }
+
+    /**
+     * Kegagalan langkah notifikasi (mis. logger/store rusak) TIDAK boleh
+     * menggagalkan tick: runner menangkap, mencatat, dan mengembalikan bentuk
+     * ringkasan nol untuk `notices`.
+     */
+    public function testNotifierFailureDoesNotBreakTick(): void
+    {
+        $this->useConfig(['billing_sample_seconds' => 0, 'billing_notice_day' => 25]);
+        $app = $this->runningApp('web', 'u2', ['web' => ['cpus' => 1.0, 'memory_mb' => 1024]]);
+        $this->seedUsage($app['id'], 'u2', '2026-10', 3600, 60.0);
+
+        $fake = new class implements Mailer {
+            public function send(string $to, string $subject, string $text, string $html = ''): void
+            {
+            }
+        };
+        $notifier = new CreditNotifier(
+            $this->billing,
+            $this->apps,
+            $this->users,
+            null,
+            $fake,
+            static function (string $message): void {
+                throw new RuntimeException('logger rusak');
+            },
+            new UsageMeter($this->apps, $this->billing, $this->users),
+            'Rames'
+        );
+
+        $logs = [];
+        $summary = $this->runner(
+            logger: function (string $message) use (&$logs): void {
+                $logs[] = $message;
+            },
+            notifier: $notifier
+        )->tick('2026-10-25T10:00:00+07:00');
+
+        $this->assertSame(
+            ['checked' => 0, 'sent' => 0, 'failed' => 0, 'skipped' => 0, 'recipients' => []],
+            $summary['notices']
+        );
+        $this->assertNotEmpty($logs);
+        $this->assertStringContainsString('notifikasi kredit gagal', (string) end($logs));
     }
 
     private function seedUsage(string $appId, string $owner, string $period, int $seconds, float $credits): void
