@@ -1,0 +1,96 @@
+# GlitchTip di belakang reverse proxy TLS Rames; host port dikelola dashboard.
+# Semua image prebuilt: tanpa `build:`/`container_name`/`name:`.
+services:
+  web:
+    image: glitchtip/glitchtip:7
+    restart: unless-stopped
+
+    ports:
+      - "8000"
+
+    environment:
+      # all_in_one menjalankan web + worker + beat dalam satu container,
+      # jadi tidak perlu service worker/beat terpisah.
+      SERVER_ROLE: all_in_one
+      SECRET_KEY: ${SECRET_KEY}
+      DATABASE_URL: postgres://glitchtip:${POSTGRES_PASSWORD}@postgres:5432/glitchtip
+      VALKEY_URL: redis://valkey:6379
+      GLITCHTIP_DOMAIN: ${GLITCHTIP_DOMAIN}
+      EMAIL_URL: ${EMAIL_URL}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL}
+      ENABLE_USER_REGISTRATION: ${ENABLE_USER_REGISTRATION}
+      GLITCHTIP_RETENTION_DAYS: ${GLITCHTIP_RETENTION_DAYS}
+
+    volumes:
+      - uploads:/code/uploads
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+
+    healthcheck:
+      # Migrasi database saat start bisa lama, jadi start_period diberi kelonggaran.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/_health/', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+
+    # Tabel partisi GlitchTip butuh lock jauh lebih banyak dari default
+    # Postgres; tanpa ini migrasi/pemeliharaan partisi bisa gagal.
+    command: -c max_locks_per_transaction=512
+
+    environment:
+      POSTGRES_USER: glitchtip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: glitchtip
+
+    # Postgres 18 menyimpan PGDATA di subdirektori /var/lib/postgresql,
+    # jadi volume di-mount di induknya (bukan /var/lib/postgresql/data).
+    volumes:
+      - pg-data:/var/lib/postgresql
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U glitchtip -d glitchtip"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  valkey:
+    image: valkey/valkey:9
+    restart: unless-stopped
+
+    # Cache/queue saja; data penting ada di Postgres, jadi tanpa volume persisten.
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pg-data:
+  uploads:

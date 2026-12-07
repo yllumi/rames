@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Webhook Tester">
+  <defs>
+    <linearGradient id="webhook-tester-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2a3a"/>
+      <stop offset="1" stop-color="#0d1520"/>
+    </linearGradient>
+    <linearGradient id="webhook-tester-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#webhook-tester-tile)"/>
+  <rect x="3.75" y="3.75" width="56.5" height="56.5" rx="13.25" fill="none" stroke="#334a63" stroke-width="1.5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M13 32h21" stroke="url(#webhook-tester-accent)" stroke-width="5"/>
+    <path d="M28 25l7 7-7 7" stroke="url(#webhook-tester-accent)" stroke-width="5"/>
+    <path d="M43 21h6a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3h-6" stroke="#e8f2fb" stroke-width="4"/>
+    <path d="M43 27h5" stroke="#9db4ca" stroke-width="3"/>
+    <path d="M43 32h5" stroke="#9db4ca" stroke-width="3"/>
+    <path d="M43 37h5" stroke="#9db4ca" stroke-width="3"/>
+  </g>
+</svg>

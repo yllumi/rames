@@ -1,0 +1,56 @@
+# Template Webhook Tester — image prebuilt dari GHCR, tanpa `build:`/
+# `container_name`/`name:` (semua itu dikelola dashboard: nama project compose =
+# nama app, nama container = {nama app}-{service}).
+#
+# Container mendengarkan 8080 tetap (uvicorn --port 8080) dan berjalan sebagai
+# user non-root `appuser` dengan /data miliknya, jadi tidak ada `user:` yang
+# perlu ditulis. Pin tag 0.1.0 (multi-arch amd64 + arm64).
+services:
+  webhook-tester:
+    image: ghcr.io/webhooker-eu/webhook-tester:0.1.0
+    restart: unless-stopped
+
+    ports:
+      # HANYA nomor port container (tanpa host port). Dashboard mengalokasikan
+      # host port dari PORT_RANGE_* dan menulis ulang `ports:` saat deploy, lalu
+      # Nginx host me-reverse-proxy ke domain/subdomain app. JANGAN menulis
+      # "8080:8080": port 80/443 host sudah dipakai Nginx native Rames.
+      - "8080"
+
+    environment:
+      # Semua nilai berasal dari database/env/<nama app>.env (default template
+      # dipakai bila user mengosongkan). Tanpa default inline di sini supaya
+      # nilai kosong tidak diam-diam menimpa default image.
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES}
+      MAX_REQUESTS_PER_BIN: ${MAX_REQUESTS_PER_BIN}
+      BIN_TTL_HOURS: ${BIN_TTL_HOURS}
+      # Rames mem-proxy lewat Nginx host: percayai X-Forwarded-For agar IP klien
+      # asli yang tercatat, bukan IP gateway Docker.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS}
+
+    volumes:
+      # SQLite (webhook-tester.db) + data bin/request. Named volume di-scope per
+      # app (nama project compose = nama app), jadi template aman dipakai untuk
+      # banyak app sekaligus. Wajib ikut backup.
+      - webhook-tester-data:/data
+
+    # Image sudah punya HEALTHCHECK; healthcheck eksplisit di sini membuat
+    # status container konsisten meski image berubah. python pasti ada di image
+    # ini (aplikasi FastAPI berjalan sebagai `python`).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+    # Log aplikasi relatif tenang; batasi supaya disk host tidak penuh.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # Database SQLite + seluruh request yang tertangkap.
+  webhook-tester-data:

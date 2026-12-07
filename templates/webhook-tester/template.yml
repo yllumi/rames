@@ -1,0 +1,38 @@
+title: Webhook Tester
+description: >-
+  Penangkap dan inspektur webhook self-hosted (FastAPI + SQLite). Setiap URL unik
+  (/hook/<id>) menampilkan method, header, query, dan body request secara
+  real-time lewat SSE, lengkap dengan respons kustom untuk menguji retry.
+  Data tersimpan di SQLite pada named volume — tanpa akun, database eksternal,
+  atau layanan pihak ketiga.
+category: Developer Tools
+icon: "link"
+docs_url: https://github.com/webhooker-eu/webhook-tester
+
+# Semua variabel punya default (sama dengan default image), jadi tidak wajib
+# diisi saat create. Nilai ditulis ke database/env/<nama app>.env lalu
+# di-inject sebagai environment ke service.
+env:
+  - key: MAX_BODY_BYTES
+    label: Batas body tersimpan (byte)
+    default: "1048576"
+    help: Body request yang lebih besar dari batas ini tidak disimpan penuh (default 1 MB).
+  - key: MAX_REQUESTS_PER_BIN
+    label: Maksimum request per URL
+    default: "200"
+    help: Request tertua dibuang saat jumlah request pada satu URL melewati batas ini.
+  - key: BIN_TTL_HOURS
+    label: Masa berlaku URL (jam, 0 = tanpa kedaluwarsa)
+    default: "168"
+    help: URL dan seluruh request di dalamnya dihapus otomatis setelah rentang ini tanpa request baru (default 168 jam = 7 hari; 0 = tanpa kedaluwarsa).
+  - key: FORWARDED_ALLOW_IPS
+    label: Alamat reverse proxy tepercaya (X-Forwarded-For)
+    default: "*"
+    help: >-
+      Rames mem-proxy lewat Nginx host sehingga koneksi masuk ke container berasal
+      dari gateway Docker. Nilai "*" membuat IP klien asli dari header
+      X-Forwarded-For tercatat (bukan IP gateway); hanya memengaruhi IP yang
+      ditampilkan, bukan akses.
+primary:
+  service: webhook-tester
+  port: 8080

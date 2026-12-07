@@ -1,0 +1,62 @@
+title: GlitchTip
+description: >-
+  Error tracking self-hosted yang kompatibel dengan Sentry: kumpulkan error dan
+  exception, kelola release beserta sourcemap, dan pantau uptime. Berjalan
+  dengan PostgreSQL dan Valkey; satu container app mode all_in_one menjalankan
+  web, worker, dan beat sekaligus. GLITCHTIP_DOMAIN wajib sama dengan domain
+  atau subdomain app yang diatur di Rames agar tautan email dan DSN benar.
+category: Monitoring
+icon: "code"
+docs_url: https://glitchtip.com/documentation/install
+
+# GLITCHTIP_DOMAIN wajib diisi sesuai domain/subdomain app yang dikonfigurasi
+# di Rames. Secret key dan password PostgreSQL dibuat otomatis bila kosong.
+env:
+  - key: GLITCHTIP_DOMAIN
+    label: URL publik GlitchTip
+    help: >-
+      URL lengkap dengan skema, misalnya https://glitchtip.example.com. Harus
+      sama dengan domain atau subdomain app ini di Rames; bila berbeda, tautan
+      di email dan DSN menjadi salah.
+    required: true
+  - key: ALLOWED_HOSTS
+    label: Allowed hosts (hardening)
+    default: "*"
+    help: >-
+      Default "*" menerima semua Host (GlitchTip menulis peringatan di log).
+      Setelah domain app diketahui, isi hostname-nya (mis.
+      glitchtip.example.com) agar header Host asing ditolak.
+  - key: SECRET_KEY
+    label: Secret key
+    help: >-
+      Kunci Django untuk penandatanganan sesi dan token. Pakai nilai yang sama
+      bila memakai volume lama.
+    generate: secret
+  - key: POSTGRES_PASSWORD
+    label: Password PostgreSQL
+    help: Dibuat otomatis dalam format hex.
+    generate: secret
+  - key: EMAIL_URL
+    label: Email (EMAIL_URL)
+    default: consolemail://
+    help: >-
+      Default consolemail:// menulis email ke log container. Ganti misalnya
+      smtp://user:pass@smtp.example.com:587 (atau smtps:// untuk TLS) agar
+      email benar-benar terkirim.
+  - key: DEFAULT_FROM_EMAIL
+    label: Alamat pengirim email
+    default: noreply@example.com
+  - key: ENABLE_USER_REGISTRATION
+    label: Izinkan pendaftaran user
+    default: "True"
+    help: >-
+      True agar user pertama bisa mendaftar. Setelah akun pertama dibuat, isi
+      False lalu Deploy Ulang supaya orang lain tidak bisa mendaftar sendiri
+      pada instance tanpa autentikasi tambahan.
+  - key: GLITCHTIP_RETENTION_DAYS
+    label: Retensi event (hari)
+    default: "90"
+
+primary:
+  service: web
+  port: 8000
