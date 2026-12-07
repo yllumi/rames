@@ -169,11 +169,16 @@ class AgentModeTest extends TestCase
      * (pratinjau folder + simpan `pending_app`, admin-only ⇒ 404) dan
      * `GET /api/local-projects` (telusuri allowlist root folder) —
      * dashboard-only: agent tidak punya allowlist/mount folder host ini.
+     *
+     * +1 (batas unggah Nginx per app): `POST /apps/{id}/upload-limit` — ability
+     * `domain` (operator+), dashboard-only: agent hanya menerima metadata
+     * `nginx_upload_limit_mb` lewat proyeksi app dan merender
+     * `client_max_body_size` di vhost-nya sendiri.
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 179;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 180;
 
-    /** Definisi di atas menghasilkan 185 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 185;
+    /** Definisi di atas menghasilkan 186 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 186;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [

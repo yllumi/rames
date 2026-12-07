@@ -73,3 +73,23 @@
 > **GOTCHA — sertifikat SSL lama tidak valid setelah subdomain berubah.** Gejala: app yang tadinya HTTPS kini gagal verifikasi/`ERR_CERT_COMMON_NAME_INVALID` setelah subdomain diganti. Sebab: sertifikat Let's Encrypt terikat pada **nama domain** (`{domain}/live/…`), bukan pada app; mengganti subdomain membuat cert lama tidak cocok. Penangkal: status SSL di-reset otomatis saat subdomain berubah — **terbitkan ulang** sertifikat lewat tab **Semua Domain** (`/domains`) atau kartu SSL di tab **Domain & SSL** detail app (berkas cert lama sengaja **tidak** dihapus agar rollback/domain lama tetap bisa dipakai).
 
 **Pengujian**: `tests/SubdomainTest.php` (helper `app_subdomain_of`/`_label`/`_is_custom`/`_valid` + `SubdomainManager::assertAvailable()`/`change()`), `tests/NginxConfigGuardTest.php` (rollback `applySubdomain`).
+
+## 5.6c Batas unggah Nginx per app (Simpan & Terapkan + rollback)
+
+> Terkait: SPECS §8.2b. Field `apps.json` `nginx_upload_limit_mb` (int MB 0..10240; `0`/absen = tanpa direktif = default host). Tanpa direktif ini Nginx host memakai default **1 MB** sehingga unggahan dari UI app dibalas **413 sebelum** request mencapai container (log app bersih).
+
+1. Tab **Domain & SSL** detail app → kartu **Batas Unggah Nginx** (`app/view/app/partials/detail-tab-domain.php`), form hanya dirender bila `$canDomain && $hasHostPort`; nilai 0/absen tampil "mengikuti default host".
+2. `POST /apps/{id}/upload-limit` (body `upload_limit_mb`, CSRF) → `DomainSettingsController::saveUploadLimit` (controller mediator, tidak menyentuh config langsung):
+   - `findApp($id, 'domain')` — ability `domain` = operator+; app tak berhak/tak dikenal ⇒ **404**;
+   - prasyarat `AppPorts::hasHostPort($app)` diperiksa **sebelum** efek samping — app tanpa host port tidak punya vhost, jadi batas unggah tidak berlaku (ditolak dengan pesan "tambahkan `ports:` lalu Deploy Ulang");
+   - `NginxUploadLimit::parse($request->post('upload_limit_mb'))` — fail-fast (`InvalidArgumentException` → flash error); hanya digit 0..10240, **tanpa** sintaks Nginx mentah dari user. Kosong/`0` = hapus direktif.
+3. `NginxConfigGuard::applyUploadLimit($id, $limit)` menjalankan transaksi "uji dulu, rollback bila gagal" (pola `applyRoutes()`):
+   - snapshot keberadaan `nginx_upload_limit_mb` (sentinel `ABSENT` bila semula tidak ada);
+   - `AppStore::update()` menyimpan nilai **eksplisit** (termasuk `0`, agar dokumen app mencerminkan pilihan user);
+   - `DeployerInterface::writeNginxConfig()` → `LocalDeployer::renderNginxConfig()` meneruskan `NginxUploadLimit::fromApp($app)` ke `NginxConfigGenerator::render(..., $uploadLimitMb)` — direktif `client_max_body_size <n>m;` dirender **hanya** di serve block HTTP 80 & HTTPS 443 (termasuk serve block alias/domain tambahan), **tidak** di redirect block/blok 80→HTTPS/ACME;
+   - `NginxReloader::reload()` (`nginx -t` + reload host, §5.6/§8.4).
+4. **Bila gagal** (tulis config melempar atau uji/reload menolak) → `rollbackState()` memulihkan nilai lama **dan** menulis ulang config lama; field yang semula `ABSENT` dihapus lagi (bukan ditulis `0`), reload tidak dipanggil bila tidak ada config valid. `applyUploadLimit()` **tidak pernah melempar** — selalu `{ok, reloaded, rolled_back, error}`; controller menerjemahkan menjadi flash (`error` **wajib** ditampilkan) + `redirect('/apps/{id}')`.
+5. **Proyeksi agent**: `nginx_upload_limit_mb` ada di `AgentAppProjection::METADATA` (control plane menang) sehingga vhost app agent memakai batas yang sama — **agent lama mengabaikan** field ini sampai versinya diperbarui (di server itu unggahan tetap terpotong default host).
+6. **GOTCHA — nilai efektif = yang terkecil.** Direktif `client_max_body_size` di konteks `http { … }` atau server block luar milik host **tetap memotong** bila lebih kecil dari nilai app; vhost app yang lebih besar tidak menolong. Nilai app juga harus **≥** batas unggah PHP aplikasi (mis. template Chevereto `512M`). Periksa config efektif dengan `nginx -T`, jangan hanya vhost app.
+
+**Pengujian**: `tests/NginxUploadLimitTest.php`, `tests/NginxConfigGuardTest.php`, `tests/NginxConfigGeneratorTest.php`, `tests/AppDomainUploadLimitViewTest.php`, `tests/LocalDeployerAliasNginxTest.php`.

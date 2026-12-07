@@ -165,7 +165,7 @@ class TeardownFakeNginxGenerator extends NginxConfigGenerator
     {
     }
 
-    public function render(int $hostPort, array $servers, array $routes = []): string
+    public function render(int $hostPort, array $servers, array $routes = [], int $uploadLimitMb = 0): string
     {
         return 'mock';
     }

@@ -265,4 +265,30 @@ class LocalDeployerAliasNginxTest extends TestCase
 
         $this->assertSame(['remove:dbsaja'], $nginx->calls, 'tanpa host port: vhost dibuang, tidak ditulis');
     }
+
+    /**
+     * (g) Batas unggah Nginx per app (`apps.json.nginx_upload_limit_mb`)
+     * diteruskan ke generator: satu direktif `client_max_body_size` di tiap
+     * serve block (subdomain + alias), tidak di blok redirect — dan nilai
+     * rusak/0 tidak menghasilkan direktif (perilaku lama).
+     */
+    public function testBatasUnggahDiteruskanKeServeBlock(): void
+    {
+        $app = $this->appWithPort('batas', [
+            'nginx_upload_limit_mb' => 512,
+            'custom_domains' => [['domain' => 'satu.example.org', 'ssl_status' => 'disabled']],
+        ]);
+        $config = $this->renderer()->renderNginxConfig($app);
+
+        // Dua serve block (subdomain + alias) ⇒ dua direktif, nol di tempat lain.
+        $this->assertSame(2, substr_count($config, 'proxy_pass http://127.0.0.1:30000;'));
+        $this->assertSame(2, substr_count($config, 'client_max_body_size 512m;'));
+
+        $rusak = $this->appWithPort('batas-rusak', ['nginx_upload_limit_mb' => 'banyak']);
+        $this->assertStringNotContainsString(
+            'client_max_body_size',
+            $this->renderer()->renderNginxConfig($rusak),
+            'nilai rusak = tanpa direktif (default host), deploy tidak gagal'
+        );
+    }
 }

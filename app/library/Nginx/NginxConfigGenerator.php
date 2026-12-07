@@ -39,6 +39,11 @@ class NginxConfigGenerator
      * — tidak di redirect block / blok 80→https, karena blok-blok itu tidak
      * mem-proxy ke app.
      *
+     * Batas unggah app (`$uploadLimitMb`, lihat {@see NginxUploadLimit}) dirender
+     * satu baris `client_max_body_size <n>m;` setelah `server_name` — juga
+     * **hanya** di serve block. Tanpa direktif ini Nginx host memakai default
+     * 1 MB dan unggahan dari UI app ditolak `413` sebelum mencapai container.
+     *
      * Rute memakai semantik **mount subpath**: prefix `path` DILEPAS sebelum
      * diteruskan (`proxy_pass {target}/`), URL balik upstream (Location relatif
      * maupun absolut ke origin target) di-`proxy_redirect` ke prefix, dan
@@ -62,15 +67,25 @@ class NginxConfigGenerator
      *        domain tambahan yang diarahkan ke service lain milik app yang
      *        sama); kosong/≤0 ⇒ memakai `$hostPort` (port primary).
      * @param array<int,array{path:string,target:string}> $routes
+     * @param int $uploadLimitMb batas body request app ({@see NginxUploadLimit});
+     *        `0` = tanpa direktif (warisi default host). Direktif
+     *        `client_max_body_size` hanya diletakkan SETELAH `server_name` di
+     *        **serve block** (80 & 443), tidak di redirect block / blok 80→https
+     *        karena blok-blok itu tidak mem-proxy ke app.
      * @return string
      */
-    public function render(int $hostPort, array $servers, array $routes = []): string
+    public function render(int $hostPort, array $servers, array $routes = [], int $uploadLimitMb = 0): string
     {
         // Validasi fail-fast: rute tak valid tidak boleh masuk config Nginx
         // (satu config rusak menggagalkan reload SELURUH host). all() sudah
         // menyaring data apps.json, jadi umumnya di sini tidak ada yang gagal.
         $routes = NginxRoutes::normalize($routes);
         $routeSuffix = $routes === [] ? '' : "\n\n" . $this->routeBlocks($routes);
+
+        // Baris direktif batas unggah (indent 4 spasi). String kosong saat 0
+        // supaya config identik dengan sebelumnya (tanpa baris kosong ekstra).
+        $uploadLimit = NginxUploadLimit::directive($uploadLimitMb);
+        $uploadLimitLine = $uploadLimit === '' ? '' : "\n    " . $uploadLimit;
 
         $webroot = (string) config('deploy.ssl_webroot', base_path() . '/webroot');
         $lePath = (string) config('deploy.letsencrypt_path', '/etc/letsencrypt');
@@ -148,7 +163,7 @@ NGINX;
             $httpBlock = <<<NGINX
 server {
     listen 80;
-    server_name {$serverName};
+    server_name {$serverName};{$uploadLimitLine}
 
     {$acme}
 
@@ -192,7 +207,7 @@ server {
 
 server {
     listen 443 ssl;
-    server_name {$serverName};
+    server_name {$serverName};{$uploadLimitLine}
 
     ssl_certificate {$cert};
     ssl_certificate_key {$key};

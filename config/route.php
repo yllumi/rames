@@ -369,6 +369,10 @@ Route::post('/apps/{id}/subdomain', [DomainSettingsController::class, 'setSubdom
 // Rute proxy tambahan per app (field apps.json `nginx_routes`, Lapis A)
 Route::post('/apps/{id}/routes', [DomainSettingsController::class, 'saveRoutes']);
 
+// Batas unggah Nginx per app (field apps.json `nginx_upload_limit_mb`,
+// `client_max_body_size` di serve block vhost; ability `domain`, operator+)
+Route::post('/apps/{id}/upload-limit', [DomainSettingsController::class, 'saveUploadLimit']);
+
 // Environment variables per app
 Route::post('/apps/{id}/env', [EnvironmentController::class, 'saveEnv']);
 Route::post('/apps/{id}/env/import', [EnvironmentController::class, 'importEnv']);

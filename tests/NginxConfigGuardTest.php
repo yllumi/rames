@@ -13,11 +13,12 @@ use Throwable;
 
 /**
  * Fake deployer untuk NginxConfigGuard — merekam setiap writeNginxConfig()
- * (nama app + nilai nginx_routes) dan bisa dipaksa melempar pada pemanggilan ke-N.
+ * (nama app + nilai nginx_routes + batas unggah) dan bisa dipaksa melempar pada
+ * pemanggilan ke-N.
  */
 class RecordingNginxDeployer extends FakeCliDeployer
 {
-    /** @var array<int,array{name:string,routes:mixed}> */
+    /** @var array<int,array{name:string,routes:mixed,upload_limit:mixed}> */
     public array $writes = [];
 
     public ?int $failOnCall = null;
@@ -29,6 +30,7 @@ class RecordingNginxDeployer extends FakeCliDeployer
         $this->writes[] = [
             'name' => (string) ($app['name'] ?? ''),
             'routes' => $app['nginx_routes'] ?? null,
+            'upload_limit' => $app['nginx_upload_limit_mb'] ?? null,
         ];
         if ($this->failOnCall !== null && count($this->writes) === $this->failOnCall) {
             throw new RuntimeException($this->failMessage);
@@ -424,6 +426,145 @@ class NginxConfigGuardTest extends TestCase
         $this->assertArrayHasKey('ssl_error', $saved, 'null eksplisit harus tetap ada');
         $this->assertNull($saved['ssl_error']);
         $this->assertArrayNotHasKey('ssl_stage', $saved, 'key yang semula absen harus tetap absen');
+    }
+
+    // ==================================================================
+    // applyUploadLimit(): field `nginx_upload_limit_mb` + rollback sentinel
+    // ABSENT (field yang semula absen harus hilang lagi, bukan jadi 0).
+    // ==================================================================
+
+    public function testUploadLimitSuccessPersistsIntAndReloads(): void
+    {
+        $store = new AppStore($this->file);
+        $app = $this->seedApp(['name' => 'limit-sukses']); // tanpa field batas unggah
+
+        $deployer = new RecordingNginxDeployer();
+        $reloader = new FakeGuardReloader(['ok' => true, 'error' => null]);
+        $guard = new NginxConfigGuard($reloader, $deployer, $store);
+
+        $result = $guard->applyUploadLimit($app['id'], 512);
+
+        $this->assertSame(
+            ['ok' => true, 'reloaded' => true, 'rolled_back' => false, 'error' => ''],
+            $result
+        );
+        $this->assertSame(1, $reloader->calls);
+        $this->assertCount(1, $deployer->writes);
+        $this->assertSame('limit-sukses', $deployer->writes[0]['name']);
+        $this->assertSame(512, $deployer->writes[0]['upload_limit'], 'config ditulis setelah field tersimpan');
+
+        $saved = $store->find($app['id']);
+        $this->assertArrayHasKey('nginx_upload_limit_mb', $saved);
+        $this->assertSame(512, $saved['nginx_upload_limit_mb'], 'disimpan sebagai int');
+    }
+
+    public function testUploadLimitZeroIsStoredExplicitly(): void
+    {
+        $store = new AppStore($this->file);
+        $app = $this->seedApp(['name' => 'limit-nol', 'nginx_upload_limit_mb' => 512]);
+
+        $deployer = new RecordingNginxDeployer();
+        $reloader = new FakeGuardReloader(['ok' => true, 'error' => null]);
+        $guard = new NginxConfigGuard($reloader, $deployer, $store);
+
+        $result = $guard->applyUploadLimit($app['id'], 0);
+
+        $this->assertTrue($result['ok']);
+        $this->assertSame(0, $deployer->writes[0]['upload_limit']);
+        $saved = $store->find($app['id']);
+        $this->assertArrayHasKey('nginx_upload_limit_mb', $saved, '0 tetap disimpan eksplisit');
+        $this->assertSame(0, $saved['nginx_upload_limit_mb']);
+    }
+
+    public function testUploadLimitReloadFailureRemovesFieldThatWasAbsent(): void
+    {
+        $store = new AppStore($this->file);
+        $app = $this->seedApp(['name' => 'limit-absen']);
+        $this->assertArrayNotHasKey('nginx_upload_limit_mb', $store->find($app['id']), 'prasyarat: field semula absen');
+
+        $deployer = new RecordingNginxDeployer();
+        $message = 'nginx: [emerg] unknown directive "client_max_body_sizee"';
+        $reloader = new FakeGuardReloader(['ok' => false, 'error' => $message]);
+        $guard = new NginxConfigGuard($reloader, $deployer, $store);
+
+        $result = $guard->applyUploadLimit($app['id'], 512);
+
+        $this->assertFalse($result['ok']);
+        $this->assertFalse($result['reloaded']);
+        $this->assertTrue($result['rolled_back']);
+        $this->assertSame($message, $result['error']);
+        $this->assertSame(1, $reloader->calls);
+
+        // Dua penulisan: config baru, lalu config lama saat rollback.
+        $this->assertCount(2, $deployer->writes);
+        $this->assertSame(512, $deployer->writes[0]['upload_limit']);
+        $this->assertNull($deployer->writes[1]['upload_limit'], 'config lama ditulis ulang tanpa field');
+
+        $saved = $store->find($app['id']);
+        $this->assertArrayNotHasKey(
+            'nginx_upload_limit_mb',
+            $saved,
+            'field yang semula absen harus DIHAPUS lagi, bukan ditulis 0'
+        );
+    }
+
+    public function testUploadLimitReloadFailureRestoresPreviousValue(): void
+    {
+        $store = new AppStore($this->file);
+        $app = $this->seedApp(['name' => 'limit-lama', 'nginx_upload_limit_mb' => 64]);
+
+        $deployer = new RecordingNginxDeployer();
+        $reloader = new FakeGuardReloader(['ok' => false, 'error' => 'nginx: [emerg] bad config']);
+        $guard = new NginxConfigGuard($reloader, $deployer, $store);
+
+        $result = $guard->applyUploadLimit($app['id'], 1024);
+
+        $this->assertFalse($result['ok']);
+        $this->assertTrue($result['rolled_back']);
+        $this->assertSame(1024, $deployer->writes[0]['upload_limit']);
+        $this->assertSame(64, $deployer->writes[1]['upload_limit']);
+        $this->assertSame(64, $store->find($app['id'])['nginx_upload_limit_mb']);
+    }
+
+    public function testUploadLimitWriteConfigThrowRollsBackAndNeverReloads(): void
+    {
+        $store = new AppStore($this->file);
+        $app = $this->seedApp(['name' => 'limit-gagal-tulis']);
+
+        $deployer = new RecordingNginxDeployer();
+        $deployer->failOnCall = 1;
+        $deployer->failMessage = 'write gagal';
+        $reloader = new FakeGuardReloader(['ok' => true, 'error' => null]);
+        $guard = new NginxConfigGuard($reloader, $deployer, $store);
+
+        $result = $guard->applyUploadLimit($app['id'], 512);
+
+        $this->assertFalse($result['ok']);
+        $this->assertTrue($result['rolled_back']);
+        $this->assertSame('Gagal menulis config Nginx: write gagal', $result['error']);
+        $this->assertSame(0, $reloader->calls, 'reload() tidak boleh dipanggil saat tulis config gagal');
+        $this->assertArrayNotHasKey('nginx_upload_limit_mb', $store->find($app['id']));
+    }
+
+    public function testUploadLimitOutOfRangeFailsWithoutSideEffects(): void
+    {
+        $store = new AppStore($this->file);
+        $app = $this->seedApp(['name' => 'limit-luar-rentang']);
+
+        $deployer = new RecordingNginxDeployer();
+        $reloader = new FakeGuardReloader(['ok' => true, 'error' => null]);
+        $guard = new NginxConfigGuard($reloader, $deployer, $store);
+
+        foreach ([-1, 10241] as $invalid) {
+            $result = $guard->applyUploadLimit($app['id'], $invalid);
+            $this->assertFalse($result['ok']);
+            $this->assertFalse($result['rolled_back']);
+            $this->assertStringContainsString('0–10240 MB', $result['error']);
+        }
+
+        $this->assertCount(0, $deployer->writes);
+        $this->assertSame(0, $reloader->calls);
+        $this->assertArrayNotHasKey('nginx_upload_limit_mb', $store->find($app['id']));
     }
 
     public function testRollbackConfigRewriteFailureAddsWarning(): void

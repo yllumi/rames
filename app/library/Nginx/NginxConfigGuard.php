@@ -8,7 +8,10 @@ use app\library\Storage\AppStore;
 use Throwable;
 
 /**
- * Penjaga penyimpanan rute proxy tambahan (`apps.json` → `nginx_routes`).
+ * Penjaga perubahan state app yang berdampak ke config Nginx:
+ * rute proxy tambahan (`apps.json` → `nginx_routes`), subdomain + status SSL
+ * ({@see applySubdomain()}), dan batas unggah (`nginx_upload_limit_mb`,
+ * {@see applyUploadLimit()}).
  *
  * MENGAPA ROLLBACK ADA — `nginx -t` yang dijalankan {@see NginxReloader::reload()}
  * memvalidasi SELURUH config Nginx host. Satu rute dengan `target` hostname yang
@@ -105,6 +108,81 @@ final class NginxConfigGuard
         if (($result['ok'] ?? false) !== true) {
             $error = (string) ($result['error'] ?? 'nginx menolak config');
             return $this->rollback($appId, $previous, $error, true);
+        }
+
+        return ['ok' => true, 'reloaded' => true, 'rolled_back' => false, 'error' => ''];
+    }
+
+    /**
+     * Simpan batas unggah Nginx app (`apps.json` → `nginx_upload_limit_mb`),
+     * tulis ulang config, lalu uji+reload host; rollback bila gagal.
+     *
+     * Alur & jaminan error identik {@see applyRoutes()} — nilai `0` berarti
+     * "tanpa direktif" (warisi default host) dan tetap disimpan **eksplisit**
+     * sebagai `0` supaya berkas `apps.json` mencerminkan pilihan user.
+     *
+     * `nginx_upload_limit_mb` yang semula **absen** dipulihkan dengan sentinel
+     * {@see self::ABSENT} (key dihapus lagi), bukan ditulis `0` — bentuk JSON
+     * pasca-rollback sama persis dengan sebelum operasi.
+     *
+     * @return array{ok:bool,reloaded:bool,rolled_back:bool,error:string}
+     */
+    public function applyUploadLimit(string $appId, int $limitMb): array
+    {
+        if ($limitMb < 0 || $limitMb > NginxUploadLimit::MAX_MB) {
+            return $this->failed(
+                'Batas unggah Nginx harus angka bulat 0–' . NginxUploadLimit::MAX_MB
+                . ' MB (0 atau kosong = ikut default host).'
+            );
+        }
+
+        try {
+            $app = $this->store->find($appId);
+        } catch (Throwable $e) {
+            return $this->failed('Gagal membaca data app: ' . $e->getMessage());
+        }
+        if ($app === null) {
+            return ['ok' => false, 'reloaded' => false, 'rolled_back' => false, 'error' => 'App tidak ditemukan.'];
+        }
+
+        $previous = [
+            'nginx_upload_limit_mb' => array_key_exists('nginx_upload_limit_mb', $app)
+                ? $app['nginx_upload_limit_mb']
+                : self::ABSENT,
+        ];
+
+        try {
+            $app = $this->store->update($appId, static function (array &$state) use ($limitMb): void {
+                $state['nginx_upload_limit_mb'] = $limitMb;
+            });
+        } catch (Throwable $e) {
+            // Belum ada efek samping ke config Nginx — cukup lapor, tanpa rollback.
+            return $this->failed('Gagal menyimpan batas unggah Nginx: ' . $e->getMessage());
+        }
+
+        try {
+            $this->deployer->writeNginxConfig($app);
+        } catch (Throwable $e) {
+            // Tidak ada config valid untuk direload → JANGAN panggil reload().
+            return $this->rollbackState(
+                $appId,
+                $previous,
+                'Gagal menulis config Nginx: ' . $e->getMessage(),
+                false
+            );
+        }
+
+        try {
+            $result = $this->reloader->reload();
+        } catch (Throwable $e) {
+            // Perlakukan seperti kegagalan reload → jalur rollback di bawah.
+            $result = ['ok' => false, 'error' => $e->getMessage()];
+        }
+
+        if (($result['ok'] ?? false) !== true) {
+            $error = (string) ($result['error'] ?? 'nginx menolak config');
+
+            return $this->rollbackState($appId, $previous, $error, true);
         }
 
         return ['ok' => true, 'reloaded' => true, 'rolled_back' => false, 'error' => ''];

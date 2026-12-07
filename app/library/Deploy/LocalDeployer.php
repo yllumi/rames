@@ -11,6 +11,7 @@ use app\library\Domain\AppDomains;
 use app\library\Git\GitService;
 use app\library\Nginx\NginxConfigGenerator;
 use app\library\Nginx\NginxRoutes;
+use app\library\Nginx\NginxUploadLimit;
 use RuntimeException;
 use Symfony\Component\Yaml\Yaml;
 
@@ -1181,7 +1182,14 @@ class LocalDeployer implements DeployerInterface
         // rusak → [] sehingga data lama/rusak tidak menggagalkan deploy.
         $routes = NginxRoutes::all($app);
 
-        return $this->nginx->render($hostPort, $this->domainServerBlocks($app), $routes);
+        // Batas unggah Nginx per app (apps.json: nginx_upload_limit_mb);
+        // fromApp() toleran data rusak → 0 = tanpa direktif (default host).
+        return $this->nginx->render(
+            $hostPort,
+            $this->domainServerBlocks($app),
+            $routes,
+            NginxUploadLimit::fromApp($app)
+        );
     }
 
     /**

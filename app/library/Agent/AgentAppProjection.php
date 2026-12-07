@@ -19,7 +19,8 @@ use InvalidArgumentException;
  *  - **metadata** ({@see self::METADATA}) → control plane menang: ditimpa dari
  *    payload setiap kali job datang (`owner_id`, `members`, `name`, `subdomain`,
  *    `custom_domain`, `custom_domains`, `repo_url`, `branch`, `env`,
- *    `compose_files`, `limits`, `nginx_routes`, `container_prefix`,
+ *    `compose_files`, `limits`, `nginx_routes`, `nginx_upload_limit_mb`,
+ *    `container_prefix`,
  *    `primary_service`, `primary_port`, `external_networks`, `template`,
  *    `auth_method`, `ssh_key`, `source`);
  *    `custom_domain`/`custom_domains` ada di sini — **bukan** di
@@ -81,6 +82,9 @@ final class AgentAppProjection
         'custom_domain',
         'custom_domains',
         'nginx_routes',
+        // Batas unggah Nginx per app (`client_max_body_size` di vhost app) —
+        // control plane menang supaya app di server agent memakai batas sama.
+        'nginx_upload_limit_mb',
         'owner_id',
         'members',
         'template',

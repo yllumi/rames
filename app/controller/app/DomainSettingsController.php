@@ -15,6 +15,7 @@ use app\library\Docker\AppPorts;
 use app\library\Nginx\NginxConfigGuard;
 use app\library\Nginx\NginxReloader;
 use app\library\Nginx\NginxRoutes;
+use app\library\Nginx\NginxUploadLimit;
 use app\library\SSL\SslIssuer;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
@@ -471,10 +472,72 @@ class DomainSettingsController extends AppControllerBase
     }
 
     /**
+     * Simpan batas unggah Nginx per app (field apps.json `nginx_upload_limit_mb`,
+     * ability `domain`).
+     *
+     * Nilai diterjemahkan menjadi `client_max_body_size <n>m;` di serve block
+     * vhost app (lihat {@see \app\library\Nginx\NginxConfigGenerator}). Tanpa
+     * direktif ini Nginx host memakai default 1 MB sehingga unggahan dari UI app
+     * ditolak `413` sebelum mencapai container. `0`/kosong = hapus direktif
+     * (ikuti default host), disimpan eksplisit sebagai `0`.
+     *
+     * Alur "uji dulu, rollback bila gagal" — seluruh orkestrasi di
+     * `NginxConfigGuard::applyUploadLimit()`:
+     *   1. simpan nilai baru,
+     *   2. tulis ulang config Nginx app,
+     *   3. jalankan `nginx -t` lalu reload host,
+     *   4. bila gagal: pulihkan nilai lama (termasuk field yang semula absen) +
+     *      tulis ulang config lama.
+     *
+     * Controller hanya mediator. Otorisasi dicek lewat `findApp()` (app tak
+     * berhak = 404) dan prasyarat host port diverifikasi **sebelum** efek
+     * samping apa pun.
+     */
+    public function saveUploadLimit(Request $request, string $id, ?NginxReloader $localReloader = null, ?AgentClient $agentClient = null)
+    {
+        $store = new AppStore();
+        $app = $this->findApp($id, 'domain');
+
+        try {
+            // Prasyarat fail-fast sebelum efek samping: app tanpa host port
+            // terpublish tidak punya vhost → direktif batas unggah tak berlaku.
+            if (!AppPorts::hasHostPort($app)) {
+                throw new RuntimeException('App ini tidak mem-publish port host, jadi vhost/subdomain — dan batas unggah Nginx — tidak berlaku. Tambahkan `ports:` pada compose app (tab Compose) lalu Deploy Ulang.');
+            }
+
+            $limit = NginxUploadLimit::parse($request->post('upload_limit_mb', ''));
+
+            $guard = new NginxConfigGuard(
+                $this->nginxReloaderFor($app, $localReloader, $agentClient),
+                DeployerFactory::createForApp($app, null, $agentClient),
+                $store
+            );
+            $result = $guard->applyUploadLimit($id, $limit);
+
+            if (!$result['ok']) {
+                flash_set('error', 'Batas unggah Nginx TIDAK diterapkan' . ($result['rolled_back'] ? ' — pengaturan dikembalikan ke kondisi sebelumnya' : '') . ': ' . $this->appErrorText($app, $result['error']));
+
+                return redirect('/apps/' . $id);
+            }
+
+            $reloadNote = !$result['reloaded'] ? ' Nginx host belum ter-reload — klik "Reload Nginx".' : '';
+            if ($limit > 0) {
+                flash_set('success', 'Batas unggah Nginx diset ke ' . $limit . ' MB.' . $reloadNote);
+            } else {
+                flash_set('success', 'Batas unggah Nginx dihapus — app mengikuti default host (bila Nginx host memakai default 1 MB, unggahan lebih besar tetap ditolak 413).' . $reloadNote);
+            }
+        } catch (\Throwable $e) {
+            flash_set('error', $this->appErrorText($app, $e));
+        }
+
+        return redirect('/apps/' . $id);
+    }
+
+    /**
      * Reloader Nginx untuk app ini: lokal ⇒ `NginxReloader` (perilaku lama),
      * server agent ⇒ {@see AppNginxReloader} (job `nginx_reload` di server itu).
      *
-     * Dipakai jalur `NginxConfigGuard` (subdomain & rute proxy) supaya guard —
+     * Dipakai jalur `NginxConfigGuard` (subdomain, rute proxy, batas unggah) supaya guard —
      * termasuk **jalur rollback**-nya — tidak pernah menyentuh Nginx host
      * kontrol untuk app di server agent.
      *

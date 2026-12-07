@@ -466,6 +466,76 @@ NGINX;
         ], [['path' => '/', 'target' => 'http://127.0.0.1:3001']]);
     }
 
+    // ------------------------------------------------------------------
+    // Batas unggah Nginx (client_max_body_size) — hanya di serve block.
+    // ------------------------------------------------------------------
+
+    /**
+     * Direktif harus muncul di SETIAP serve block yang mem-proxy app (HTTP 80 &
+     * HTTPS 443 & serve block alias) dan TIDAK sama sekali di blok redirect
+     * 80→https / redirect subdomain. Jumlah kemunculan dihitung (bukan sekadar
+     * `contains`) supaya kebocoran ke blok redirect tertangkap.
+     */
+    public function testUploadLimitRenderedOnlyInServeBlocks(): void
+    {
+        $config = $this->generator()->render(8080, [
+            ['server_name' => 'sub.app.example.com', 'redirect_to' => 'https://custom.example.com'],
+            ['server_name' => 'custom.example.com', 'ssl' => true],
+            ['server_name' => 'alias.example.org'],
+        ], [], 512);
+
+        $blocks = $this->serverBlocks($config);
+        $this->assertCount(4, $blocks, 'redirect subdomain + 80→https + 443 serve + alias serve');
+
+        $serve = 0;
+        foreach ($blocks as $block) {
+            if (str_contains($block, 'proxy_pass http://127.0.0.1:')) {
+                $serve++;
+                $this->assertStringContainsString('client_max_body_size 512m;', $block);
+                // Letak: tepat setelah `server_name` (satu baris, indent 4 spasi).
+                $this->assertMatchesRegularExpression(
+                    '/^    server_name [^;]+;\n    client_max_body_size 512m;\n/m',
+                    $block
+                );
+            } else {
+                $this->assertStringNotContainsString('client_max_body_size', $block, 'blok redirect tidak boleh memuat direktif');
+            }
+        }
+
+        $this->assertSame(2, $serve, 'serve block: 443 custom domain + alias 80');
+        $this->assertSame(2, substr_count($config, 'client_max_body_size 512m;'));
+    }
+
+    public function testUploadLimitAppliesToHttpsAndAliasServeBlocks(): void
+    {
+        $config = $this->generator()->render(8080, [
+            ['server_name' => 'app.example.com', 'ssl' => true],
+            ['server_name' => 'api.example.org', 'port' => 3002],
+        ], [], 10240);
+
+        $this->assertSame(2, substr_count($config, 'client_max_body_size 10240m;'));
+        $this->assertSame(1, substr_count($config, 'listen 443 ssl;'));
+    }
+
+    public function testUploadLimitZeroLeavesConfigUnchanged(): void
+    {
+        $servers = [
+            ['server_name' => 'sub.app.example.com', 'redirect_to' => 'https://custom.example.com'],
+            ['server_name' => 'custom.example.com', 'ssl' => true],
+            ['server_name' => 'alias.example.org'],
+        ];
+        $routes = [['path' => '/api/', 'target' => 'http://127.0.0.1:3001']];
+
+        $legacy = $this->generator()->render(8080, $servers, $routes);
+        $zero = $this->generator()->render(8080, $servers, $routes, 0);
+        $negative = $this->generator()->render(8080, $servers, $routes, -5);
+
+        $this->assertSame($legacy, $zero, 'limit 0 harus identik dengan perilaku lama');
+        $this->assertSame($legacy, $negative, 'limit negatif juga tanpa direktif');
+        $this->assertStringNotContainsString('client_max_body_size', $legacy);
+        $this->assertStringNotContainsString('client_max_body_size', $zero);
+    }
+
     /**
      * Domain tambahan bisa diarahkan ke service/port lain app yang sama:
      * `port` per server block menimpa host port primary, sedangkan block tanpa
