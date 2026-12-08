@@ -199,6 +199,16 @@ if ($ramesMode === 'agent') {
         // control plane untuk kolom Ukuran baris volume agent di `/volumes`.
         Route::get('/system/volume-usage', [AgentDockerController::class, 'volumeUsage']);
 
+        // Pemeliharaan host Docker (pool alamat `default-address-pools`): baca
+        // laporan + status, hapus network compose yatim, dan jadwalkan restart
+        // Docker setelah memperbesar pool. Semua efek samping (helper container,
+        // `systemd-run`, hapus network) ada di `DockerHostRunner`; controller
+        // hanya mediator dan tidak menerima base/size pool dari klien.
+        Route::get('/system/docker-host', [AgentDockerController::class, 'dockerHost']);
+        Route::get('/system/docker-host/status', [AgentDockerController::class, 'dockerHostStatus']);
+        Route::post('/system/docker-host/prune', [AgentDockerController::class, 'dockerHostPrune']);
+        Route::post('/system/docker-host/pool', [AgentDockerController::class, 'dockerHostPool']);
+
         // F3d multi-server (plan §4.1/§5): **database/Adminer** & **network/volume**
         // app yang berjalan di server ini. Helper Adminer dijalankan di sini
         // (`AgentAdminerController` ⇒ `AdminerHelper`/`AdminerProxy`, helper tanpa
@@ -483,6 +493,15 @@ Route::post('/servers/{id}/agent-update', [ServerController::class, 'agentUpdate
 // Polling status job update agen (JSON, admin-only ⇒ 404 untuk non-admin): rekaman
 // job + potongan log baru dari agen, supaya kegagalan preflight di sana terlihat.
 Route::get('/servers/{id}/agent-update/status', [ServerController::class, 'agentUpdateStatus']);
+// Pemeliharaan host Docker per server (JSON, admin-only ⇒ 404 untuk non-admin;
+// POST wajib CSRF lewat CsrfMiddleware): laporan network/pool, hapus network
+// compose yatim, dan perbesar pool alamat (`pool_default` dari config server;
+// restart Docker dijadwalkan helper `systemd-run` sehingga dashboard/agent ikut
+// restart sesaat — UI memantau lewat `/status`).
+Route::get('/servers/{id}/docker-host', [ServerController::class, 'dockerHost']);
+Route::post('/servers/{id}/docker-host/prune', [ServerController::class, 'dockerHostPrune']);
+Route::post('/servers/{id}/docker-host/pool', [ServerController::class, 'dockerHostPool']);
+Route::get('/servers/{id}/docker-host/status', [ServerController::class, 'dockerHostStatus']);
 // Daftar server untuk JS dashboard (tanpa token/PEM).
 Route::get('/api/servers', [ServerController::class, 'apiIndex']);
 

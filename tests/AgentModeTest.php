@@ -174,11 +174,19 @@ class AgentModeTest extends TestCase
      * `domain` (operator+), dashboard-only: agent hanya menerima metadata
      * `nginx_upload_limit_mb` lewat proyeksi app dan merender
      * `client_max_body_size` di vhost-nya sendiri.
+     *
+     * +4 (pemeliharaan host Docker per server): `GET /servers/{id}/docker-host`,
+     * `POST /servers/{id}/docker-host/prune`,
+     * `POST /servers/{id}/docker-host/pool`,
+     * `GET /servers/{id}/docker-host/status` — admin-only (non-admin ⇒ 404),
+     * dashboard-only: ini permukaan control plane untuk server lokal **dan**
+     * server agent (agent melayani endpoint `/system/docker-host*` sendiri,
+     * bukan route dashboard ini).
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 180;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 184;
 
-    /** Definisi di atas menghasilkan 186 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 186;
+    /** Definisi di atas menghasilkan 190 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 190;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [
@@ -224,6 +232,12 @@ class AgentModeTest extends TestCase
         'GET /servers',
         'GET /api/servers',
         'GET /servers/{id}/agent-update/status',
+        // Pemeliharaan host Docker per server: control plane memantau/mengubah
+        // host lewat route ini (mode agent memakai `/system/docker-host*`).
+        'GET /servers/{id}/docker-host',
+        'POST /servers/{id}/docker-host/prune',
+        'POST /servers/{id}/docker-host/pool',
+        'GET /servers/{id}/docker-host/status',
         // Rebranding (tab Branding di Config + logo publik untuk halaman login):
         // tidak ada padanannya di agent.
         'GET /branding/logo',
@@ -326,6 +340,8 @@ class AgentModeTest extends TestCase
                 'GET /networks',
                 'GET /networks/{id}',
                 'GET /system/disk-usage',
+                'GET /system/docker-host',
+                'GET /system/docker-host/status',
                 'GET /system/host-usage',
                 'GET /system/volume-usage',
                 'GET /terminal/{token}/stream',
@@ -350,6 +366,8 @@ class AgentModeTest extends TestCase
                 'POST /networks/{id}/delete',
                 'POST /networks/{id}/disconnect',
                 'POST /nginx/check',
+                'POST /system/docker-host/pool',
+                'POST /system/docker-host/prune',
                 'POST /terminal/open',
                 'POST /terminal/run',
                 'POST /terminal/{token}/close',
@@ -551,7 +569,7 @@ class AgentModeTest extends TestCase
             $routes['pairs']['GET /healthz']->getCallback()
         );
         $this->assertCount(
-            43,
+            47,
             $routes['definitions'],
             'route agent F0 (diagnostik) + F1 (3 job + proyeksi app + preflight nama app + cancel job) + F2 (nginx)'
             . ' + F3a (log + 5 terminal)'
@@ -559,6 +577,7 @@ class AgentModeTest extends TestCase
             . ' + F4 (3 route data: daftar volume backup + daftar snapshot + unduh dump bertahap)'
             . ' + metrik per-app (2 ukuran: storage app + ukuran tiap volume compose)'
             . ' + batas resource app agent (1 daftar service dari base compose server itu)'
+            . ' + pemeliharaan host Docker (laporan, status, prune, pool = 4 route)'
         );
     }
 

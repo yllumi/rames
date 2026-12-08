@@ -11,6 +11,8 @@ use app\library\Auth\ServerAccess;
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\ServerResolver;
+use app\library\Docker\DockerHostMaintenance;
+use app\library\Docker\DockerHostService;
 use app\library\Storage\ServerStore;
 use app\library\Update\AgentVersionGate;
 use app\library\Update\UpdateService;
@@ -63,6 +65,12 @@ class ServerController
         'notes',
         'enabled',
     ];
+
+    /** Batas nama network per permintaan prune (sama dengan endpoint agent). */
+    private const MAX_PRUNE_NAMES = 200;
+
+    /** Pola nama network Docker yang boleh diteruskan (fail-closed). */
+    private const NETWORK_NAME_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/';
 
     private ?ServerStore $servers;
     private ?ServerResolver $resolver;
@@ -615,6 +623,208 @@ class ServerController
     }
 
     /**
+     * `GET /servers/{id}/docker-host` — laporan pemeliharaan host Docker server
+     * itu (JSON, admin-only ⇒ 404).
+     *
+     * Bentuk: `{code:0, data:{server_id,is_agent,report,status,pool_default}}`.
+     * `pool_default` = target pool dari config control plane (server agent
+     * memakai config **miliknya** sendiri saat menjalankan helper). Untuk agent,
+     * satu panggilan `GET /system/docker-host` sudah membawa `{report,status}` —
+     * tidak ada panggilan status kedua.
+     *
+     * Server yang tidak terjangkau **bukan** 4xx: laporan membawa `error`
+     * tersanitasi supaya halaman tetap bisa dirender (pola `agentUpdateStatus`).
+     */
+    public function dockerHost(Request $request, string $id): Response
+    {
+        $denied = $this->guard($request);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $server = $this->servers()->find($id);
+        if ($server === null) {
+            return json(['code' => 1, 'error' => 'Server tidak ditemukan.'])->withStatus(404);
+        }
+
+        $service = $this->dockerHostService($server);
+        $report = $service->report();
+        $status = [];
+
+        if ($service->isAgent()) {
+            // Endpoint agent mengembalikan `{report,status}` dalam satu `data`.
+            if (is_array($report['report'] ?? null)) {
+                $status = is_array($report['status'] ?? null) ? $report['status'] : [];
+                $report = $report['report'];
+            }
+        } else {
+            $status = $service->status();
+        }
+
+        return json([
+            'code' => 0,
+            'data' => [
+                'server_id' => $id,
+                'is_agent' => $service->isAgent(),
+                'report' => $report,
+                'status' => $status,
+                'pool_default' => [
+                    'base' => (string) config('deploy.docker_pool_base', DockerHostMaintenance::DEFAULT_POOL_BASE),
+                    'size' => (int) config('deploy.docker_pool_size', DockerHostMaintenance::DEFAULT_POOL_SIZE),
+                ],
+            ],
+        ]);
+    }
+
+    /**
+     * `POST /servers/{id}/docker-host/prune` — hapus network compose yatim di
+     * server itu (JSON, admin-only; CSRF global).
+     *
+     * Body `names` boleh array (`names[]`) atau string dipisah koma; maks 200
+     * entri dengan pola nama network Docker. Server/runner hanya menghapus nama
+     * yang masuk irisan `prunable` laporan terbarunya — nama lain ⇒ `skipped`.
+     *
+     * Kontrak: **200** `{code:0,data:{ok,removed,skipped,error}}`; **400**
+     * `{code:400,msg}` untuk input tidak sah atau kegagalan yang dilaporkan
+     * runner/agent (`ok=false`, `data` tetap disertakan agar hasil parsial
+     * terlihat).
+     */
+    public function dockerHostPrune(Request $request, string $id): Response
+    {
+        $denied = $this->guard($request);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $server = $this->servers()->find($id);
+        if ($server === null) {
+            return json(['code' => 1, 'error' => 'Server tidak ditemukan.'])->withStatus(404);
+        }
+
+        $names = $this->dockerHostPruneNames($request);
+        if (is_string($names)) {
+            return json(['code' => 400, 'msg' => $names])->withStatus(400);
+        }
+
+        $result = $this->dockerHostService($server)->prune($names);
+        $data = [
+            'ok' => $result['ok'],
+            'removed' => $result['removed'],
+            'skipped' => $result['skipped'],
+            'error' => $result['error'],
+        ];
+
+        if (!$result['ok']) {
+            return json([
+                'code' => 400,
+                'msg' => $result['error'] ?? 'Penghapusan network Docker gagal.',
+                'data' => $data,
+            ])->withStatus(400);
+        }
+
+        return json(['code' => 0, 'data' => $data]);
+    }
+
+    /**
+     * `POST /servers/{id}/docker-host/pool` — perbesar pool alamat Docker server
+     * itu memakai config **server** (`docker_pool_base`/`docker_pool_size`).
+     *
+     * Klien hanya mengirim konfirmasi eksplisit `confirm=RESTART` (nilai pool
+     * tidak diterima dari body). Nilai **tidak** di-`trim`: harus persis
+     * `RESTART` (sama ketatnya dengan validasi agent). Restart Docker memutus
+     * semua container (termasuk dashboard/agent) sesaat, jadi respons sukses
+     * menjelaskannya.
+     *
+     * Kontrak: **200** `{code:0,data:{queued,operation_id},msg}`; **400**
+     * `{code:400,msg}` (konfirmasi salah atau operasi gagal dijadwalkan).
+     */
+    public function dockerHostPool(Request $request, string $id): Response
+    {
+        $denied = $this->guard($request);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $server = $this->servers()->find($id);
+        if ($server === null) {
+            return json(['code' => 1, 'error' => 'Server tidak ditemukan.'])->withStatus(404);
+        }
+
+        $rawConfirm = $this->dockerHostPayload($request)['confirm'] ?? null;
+        $confirm = is_scalar($rawConfirm) ? (string) $rawConfirm : '';
+        if ($confirm !== 'RESTART') {
+            return json([
+                'code' => 400,
+                'msg' => 'Konfirmasi wajib bernilai "RESTART".',
+            ])->withStatus(400);
+        }
+
+        $result = $this->dockerHostService($server)->expand();
+        if (!$result['ok'] || !$result['queued']) {
+            return json([
+                'code' => 400,
+                'msg' => $result['error'] ?? ($result['message'] !== ''
+                    ? $result['message']
+                    : 'Perbesar pool alamat Docker gagal dijadwalkan.'),
+            ])->withStatus(400);
+        }
+
+        return json([
+            'code' => 0,
+            'data' => [
+                'queued' => true,
+                'operation_id' => $result['operation_id'],
+            ],
+            'msg' => 'Docker di server "' . (string) ($server['name'] ?? $id) . '" akan restart segera. '
+                . 'Semua container di server itu — termasuk dashboard/agent — ikut restart sehingga '
+                . 'koneksi ke server dapat terputus sementara. Pantau status pemeliharaan sampai '
+                . 'operasi selesai.',
+        ]);
+    }
+
+    /**
+     * `GET /servers/{id}/docker-host/status` — status operasi pool terakhir
+     * (JSON, admin-only ⇒ 404).
+     *
+     * Agent yang tidak terjangkau dijawab **200** `state=unreachable` (bukan
+     * 4xx): restart Docker memang memutus transport sesaat, jadi UI harus tetap
+     * polling alih-alih menampilkan kegagalan permanen.
+     *
+     * `unreachable` **hanya** untuk galat transport/konfigurasi agent (tidak ada
+     * penanda `state` sama sekali). Status sah yang berakhir `failed` juga
+     * membawa `error` (mis. keluaran `systemctl` + info rollback) dan wajib
+     * diteruskan apa adanya supaya kegagalan asli tidak tersamarkan.
+     */
+    public function dockerHostStatus(Request $request, string $id): Response
+    {
+        $denied = $this->guard($request);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $server = $this->servers()->find($id);
+        if ($server === null) {
+            return json(['code' => 1, 'error' => 'Server tidak ditemukan.'])->withStatus(404);
+        }
+
+        $service = $this->dockerHostService($server);
+        $status = $service->status();
+
+        if ($service->isAgent() && !isset($status['state'])) {
+            return json([
+                'code' => 0,
+                'data' => [
+                    'state' => 'unreachable',
+                    'docker_reachable' => false,
+                    'message' => 'Server tidak terjangkau — kemungkinan sedang restart.',
+                ],
+            ]);
+        }
+
+        return json(['code' => 0, 'data' => $status]);
+    }
+
+    /**
      * `GET /api/servers` — daftar server untuk konsumsi JS (JSON).
      *
      * **Tanpa** `token`/`token_ref`/`tls_cert_pem` (hanya `has_token` boolean).
@@ -1062,6 +1272,21 @@ class ServerController
     }
 
     /**
+     * Dispatcher pemeliharaan host Docker untuk satu dokumen server (seam
+     * pengujian). Jalur lokal tidak menyentuh agent sama sekali.
+     *
+     * @param array<string,mixed> $server
+     */
+    protected function dockerHostService(array $server): DockerHostService
+    {
+        return new DockerHostService(
+            $server,
+            null,
+            ServerResolver::isLocal($server) ? null : $this->agentClient($server)
+        );
+    }
+
+    /**
      * Deployer agent untuk satu dokumen server (seam pengujian) — pola yang sama
      * dengan `BackupControllerBase::agentDeployerForServer()`. `null` = server lokal.
      *
@@ -1085,6 +1310,70 @@ class ServerController
     private function servers(): ServerStore
     {
         return $this->servers ?? new ServerStore();
+    }
+
+    /**
+     * Payload request JSON/aksi: form (`post()`) diutamakan, lalu body JSON
+     * (pemanggil `fetch` ber-`Content-Type: application/json`). Body yang bukan
+     * objek ⇒ `[]` (tanpa melempar).
+     *
+     * @return array<string,mixed>
+     */
+    private function dockerHostPayload(Request $request): array
+    {
+        $post = $request->post();
+        if (is_array($post) && $post !== []) {
+            return $post;
+        }
+
+        $decoded = json_decode((string) $request->rawBody(), true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Normalisasi input `names` untuk prune: array (`names[]`) atau string
+     * dipisah koma. Entri kosong diabaikan; entri tidak sah = tolak seluruh
+     * permintaan (tanpa meneruskan sebagian).
+     *
+     * @return list<string>|string daftar nama; string = pesan 400
+     */
+    private function dockerHostPruneNames(Request $request): array|string
+    {
+        $payload = $this->dockerHostPayload($request);
+        $raw = $payload['names'] ?? ($payload['names[]'] ?? null);
+
+        if (is_string($raw)) {
+            $raw = explode(',', $raw);
+        }
+        if (!is_array($raw)) {
+            return 'Parameter `names` wajib berisi nama network.';
+        }
+        if (count($raw) > self::MAX_PRUNE_NAMES) {
+            return 'Maksimal ' . self::MAX_PRUNE_NAMES . ' nama network per permintaan.';
+        }
+
+        $clean = [];
+        foreach ($raw as $entry) {
+            if (!is_scalar($entry)) {
+                return '`names` memuat nama network yang tidak sah.';
+            }
+            $name = trim((string) $entry);
+            if ($name === '') {
+                continue;
+            }
+            if (preg_match(self::NETWORK_NAME_PATTERN, $name) !== 1) {
+                // Pesan sengaja tidak menggemakan nilai kiriman klien.
+                return '`names` memuat nama network yang tidak sah.';
+            }
+            $clean[$name] = true;
+        }
+
+        if ($clean === []) {
+            return 'Parameter `names` wajib berisi minimal satu nama network.';
+        }
+
+        return array_keys($clean);
     }
 
     private function resolver(): ServerResolver

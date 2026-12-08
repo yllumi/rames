@@ -33,6 +33,13 @@
  *     range) dirender sebagai tampilan read-only **tanpa** `name`: form hanya
  *     mengirim `domain` + `notes`, jadi tidak ada nilai terkunci yang bisa
  *     ditolak. Penjaga sebenarnya tetap di controller.
+ *
+ * Halaman **edit** juga merender panel "Pemeliharaan Docker host"
+ * (`#docker-host-panel`, di luar `<form>`): ringkasan host, daftar network
+ * yatim, serta tombol bersihkan network / perbesar pool alamat. Panel hanya
+ * placeholder — semua data & aksi dijalankan `public/js/server.js`
+ * (`initDockerHostPanel()`) lewat `/servers/{id}/docker-host*`. Panel tidak
+ * dirender saat create atau saat server tanpa `id` (form gagal validasi).
  */
 $isEdit = (bool) ($isEdit ?? false);
 $pageTitle = $isEdit ? 'Ubah Server' : 'Tambah Server';
@@ -379,6 +386,75 @@ $breadcrumbs = [
     </form>
   </div>
 </div>
+
+<?php // Panel "Pemeliharaan Docker host" — hanya halaman EDIT server: endpoint
+      // `/servers/{id}/docker-host*` butuh id server, dan server yang gagal
+      // validasi bisa dirender ulang tanpa `id`. Berlaku untuk semua `kind`
+      // (lokal & agent) karena controller menangani keduanya.
+      // Seluruh data dimuat `public/js/server.js` (`initDockerHostPanel()`);
+      // view hanya placeholder + tombol, tanpa logika bisnis. ?>
+<?php if ($isEdit && $serverId !== ''): ?>
+<section class="card mb-3" id="docker-host-panel"
+         data-server-id="<?= e($serverId) ?>"
+         data-server-name="<?= e($name !== '' ? $name : $serverId) ?>"
+         data-confirm-word="RESTART">
+  <div class="card-header">
+    <h2 class="h6 mb-0"><?= svg_icon('package') ?> Pemeliharaan Docker host</h2>
+  </div>
+  <div class="card-body">
+    <p class="text-muted small">
+      Bila <span class="mono">docker compose up</span> di server ini gagal dengan pesan
+      <span class="mono">all predefined address pools have been fully subnetted</span>, pool alamat Docker
+      host sudah habis: Docker tidak bisa membuat network baru untuk app. Dua aksi di bawah menanganinya:
+      <strong>bersihkan network yatim</strong> (tanpa restart, aman) atau
+      <strong>perbesar pool alamat + restart Docker</strong> (pool bertambah permanen, tetapi semua container
+      di server ini restart).
+    </p>
+
+    <div class="alert alert-secondary small mb-3 d-none" id="docker-host-status" role="status"
+         aria-live="polite" data-state="idle"></div>
+
+    <div class="small mb-3" id="docker-host-summary" data-loaded="0">
+      <span class="text-muted">Memuat ringkasan host Docker&hellip;</span>
+    </div>
+
+    <div class="mb-3" id="docker-host-warnings"></div>
+
+    <div class="table-responsive mb-2">
+      <table class="table table-sm align-middle mb-1" id="docker-host-prunable-table" hidden>
+        <thead>
+          <tr>
+            <th scope="col" class="text-muted fw-normal">
+              <input class="form-check-input" type="checkbox" id="docker-host-prunable-all" checked
+                     aria-label="Pilih semua network yatim">
+            </th>
+            <th scope="col" class="text-muted fw-normal">Network compose tanpa container</th>
+          </tr>
+        </thead>
+        <tbody id="docker-host-prunable"></tbody>
+      </table>
+    </div>
+    <p class="text-muted small" id="docker-host-prunable-empty">Tidak ada network yatim yang bisa dibersihkan.</p>
+
+    <p class="text-muted small">
+      Menghapus network di sini hanya membuang network <strong>yang tidak dipakai container</strong>.
+      Network milik app yang masih berjalan tidak disentuh; network buatan compose akan dibuat ulang otomatis
+      saat app di-<strong>Deploy Ulang</strong>.
+    </p>
+
+    <div class="d-flex flex-wrap gap-2">
+      <button type="button" class="btn btn-outline-primary btn-sm" id="docker-host-prune" disabled
+              aria-busy="false">
+        <?= svg_icon('trash') ?> Bersihkan network terpilih
+      </button>
+      <button type="button" class="btn btn-outline-danger btn-sm" id="docker-host-pool" aria-busy="false">
+        <?= svg_icon('refresh') ?> Perbesar pool &amp; restart Docker
+      </button>
+    </div>
+  </div>
+</section>
+<script src="/js/server.js?v=7"></script>
+<?php endif; ?>
 
 <?php if (!$isLocal): ?>
 <script>

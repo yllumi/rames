@@ -363,7 +363,7 @@ class NginxServerViewTest extends TestCase
         self::assertStringContainsString('Perbarui agen tidak tersedia: server ini nonaktif', $html);
 
         // Sudah dinaikkan cache-bust JS-nya (v=5: status `unreachable` + `reason`).
-        self::assertStringContainsString('src="/js/server.js?v=6"', $html);
+        self::assertStringContainsString('src="/js/server.js?v=7"', $html);
 
         $this->assertNoServerIndexSecretLeak($html);
     }

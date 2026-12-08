@@ -6,6 +6,7 @@ namespace app\controller;
 use app\library\Agent\AgentAppProjection;
 use app\library\Backup\VolumeTargetMap;
 use app\library\Docker\DockerClient;
+use app\library\Docker\DockerHostRunner;
 use app\library\Docker\VolumeUsage;
 use app\library\Monitor\AppStorage;
 use app\library\Monitor\ResourceCollector;
@@ -56,6 +57,15 @@ class AgentDockerController
     private const PROJECT_PATTERN = '/^[a-z0-9][a-z0-9-]*$/';
 
     private const PROJECT_MAX_LENGTH = 63;
+
+    /**
+     * Bentuk nama network Docker yang boleh diminta untuk dihapus. Nilai tidak
+     * sah ditolak tanpa digemakan ke respons.
+     */
+    private const NETWORK_NAME_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/';
+
+    /** Batas jumlah nama network per permintaan prune. */
+    private const MAX_PRUNE_NAMES = 200;
 
     /**
      * @param AppStore|null     $apps   proyeksi app agent (seam uji; null ⇒ bawaan)
@@ -194,6 +204,120 @@ class AgentDockerController
     }
 
     /**
+     * `GET /system/docker-host` — laporan pemeliharaan host Docker **server
+     * ini** (network prunable, kapasitas pool alamat, status `daemon.json`)
+     * plus status operasi terakhir.
+     *
+     * Semua pembacaan (Engine API, `daemon.json` host lewat helper read-only)
+     * ada di {@see DockerHostRunner}; controller hanya mediator.
+     */
+    public function dockerHost(Request $request): Response
+    {
+        try {
+            $runner = $this->hostRunner();
+            return json(['code' => 0, 'data' => [
+                'report' => $runner->report(),
+                'status' => $runner->status(),
+            ]]);
+        } catch (\Throwable) {
+            return $this->error(
+                'Gagal memeriksa pemeliharaan host Docker di server agent.',
+                'host_failed',
+                502
+            );
+        }
+    }
+
+    /**
+     * `GET /system/docker-host/status` — status operasi pool terakhir
+     * (`idle|running|ok|failed`, `stale`, `docker_reachable`).
+     */
+    public function dockerHostStatus(Request $request): Response
+    {
+        try {
+            return json(['code' => 0, 'data' => $this->hostRunner()->status()]);
+        } catch (\Throwable) {
+            return $this->error(
+                'Gagal membaca status pemeliharaan host Docker di server agent.',
+                'host_failed',
+                502
+            );
+        }
+    }
+
+    /**
+     * `POST /system/docker-host/prune` — hapus network compose yatim.
+     *
+     * Body `{names: string[]}` (maks 200, pola nama network Docker). Nama yang
+     * tidak termasuk `prunable` laporan server ini **tidak** dihapus; runner
+     * mengembalikan `removed`/`skipped`/`error`.
+     */
+    public function dockerHostPrune(Request $request): Response
+    {
+        $payload = json_decode((string) $request->rawBody(), true);
+        if (!is_array($payload)) {
+            return $this->invalidRequest('Body request harus JSON objek yang valid.');
+        }
+
+        $names = $payload['names'] ?? null;
+        if (!is_array($names) || $names === [] || count($names) > self::MAX_PRUNE_NAMES) {
+            return $this->invalidRequest('`names` wajib berupa daftar 1..200 nama network.');
+        }
+
+        $clean = [];
+        foreach ($names as $name) {
+            if (!is_string($name) || preg_match(self::NETWORK_NAME_PATTERN, $name) !== 1) {
+                // Pesan sengaja tidak menggemakan nilai yang dikirim klien.
+                return $this->invalidRequest('`names` memuat nama network yang tidak sah.');
+            }
+            $clean[$name] = true;
+        }
+
+        try {
+            $result = $this->hostRunner()->prune(array_keys($clean));
+        } catch (\Throwable) {
+            return $this->error(
+                'Gagal menghapus network Docker di server agent.',
+                'prune_failed',
+                502
+            );
+        }
+
+        return json(['code' => 0, 'data' => $result]);
+    }
+
+    /**
+     * `POST /system/docker-host/pool` — perbesar pool alamat Docker **server
+     * ini** memakai nilai config server (`docker_pool_base`/`docker_pool_size`).
+     *
+     * Klien hanya mengirim konfirmasi eksplisit `{"confirm":"RESTART"}` (restart
+     * Docker memutus sesi sebentar); nilai base/size **tidak** diterima dari
+     * body. Hasil runner: `{ok, queued, operation_id, message, error}`.
+     */
+    public function dockerHostPool(Request $request): Response
+    {
+        $payload = json_decode((string) $request->rawBody(), true);
+        $confirm = is_array($payload) && is_string($payload['confirm'] ?? null)
+            ? $payload['confirm']
+            : '';
+        if ($confirm !== 'RESTART') {
+            return $this->invalidRequest('Konfirmasi wajib bernilai "RESTART".');
+        }
+
+        try {
+            $result = $this->hostRunner()->expand();
+        } catch (\Throwable) {
+            return $this->error(
+                'Gagal memperbesar pool alamat Docker di server agent.',
+                'pool_failed',
+                502
+            );
+        }
+
+        return json(['code' => 0, 'data' => $result]);
+    }
+
+    /**
      * Direktori `/proc` yang dibaca — **selalu milik server ini**
      * (`deploy.host_proc_path` server agent). Seam uji supaya metrik host dapat
      * diuji tanpa `/proc` nyata.
@@ -220,6 +344,26 @@ class AgentDockerController
     private function error(string $message, string $reason, int $status): Response
     {
         return json(['code' => 1, 'error' => $message, 'reason' => $reason])->withStatus($status);
+    }
+
+    /**
+     * Permintaan klien tidak sah untuk endpoint pemeliharaan host Docker.
+     * Bentuk `{code:400,msg}` (kontrak endpoint `docker-host/*`).
+     */
+    private function invalidRequest(string $message): Response
+    {
+        return json(['code' => 400, 'msg' => $message])->withStatus(400);
+    }
+
+    /**
+     * Runner pemeliharaan host Docker server ini (seam uji).
+     *
+     * `DockerClient` yang disuntikkan ke controller dipakai ulang supaya
+     * laporan/prune/pool membaca Engine server ini (bukan Engine baru).
+     */
+    protected function hostRunner(): DockerHostRunner
+    {
+        return new DockerHostRunner(null, $this->docker);
     }
 
     /** Proyeksi app agent (path mengikuti seam yang disuntikkan). */

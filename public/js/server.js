@@ -72,7 +72,13 @@
 
   var buttons = Array.prototype.slice.call(document.querySelectorAll('.js-server-test'));
   var updateButtons = Array.prototype.slice.call(document.querySelectorAll('.js-server-agent-update'));
-  if (buttons.length === 0 && updateButtons.length === 0) return;
+  // Panel pemeliharaan Docker host (`server/form.php`, halaman edit). Dibaca
+  // defensif: harness Node `tests/ServerJsPollingTest.php` hanya menyediakan
+  // `querySelector`, bukan `getElementById`.
+  var hostPanel = typeof document.getElementById === 'function'
+    ? document.getElementById('docker-host-panel')
+    : null;
+  if (buttons.length === 0 && updateButtons.length === 0 && hostPanel === null) return;
 
   var CSRF = '';
   var meta = document.querySelector('meta[name="csrf-token"]');
@@ -605,6 +611,662 @@
     });
   });
 
+  // ==================================================================
+  // Pemeliharaan Docker host (`/servers/{id}` — `#docker-host-panel`)
+  // ==================================================================
+  //
+  // Kontrak backend (jangan diubah dari sisi UI):
+  //   GET  /servers/{id}/docker-host        → {code:0,data:{server_id,is_agent,report,status,pool_default}}
+  //   POST /servers/{id}/docker-host/prune  → body form-urlencoded `names[]` + `_token`
+  //                                           {code:0,data:{ok,removed,skipped,error}} | 400 {code:400,msg}
+  //   POST /servers/{id}/docker-host/pool   → body `confirm=RESTART` + `_token`
+  //                                           {code:0,data:{queued,operation_id},msg} | 400 {code:400,msg}
+  //   GET  /servers/{id}/docker-host/status → {code:0,data:{state,step,message,error,stale,...}}
+  //                                           state: idle | running | ok | failed | unreachable
+  //
+  // Aturan UI:
+  //  - Panel hanya ada di halaman EDIT server (view memuat `data-server-id`);
+  //    tanpa panel, blok ini tidak melakukan apa pun.
+  //  - Semua teks dinamis ditulis lewat `textContent`/node teks + ikon SVG
+  //    `ramesIconNode()`; TIDAK ada `innerHTML`, jadi nama network/pesan galat
+  //    server tidak pernah menjadi markup.
+  //  - Polling status memakai satu `setTimeout` (pola sama dengan polling agent
+  //    di atas): 3 detik saat `running`, dijeda saat tab tersembunyi, dan
+  //    dibersihkan saat `pagehide`/`beforeunload`.
+  //  - Konfirmasi restart = dua langkah (`confirm()` lalu `prompt()` yang wajib
+  //    persis `RESTART`), karena semua container di server itu ikut restart.
+
+  var HOST_POLL_MS = 3000;           // kontrak UI: tiap 3 detik saat `running`
+  var HOST_POLL_MAX_ATTEMPTS = 200;  // ±10 menit (restart Docker + helper)
+  var HOST_POLL_MAX_FAILURES = 12;   // kegagalan jaringan berturut-turut
+  var HOST_ERROR_MAX = 300;          // potong pesan galat agar tetap terbaca
+
+  /** State panel; `null` = halaman tanpa panel pemeliharaan host. */
+  var host = null;
+  /** Timer polling status pool (satu per halaman). */
+  var hostPoll = { timer: null, attempts: 0, failures: 0, active: false };
+  /** Penjaga klik ganda selama request prune/pool berjalan. */
+  var hostBusy = false;
+
+  function hostNode(id) {
+    return document.getElementById(id);
+  }
+
+  function hostClip(text) {
+    var value = text ? String(text) : '';
+    if (value.length <= HOST_ERROR_MAX) return value;
+    return value.slice(0, HOST_ERROR_MAX - 1) + '\u2026';
+  }
+
+  /** Banner status: `state` disimpan di `data-state` (idle/running/ok/failed/unreachable). */
+  function hostSetMessage(state, message, tone) {
+    var box = hostNode('docker-host-status');
+    if (!box) return;
+    box.classList.remove('alert-secondary', 'alert-info', 'alert-success', 'alert-danger', 'alert-warning', 'd-none');
+    box.classList.add(tone || 'alert-secondary');
+    box.setAttribute('data-state', state ? String(state) : 'idle');
+    box.textContent = message ? String(message) : '';
+    if (!message) box.classList.add('d-none');
+  }
+
+  function hostBadge(text, cls) {
+    var badge = document.createElement('span');
+    badge.className = 'badge ' + cls;
+    badge.textContent = String(text);
+    return badge;
+  }
+
+  function hostCode(text) {
+    var code = document.createElement('span');
+    code.className = 'mono';
+    code.textContent = String(text);
+    return code;
+  }
+
+  function hostSummaryRow(dl, label, parts) {
+    var dt = document.createElement('dt');
+    dt.className = 'col-sm-4 text-muted fw-normal';
+    dt.textContent = label;
+    var dd = document.createElement('dd');
+    dd.className = 'col-sm-8 mb-1';
+    var list = Array.isArray(parts) ? parts : [parts];
+    for (var i = 0; i < list.length; i++) {
+      var part = list[i];
+      if (part === null || typeof part === 'undefined') continue;
+      if (typeof part === 'object' && part.nodeType) dd.appendChild(part);
+      else dd.appendChild(document.createTextNode(String(part)));
+    }
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+
+  /** Pool daemon.json sebagai teks `base (size N)`, dipisah koma. */
+  function hostPoolList(pools) {
+    var parts = [];
+    if (!Array.isArray(pools)) return '';
+    for (var i = 0; i < pools.length; i++) {
+      var row = pools[i] && typeof pools[i] === 'object' ? pools[i] : {};
+      var base = row.base ? String(row.base) : '';
+      if (base === '') continue;
+      var size = row.size ? String(row.size) : '';
+      parts.push(size !== '' ? base + ' (size ' + size + ')' : base);
+    }
+    return parts.join(', ');
+  }
+
+  function hostRenderWarnings(report) {
+    var box = hostNode('docker-host-warnings');
+    if (!box) return;
+    var warnings = report && Array.isArray(report.warnings) ? report.warnings : [];
+    var items = [];
+    for (var i = 0; i < warnings.length; i++) {
+      if (warnings[i] === null || typeof warnings[i] === 'undefined' || warnings[i] === '') continue;
+      items.push(String(warnings[i]));
+    }
+    if (items.length === 0) {
+      box.replaceChildren();
+      return;
+    }
+    var ul = document.createElement('ul');
+    ul.className = 'list-unstyled small text-danger mb-0';
+    for (var j = 0; j < items.length; j++) {
+      var li = document.createElement('li');
+      li.textContent = items[j];
+      ul.appendChild(li);
+    }
+    box.replaceChildren(ul);
+  }
+
+  /** Ringkasan host: pool alamat, network, daemon.json, target pool, keterjangkauan Docker. */
+  function hostRenderSummary(data) {
+    var summary = hostNode('docker-host-summary');
+    if (!summary) return;
+    summary.setAttribute('data-loaded', '1');
+
+    var report = data && data.report && typeof data.report === 'object' ? data.report : null;
+    var defaults = data && data.pool_default && typeof data.pool_default === 'object' ? data.pool_default : null;
+
+    if (report === null) {
+      var missing = document.createElement('p');
+      missing.className = 'text-muted mb-0';
+      missing.textContent = 'Laporan host Docker tidak tersedia.';
+      summary.replaceChildren(missing);
+      return;
+    }
+
+    if (typeof report.error === 'string' && report.error !== '') {
+      var failed = document.createElement('p');
+      failed.className = 'text-danger mb-0';
+      failed.textContent = report.error;
+      summary.replaceChildren(failed);
+      return;
+    }
+
+    var dl = document.createElement('dl');
+    dl.className = 'row mb-0';
+
+    var pool = report.pool && typeof report.pool === 'object' ? report.pool : {};
+    var capacity = Number(pool.capacity || 0);
+    var used = Number(pool.used || 0);
+    var free = Number(pool.free || 0);
+    var exhausted = pool.exhausted === true;
+    hostSummaryRow(dl, 'Pool alamat', [
+      hostCode(String(used) + ' / ' + String(capacity)),
+      ' terpakai, sisa ',
+      hostCode(String(free)),
+      ' ',
+      hostBadge(exhausted ? 'habis' : 'tersedia', exhausted ? 'badge-error' : 'badge-running')
+    ]);
+
+    var prunable = Array.isArray(report.prunable) ? report.prunable.length : 0;
+    var reserved = Array.isArray(report.reserved) ? report.reserved.length : 0;
+    hostSummaryRow(dl, 'Network', [
+      hostCode(String(Number(report.networks || 0))),
+      ' total, ',
+      hostCode(String(prunable)),
+      ' yatim, ',
+      hostCode(String(reserved)),
+      ' dipertahankan'
+    ]);
+
+    var daemon = report.daemon && typeof report.daemon === 'object' ? report.daemon : {};
+    var daemonPresent = daemon.present === true;
+    var daemonValid = daemon.valid === true;
+    var poolsText = hostPoolList(daemon.pools);
+    hostSummaryRow(dl, 'daemon.json', [
+      hostBadge(daemonPresent ? 'ada' : 'tidak ada', daemonPresent ? 'badge-running' : 'badge-error'),
+      ' ',
+      hostBadge(daemonValid ? 'valid' : 'tidak valid', daemonValid ? 'badge-running' : 'badge-error'),
+      ' ',
+      'pool terpasang: ',
+      hostCode(poolsText !== '' ? poolsText : 'belum ada')
+    ]);
+
+    var defaultBase = defaults && defaults.base ? String(defaults.base) : '';
+    var defaultSize = defaults && typeof defaults.size !== 'undefined' ? String(defaults.size) : '';
+    hostSummaryRow(dl, 'Target pool setelah diperbesar', [
+      defaultBase !== ''
+        ? hostCode(defaultBase + (defaultSize !== '' ? ' (size ' + defaultSize + ')' : ''))
+        : 'tidak diketahui'
+    ]);
+
+    var reachable = report.docker_reachable;
+    hostSummaryRow(dl, 'Docker host', [
+      reachable === true
+        ? hostBadge('terjangkau', 'badge-running')
+        : (reachable === false ? hostBadge('tidak terjangkau', 'badge-error') : hostBadge('tidak diketahui', 'badge-unknown'))
+    ]);
+
+    summary.replaceChildren(dl);
+  }
+
+  /** Tabel network yatim (semua tercentang; tombol bersihkan aktif bila ada isinya). */
+  function hostRenderPrunable(report) {
+    var tbody = hostNode('docker-host-prunable');
+    var table = hostNode('docker-host-prunable-table');
+    var empty = hostNode('docker-host-prunable-empty');
+    var pruneBtn = hostNode('docker-host-prune');
+    var all = hostNode('docker-host-prunable-all');
+
+    var raw = report && Array.isArray(report.prunable) ? report.prunable : [];
+    var names = [];
+    for (var i = 0; i < raw.length; i++) {
+      if (typeof raw[i] === 'string' && raw[i] !== '') names.push(raw[i]);
+    }
+    if (host) host.prunable = names;
+
+    if (tbody) {
+      var rows = [];
+      for (var j = 0; j < names.length; j++) {
+        var tr = document.createElement('tr');
+        var tdCheck = document.createElement('td');
+        var input = document.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'form-check-input js-docker-host-network';
+        input.value = names[j];
+        input.checked = true;
+        input.id = 'docker-host-net-' + String(j);
+        input.setAttribute('aria-label', 'Pilih network ' + names[j]);
+        tdCheck.appendChild(input);
+        var tdName = document.createElement('td');
+        tdName.className = 'mono small';
+        tdName.textContent = names[j];
+        tr.appendChild(tdCheck);
+        tr.appendChild(tdName);
+        rows.push(tr);
+      }
+      tbody.replaceChildren.apply(tbody, rows);
+    }
+
+    if (table) {
+      if (names.length > 0) table.removeAttribute('hidden');
+      else table.setAttribute('hidden', '');
+    }
+    if (empty) {
+      if (names.length > 0) empty.classList.add('d-none');
+      else empty.classList.remove('d-none');
+    }
+    if (all) {
+      all.checked = names.length > 0;
+      all.disabled = names.length === 0;
+    }
+    if (pruneBtn && !hostBusy) pruneBtn.disabled = names.length === 0;
+  }
+
+  function hostSetBusy(busy) {
+    hostBusy = busy === true;
+    var pruneBtn = hostNode('docker-host-prune');
+    var poolBtn = hostNode('docker-host-pool');
+    if (pruneBtn) {
+      pruneBtn.disabled = hostBusy || !host || host.prunable.length === 0;
+      pruneBtn.setAttribute('aria-busy', hostBusy ? 'true' : 'false');
+    }
+    if (poolBtn) {
+      poolBtn.disabled = hostBusy;
+      poolBtn.setAttribute('aria-busy', hostBusy ? 'true' : 'false');
+    }
+  }
+
+  function hostSelectedNames() {
+    var boxes = Array.prototype.slice.call(document.querySelectorAll('.js-docker-host-network'));
+    var names = [];
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].checked && boxes[i].value) names.push(String(boxes[i].value));
+    }
+    return names;
+  }
+
+  /** Baca respons sebagai JSON tanpa pernah menyisipkan HTML ke DOM. */
+  function hostParse(text) {
+    try {
+      var payload = JSON.parse(text);
+      return payload !== null && typeof payload === 'object' ? payload : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Polling status operasi pool
+  // ------------------------------------------------------------------
+
+  function hostSchedulePoll(delay) {
+    if (!hostPoll.active || hostPoll.timer) return;
+    hostPoll.timer = window.setTimeout(function () {
+      hostPoll.timer = null;
+      hostPollTick();
+    }, typeof delay === 'number' ? delay : HOST_POLL_MS);
+  }
+
+  function hostStopPoll() {
+    hostPoll.active = false;
+    if (hostPoll.timer) {
+      window.clearTimeout(hostPoll.timer);
+      hostPoll.timer = null;
+    }
+  }
+
+  function hostStartPoll(delay) {
+    if (!hostPoll.active) {
+      hostPoll.attempts = 0;
+      hostPoll.failures = 0;
+    }
+    hostPoll.active = true;
+    hostSchedulePoll(delay);
+  }
+
+  /**
+   * Terapkan status operasi. `options.reloadOnOk` = muat ulang laporan sekali
+   * setelah `ok` (dipicu tick polling, bukan dari laporan awal — supaya tidak
+   * memuat ulang berulang untuk status `ok` lama).
+   */
+  function hostApplyStatus(status, options) {
+    var opts = options || {};
+    var state = status && status.state ? String(status.state) : 'idle';
+    var step = status && status.step ? String(status.step) : '';
+    var message = status && status.message ? String(status.message) : '';
+    var error = status && status.error ? String(status.error) : '';
+    var stale = status && status.stale === true;
+
+    if (state === 'running') {
+      var running = 'Perbesar pool berjalan' + (step !== '' ? ' (' + step + ')' : '') + '.';
+      if (message !== '') running += ' ' + message;
+      if (stale) running += ' Status tampak basi - helper mungkin berhenti; periksa log server.';
+      hostSetMessage('running', running, 'alert-info');
+      hostStartPoll(HOST_POLL_MS);
+      return;
+    }
+
+    if (state === 'ok') {
+      hostStopPoll();
+      hostSetMessage('ok', message !== '' ? message : 'Perbesar pool selesai. Pool alamat Docker bertambah.', 'alert-success');
+      if (opts.reloadOnOk) hostLoadReport();
+      return;
+    }
+
+    if (state === 'failed') {
+      hostStopPoll();
+      var failure = error !== '' ? error : (message !== '' ? message : 'Perbesar pool gagal.');
+      hostSetMessage('failed', hostClip(failure), 'alert-danger');
+      return;
+    }
+
+    if (state === 'unreachable') {
+      hostSetMessage(
+        'unreachable',
+        hostClip(message !== '' ? message : 'Server tidak terjangkau - kemungkinan sedang restart Docker.'),
+        'alert-warning'
+      );
+      if (hostPoll.active) hostSchedulePoll(HOST_POLL_MS);
+      return;
+    }
+
+    // idle / state tak dikenal: tidak ada operasi berjalan.
+    hostStopPoll();
+    if (opts.showIdle === true && message !== '') hostSetMessage('idle', message, 'alert-secondary');
+  }
+
+  function hostPollFailure() {
+    hostPoll.failures += 1;
+    if (hostPoll.failures >= HOST_POLL_MAX_FAILURES) {
+      hostStopPoll();
+      hostSetMessage(
+        'unreachable',
+        'Server tidak terjangkau selama pemantauan (' + HOST_POLL_MAX_FAILURES
+          + ' kegagalan berturut-turut). Muat ulang halaman setelah server hidup kembali.',
+        'alert-warning'
+      );
+      return;
+    }
+    hostSetMessage(
+      'unreachable',
+      'Server tidak terjangkau - kemungkinan sedang restart Docker. Memantau ulang...',
+      'alert-warning'
+    );
+    hostSchedulePoll(HOST_POLL_MS);
+  }
+
+  function hostPollTick() {
+    if (!hostPoll.active || !host) return;
+    // Tab tersembunyi: lewati tick tanpa menghitung percobaan.
+    if (document.hidden) return;
+
+    if (hostPoll.attempts >= HOST_POLL_MAX_ATTEMPTS) {
+      hostStopPoll();
+      hostSetMessage(
+        'unreachable',
+        'Status pemeliharaan belum selesai dipantau. Muat ulang halaman untuk melihat status terbaru.',
+        'alert-warning'
+      );
+      return;
+    }
+    hostPoll.attempts += 1;
+
+    window.fetch(host.statusUrl, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json'
+      }
+    }).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      if (!hostPoll.active) return;
+      var payload = hostParse(text);
+      if (payload === null) {
+        hostPollFailure();
+        return;
+      }
+      if (payload.code === 0 && payload.data && typeof payload.data === 'object') {
+        hostPoll.failures = 0;
+        hostApplyStatus(payload.data, { reloadOnOk: true });
+        return;
+      }
+      var msg = payload.msg ? String(payload.msg) : (payload.error ? String(payload.error) : '');
+      hostStopPoll();
+      hostSetMessage('failed', hostClip(msg || 'Status pemeliharaan tidak dapat dipantau.'), 'alert-danger');
+    }).catch(function () {
+      if (!hostPoll.active) return;
+      hostPollFailure();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Aksi panel
+  // ------------------------------------------------------------------
+
+  function hostLoadReport() {
+    if (!host) return;
+
+    window.fetch(host.reportUrl, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json'
+      }
+    }).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      var payload = hostParse(text);
+      if (payload === null) {
+        hostSetMessage('unreachable', 'Gagal membaca laporan host Docker (respons bukan JSON).', 'alert-warning');
+        return;
+      }
+      if (payload.code !== 0) {
+        var msg = payload.msg ? String(payload.msg) : (payload.error ? String(payload.error) : '');
+        hostSetMessage('failed', hostClip(msg || 'Laporan host Docker tidak dapat dimuat.'), 'alert-danger');
+        return;
+      }
+
+      var data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+      hostRenderSummary(data);
+      hostRenderPrunable(data.report);
+
+      var report = data.report && typeof data.report === 'object' ? data.report : {};
+      var reportError = typeof report.error === 'string' ? report.error : '';
+      if (reportError !== '') {
+        hostSetMessage('unreachable', hostClip(reportError), 'alert-warning');
+      }
+
+      // Selama polling berjalan, banner milik tick polling tidak ditimpa.
+      if (hostPoll.active) return;
+      if (data.status && typeof data.status === 'object') {
+        hostApplyStatus(data.status, { reloadOnOk: false, showIdle: reportError !== '' });
+      }
+    }).catch(function () {
+      hostSetMessage(
+        'unreachable',
+        'Gagal menghubungi dashboard saat memuat laporan host Docker.',
+        'alert-warning'
+      );
+    });
+  }
+
+  function hostSubmitPrune() {
+    if (!host || hostBusy) return;
+    var names = hostSelectedNames();
+    if (names.length === 0) {
+      hostSetMessage('idle', 'Pilih minimal satu network yang ingin dibersihkan.', 'alert-warning');
+      return;
+    }
+    if (!window.confirm('Hapus ' + names.length + ' network yatim di server "' + host.name + '"?\n\n'
+        + 'Hanya network tanpa container yang dihapus; network app yang masih berjalan tidak disentuh. '
+        + 'Network buatan compose akan dibuat ulang saat app di-Deploy Ulang.')) {
+      return;
+    }
+
+    hostSetBusy(true);
+    hostSetMessage('running', 'Menghapus ' + names.length + ' network terpilih...', 'alert-info');
+
+    var body = new URLSearchParams();
+    body.set('_token', CSRF);
+    for (var i = 0; i < names.length; i++) body.append('names[]', names[i]);
+
+    window.fetch(host.pruneUrl, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'X-CSRF-TOKEN': CSRF,
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json'
+      },
+      body: body
+    }).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      var payload = hostParse(text);
+      if (payload === null) {
+        hostSetMessage('failed', 'Gagal memanggil dashboard (respons bukan JSON) - muat ulang halaman.', 'alert-danger');
+        return;
+      }
+      var data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+      var removed = Array.isArray(data.removed) ? data.removed.length : 0;
+      var skipped = Array.isArray(data.skipped) ? data.skipped.length : 0;
+      var suffix = ' (dihapus: ' + removed + ', dilewati: ' + skipped + ')';
+
+      if (payload.code === 0) {
+        hostSetMessage(
+          'ok',
+          'Network dibersihkan: ' + removed + ' dihapus' + (skipped > 0 ? ', ' + skipped + ' dilewati' : '') + '.',
+          'alert-success'
+        );
+        return;
+      }
+      var msg = payload.msg ? String(payload.msg) : (payload.error ? String(payload.error) : '');
+      hostSetMessage('failed', hostClip((msg !== '' ? msg : 'Penghapusan network gagal.') + suffix), 'alert-danger');
+    }).catch(function () {
+      hostSetMessage('unreachable', 'Gagal menghubungi dashboard saat menghapus network.', 'alert-warning');
+    }).then(function () {
+      hostSetBusy(false);
+      hostLoadReport();
+    });
+  }
+
+  function hostSubmitPool() {
+    if (!host || hostBusy) return;
+
+    if (!window.confirm('Perbesar pool alamat Docker dan restart Docker di server "' + host.name + '"?\n\n'
+        + 'SEMUA container di server itu - termasuk dashboard/agent - akan restart. '
+        + 'Koneksi ke server bisa terputus dan app di sana down beberapa detik.')) {
+      return;
+    }
+    var typed = window.prompt('Ketik ' + host.confirmWord + ' (huruf besar) untuk melanjutkan '
+      + 'restart Docker di server "' + host.name + '":');
+    if (typed === null) {
+      hostSetMessage('idle', 'Perbesar pool dibatalkan.', 'alert-secondary');
+      return;
+    }
+    if (typed !== host.confirmWord) {
+      hostSetMessage(
+        'failed',
+        'Konfirmasi tidak cocok (harus persis ' + host.confirmWord + ') - operasi dibatalkan.',
+        'alert-warning'
+      );
+      return;
+    }
+
+    hostSetBusy(true);
+    hostSetMessage('running', 'Menjadwalkan perbesar pool + restart Docker...', 'alert-info');
+
+    window.fetch(host.poolUrl, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'X-CSRF-TOKEN': CSRF,
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json'
+      },
+      body: new URLSearchParams({ _token: CSRF, confirm: host.confirmWord })
+    }).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      var payload = hostParse(text);
+      if (payload === null) {
+        hostSetMessage('failed', 'Gagal memanggil dashboard (respons bukan JSON) - muat ulang halaman.', 'alert-danger');
+        return;
+      }
+      if (payload.code === 0) {
+        hostSetMessage(
+          'running',
+          payload.msg ? String(payload.msg) : 'Perbesar pool dijadwalkan; Docker akan restart.',
+          'alert-info'
+        );
+        hostStartPoll(HOST_POLL_MS);
+        return;
+      }
+      var msg = payload.msg ? String(payload.msg) : (payload.error ? String(payload.error) : '');
+      hostSetMessage('failed', hostClip(msg !== '' ? msg : 'Perbesar pool ditolak.'), 'alert-danger');
+    }).catch(function () {
+      // Restart Docker memutus transport: status tidak pasti, jadi tetap pantau.
+      hostSetMessage(
+        'unreachable',
+        'Koneksi ke dashboard terputus - bila perintah sudah diterima, Docker akan restart. Memantau status...',
+        'alert-warning'
+      );
+      hostStartPoll(HOST_POLL_MS);
+    }).then(function () {
+      hostSetBusy(false);
+    });
+  }
+
+  /** Pasang panel bila halaman ini merendernya (`server/form.php`, mode edit). */
+  function initDockerHostPanel() {
+    if (hostPanel === null || host !== null) return;
+
+    var serverId = hostPanel.getAttribute('data-server-id') || '';
+    if (serverId === '') return;
+
+    var base = '/servers/' + encodeURIComponent(serverId) + '/docker-host';
+    host = {
+      serverId: serverId,
+      name: hostPanel.getAttribute('data-server-name') || serverId,
+      confirmWord: hostPanel.getAttribute('data-confirm-word') || 'RESTART',
+      reportUrl: base,
+      pruneUrl: base + '/prune',
+      poolUrl: base + '/pool',
+      statusUrl: base + '/status',
+      prunable: []
+    };
+
+    var pruneBtn = hostNode('docker-host-prune');
+    if (pruneBtn) pruneBtn.addEventListener('click', hostSubmitPrune);
+    var poolBtn = hostNode('docker-host-pool');
+    if (poolBtn) poolBtn.addEventListener('click', hostSubmitPool);
+    var all = hostNode('docker-host-prunable-all');
+    if (all) {
+      all.addEventListener('change', function () {
+        var boxes = Array.prototype.slice.call(document.querySelectorAll('.js-docker-host-network'));
+        for (var i = 0; i < boxes.length; i++) boxes[i].checked = all.checked;
+      });
+    }
+
+    hostLoadReport();
+  }
+
+  if (hostPanel !== null) initDockerHostPanel();
+
   // Polling hanya hidup selama halaman terbuka & terlihat: tab tersembunyi ⇒
   // timer dibuang (tick dilewati, bukan dihitung sebagai percobaan), kembali
   // terlihat ⇒ lanjut segera; halaman ditinggalkan ⇒ semua timer dibersihkan.
@@ -621,7 +1283,22 @@
         schedulePoll(state, 0);
       }
     }
+
+    // Polling pemeliharaan host memakai pola yang sama (satu timer, jeda saat
+    // tab tersembunyi, lanjut segera saat terlihat kembali).
+    if (hostPoll.active) {
+      if (document.hidden) {
+        if (hostPoll.timer) {
+          window.clearTimeout(hostPoll.timer);
+          hostPoll.timer = null;
+        }
+      } else {
+        hostSchedulePoll(0);
+      }
+    }
   });
   window.addEventListener('pagehide', stopAllPolls);
   window.addEventListener('beforeunload', stopAllPolls);
+  window.addEventListener('pagehide', hostStopPoll);
+  window.addEventListener('beforeunload', hostStopPoll);
 })();

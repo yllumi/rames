@@ -207,6 +207,20 @@ return [
     'docker_socket' => getenv('DOCKER_SOCKET') ?: '/var/run/docker.sock',
     'docker_binary' => getenv('DOCKER_BINARY') ?: 'docker',
 
+    // ---- Pemeliharaan host Docker (pool alamat & daemon.json) ----
+    // Helper container privileged yang memasang `/etc/docker/daemon.json` host
+    // dan menjadwalkan restart Docker lewat `systemd-run` (DockerHostRunner).
+    // Kosong ⇒ ikut image helper reload Nginx (satu image, biasanya `alpine`).
+    'docker_host_helper_image' => getenv('DOCKER_HOST_HELPER_IMAGE') ?: '',
+    // Batas tunggu `docker info` setelah `systemctl restart docker` (detik).
+    'docker_host_restart_timeout' => (int) (getenv('DOCKER_HOST_RESTART_TIMEOUT') ?: 120),
+    // Pool alamat Docker yang dipasang saat memperbesar pool (default Engine).
+    // Nilai hanya dari config server — tidak pernah dari body request.
+    'docker_pool_base' => getenv('DOCKER_POOL_BASE') ?: '10.64.0.0/10',
+    'docker_pool_size' => (int) (getenv('DOCKER_POOL_SIZE') ?: 24),
+    // Direktori status & payload operasi pool; kosong ⇒ runtime_path('docker-host').
+    'docker_host_status_dir' => getenv('DOCKER_HOST_STATUS_DIR') ?: '',
+
     // Monitoring resource container & VM (SPECS §8d).
     // Path pseudo-filesystem host untuk metrik VM. Di dalam container, `/proc`
     // SUDAH menampilkan nilai host (Docker tidak men-namespace-kan stat/meminfo);

@@ -364,7 +364,7 @@ $breadcrumbs = [
   <?php endif; ?>
 </section>
 
-<script src="/js/server.js?v=6"></script>
+<script src="/js/server.js?v=7"></script>
 <script src="/js/provision-jobs.js?v=1"></script>
 
 <?php include app_path() . '/view/partials/footer.php'; ?>
