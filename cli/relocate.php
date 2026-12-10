@@ -14,6 +14,7 @@ declare(strict_types=1);
  *   php cli/relocate.php inventory --server=<id> [--json]
  *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
  *   php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
+ *   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]
  *
  * Backup dijalankan oleh timer host yang memanggil skrip ini DI DALAM container
  * dashboard. Restore dijalankan manual di server baru setelah container
@@ -34,6 +35,17 @@ declare(strict_types=1);
  * setelah switch di-rollback (server_id kembali, sumber di-start, target
  * di-teardown kecuali `--keep-target-on-failure`). `--no-data` melewati
  * push/pull data (stop sumber tetap dilakukan agar tidak dobel).
+ *
+ * `localize` (konsolidasi app server agent ke scope `local` pada **host/daemon
+ * yang sama**): tanpa memindahkan named volume — hanya berkas bind
+ * (`migration_push` files-only) yang di-snapshot. Preflight mewajibkan bukti
+ * host/daemon sama (nama container project lokal == state agent; nama volume
+ * project lokal == daftar volume agent). Alur: stop agent → push berkas →
+ * pindah `server_id=local` → hapus container sumber (tanpa volume) → pull
+ * berkas → alokasi ulang host port lokal + deploy → verifikasi/reconcile →
+ * remap entri backup ke scope local. Kegagalan setelah switch di-rollback
+ * (server_id kembali, deploy+start agent, state agent ditarik). `--dry-run`
+ * hanya mencetak rencana (tanpa tulis/hapus).
  *
  * Setelah restore state turunan app sengaja kosong (`status=unknown`,
  * `containers=[]`, `host_ports` dihapus) sehingga dashboard menampilkan semua
@@ -63,6 +75,7 @@ declare(strict_types=1);
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\ServerResolver;
 use app\library\Relocate\ClaimService;
+use app\library\Relocate\LocalizeService;
 use app\library\Relocate\MigrationBusyException;
 use app\library\Relocate\MigrationService;
 use app\library\Relocate\ReconcileService;
@@ -98,15 +111,16 @@ Usage:
   php cli/relocate.php inventory --server=<id> [--json]
   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
   php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
+  php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]
 
 Exit: 1 = opsi/argumen tidak dikenal atau kegagalan; 2 = konfigurasi kurang
       (mis. --server wajib, repo state belum dikonfigurasi, reconcile tanpa
-      --server/--app/--all, server tak dikenal).
+      --server/--app/--all, localize tanpa --server, server tak dikenal).
 
 TXT;
 
 $mode = (string) ($argv[1] ?? '');
-if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate'], true)) {
+if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate', 'localize'], true)) {
     $err($usage);
     exit(1);
 }
@@ -623,6 +637,105 @@ switch ($mode) {
                 $err('catatan    : migrasi GAGAL & sudah di-rollback ke server ' . (string) ($summary['from'] ?? '-')
                     . ' (app sumber dijalankan kembali; target dibersihkan kecuali --keep-target-on-failure).');
             }
+            exit(1);
+        }
+        break;
+
+    case 'localize':
+        if ($serverId === '') {
+            $err('Konfigurasi tidak valid: `--server=<id>` wajib untuk localize.');
+            $err($usage);
+            exit(2);
+        }
+
+        $localizeSummary = null;
+        $runGuarded(static function () use ($out, $serverId, $claimedAppId, $dryRun, &$localizeSummary): void {
+            $service = new LocalizeService(
+                logger: static function (string $stage, string $message) use ($out): void {
+                    $out('[' . $stage . '] ' . $message);
+                }
+            );
+
+            $localizeSummary = $service->localize([
+                'server_id' => $serverId,
+                'app_id' => $claimedAppId,
+                'dry_run' => $dryRun,
+            ]);
+        });
+
+        /** @var array<string,mixed> $summary */
+        $summary = is_array($localizeSummary) ? $localizeSummary : [];
+        $out('server     : ' . $serverId . ' → local' . (!empty($summary['dry_run']) ? ' (dry-run)' : ''));
+        $out('localized  : ' . count((array) ($summary['localized'] ?? [])));
+        foreach ((array) ($summary['localized'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $ports = [];
+            foreach ((array) ($row['ports'] ?? $row['host_ports'] ?? []) as $port) {
+                if (is_array($port) && (int) ($port['host'] ?? 0) > 0) {
+                    $ports[] = (string) $port['host'] . '→' . (string) $port['container'];
+                }
+            }
+            $out(sprintf(
+                '  %-10s : %s [%s] — %s%s',
+                (string) ($row['status'] ?? '-'),
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['server_id'] ?? 'local'),
+                (string) ($row['message'] ?? ''),
+                $ports !== [] ? ' port: ' . implode(', ', $ports) : ''
+            ));
+            if ((string) ($row['warning'] ?? '') !== '') {
+                $err('warning    : ' . (string) $row['warning']);
+            }
+            if (!empty($summary['dry_run'])) {
+                $containers = array_values(array_filter(
+                    array_map('strval', (array) ($row['containers'] ?? [])),
+                    static fn (string $value): bool => $value !== ''
+                ));
+                $volumes = array_values(array_filter(
+                    array_map('strval', (array) ($row['volumes'] ?? [])),
+                    static fn (string $value): bool => $value !== ''
+                ));
+                $out('  container  : ' . ($containers === [] ? '(tidak ada)' : implode(', ', $containers)));
+                $out('  volume     : ' . ($volumes === [] ? '(tidak ada)' : implode(', ', $volumes)));
+                $out('  downtime   : ' . (!empty($row['downtime']) ? 'ya (app dihentikan saat switch)' : '-'));
+            }
+        }
+
+        foreach ((array) ($summary['skipped'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $out(sprintf(
+                'skipped    : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['reason'] ?? '')
+            ));
+        }
+
+        foreach ((array) ($summary['warnings'] ?? []) as $warning) {
+            if (is_string($warning) && $warning !== '') {
+                $err('warning    : ' . $warning);
+            }
+        }
+
+        foreach ((array) ($summary['failed'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $err(sprintf(
+                'failed     : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['error'] ?? '')
+            ));
+            if (!empty($row['rolled_back'])) {
+                $err('catatan    : rollback dijalankan — app kembali ke server ' . $serverId . '.');
+            }
+        }
+
+        // Kegagalan per app adalah kegagalan perintah (skipped bukan kegagalan).
+        if (($summary['failed'] ?? []) !== []) {
             exit(1);
         }
         break;

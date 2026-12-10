@@ -64,18 +64,24 @@ final class RecordingMigrationSide implements MigrationSide
         $this->calls[] = ['teardown'];
     }
 
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger): array
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
     {
-        $this->calls[] = ['push', $migrationId];
+        $this->calls[] = ['push', $migrationId, $includeVolumes];
 
-        return ['volumes' => $this->volumes, 'files' => $this->files];
+        return [
+            'volumes' => $includeVolumes ? $this->volumes : [],
+            'files' => $this->files,
+        ];
     }
 
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger): array
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
     {
-        $this->calls[] = ['pull', $migrationId];
+        $this->calls[] = ['pull', $migrationId, $includeVolumes];
 
-        return ['volumes' => $this->volumes, 'files' => $this->files];
+        return [
+            'volumes' => $includeVolumes ? $this->volumes : [],
+            'files' => $this->files,
+        ];
     }
 
     public function state(array $app): array

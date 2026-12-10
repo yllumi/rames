@@ -813,6 +813,7 @@ class AgentBackupOpsTest extends TestCase
             'DATABASE_PATH' => $work . '/database',
             'RAMES_DB_DIR' => $work . '/database',
             'APPS_PATH' => $work . '/apps',
+            'RAMES_RUNTIME_PATH' => $work . '/runtime',
             'DOCKER_SOCKET' => '/nonexistent/docker.sock',
             'RAMES_JOB_DIR' => $work . '/jobs',
             'RAMES_JOB_ID' => $jobId,

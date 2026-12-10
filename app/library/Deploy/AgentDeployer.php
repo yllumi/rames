@@ -1419,9 +1419,14 @@ final class AgentDeployer extends AgentService implements DeployerInterface
      * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
      * @see AgentMigrationOps::migrationPush()
      */
-    public function migrationPush(array $app, string $migrationId, bool $includeFiles = true, ?callable $logger = null): array
-    {
-        return $this->migration->migrationPush($app, $migrationId, $includeFiles, $logger);
+    public function migrationPush(
+        array $app,
+        string $migrationId,
+        bool $includeFiles = true,
+        ?callable $logger = null,
+        bool $includeVolumes = true,
+    ): array {
+        return $this->migration->migrationPush($app, $migrationId, $includeFiles, $logger, $includeVolumes);
     }
 
     /**
@@ -1431,9 +1436,14 @@ final class AgentDeployer extends AgentService implements DeployerInterface
      * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
      * @see AgentMigrationOps::migrationPull()
      */
-    public function migrationPull(array $app, string $migrationId, bool $includeFiles = true, ?callable $logger = null): array
-    {
-        return $this->migration->migrationPull($app, $migrationId, $includeFiles, $logger);
+    public function migrationPull(
+        array $app,
+        string $migrationId,
+        bool $includeFiles = true,
+        ?callable $logger = null,
+        bool $includeVolumes = true,
+    ): array {
+        return $this->migration->migrationPull($app, $migrationId, $includeFiles, $logger, $includeVolumes);
     }
 
     /** Unduh satu potongan dump `.sql` dari server agent. {@see AgentBackupOps::downloadDumpChunk()} */

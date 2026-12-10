@@ -41,11 +41,16 @@ interface MigrationSide
     /**
      * Kirim data app ke repo migrasi.
      *
+     * `$includeVolumes` (default **true**) memisahkan snapshot **named volume**
+     * dari berkas bind: `localize` (app agent → scope lokal di host yang sama)
+     * hanya butuh berkas — volume bernama tetap dipakai apa adanya oleh project
+     * compose lokal yang namanya sama. `$includeFiles` sudah ada sebelumnya.
+     *
      * @param array<string,mixed> $app
      * @param callable(string,string):void $logger
      * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
      */
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger): array;
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array;
 
     /**
      * Pulihkan data app dari repo migrasi.
@@ -54,7 +59,7 @@ interface MigrationSide
      * @param callable(string,string):void $logger
      * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
      */
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger): array;
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array;
 
     /**
      * Dokumen state eksekusi dari sisi ini (`[]` bila state milik control plane).

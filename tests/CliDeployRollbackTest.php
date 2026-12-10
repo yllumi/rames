@@ -37,6 +37,7 @@ class CliDeployRollbackTest extends TestCase
             'DATABASE_PATH' => $this->workDir . '/database',
             'RAMES_DB_DIR' => $this->workDir . '/database',
             'APPS_PATH' => $this->workDir . '/apps',
+            'RAMES_RUNTIME_PATH' => $this->workDir . '/runtime',
             'NGINX_CONF_PATH' => $this->workDir . '/nginx',
             'NGINX_ENABLED_PATH' => $this->workDir . '/nginx',
             'NGINX_RELOAD_STATUS_FILE' => $this->workDir . '/nginx-status/last-reload.json',

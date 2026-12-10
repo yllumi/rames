@@ -52,20 +52,23 @@ final class LocalMigrationSide implements MigrationSide
         $this->deployer($app)->teardown($app);
     }
 
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger): array
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
     {
         return [
-            'volumes' => $this->volumes()->push($app, $migrationId),
+            // `includeVolumes=false` (files-only, mis. `localize`) TIDAK boleh
+            // menyentuh named volume sama sekali — volume lama tetap di tempatnya
+            // dan dipakai project compose lokal yang namanya sama.
+            'volumes' => $includeVolumes ? $this->volumes()->push($app, $migrationId) : [],
             'files' => $includeFiles
                 ? $this->files()->push($app, $migrationId)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null],
         ];
     }
 
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger): array
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
     {
         return [
-            'volumes' => $this->volumes()->pull($app, $migrationId),
+            'volumes' => $includeVolumes ? $this->volumes()->pull($app, $migrationId) : [],
             'files' => $includeFiles
                 ? $this->files()->pull($app, $migrationId)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null],

@@ -276,7 +276,7 @@ class AgentJobController
      * `restore_archived` (nama volume, bukan kredensial). Token/PEM tetap tidak
      * pernah masuk rekaman job.
      */
-    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files'];
+    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files', 'include_volumes'];
 
     /**
      * Op data F4 (plan §4.1): backup/restore/dump volume dijalankan di server
@@ -286,8 +286,9 @@ class AgentJobController
 
     /**
      * Op migrasi app fase 4a — app-scoped, payload sempit `migration_id` +
-     * `include_files`. Tidak butuh `volume`/`snapshot` dan tidak boleh memicu
-     * materialisasi artefak compose (direktori app sudah ada di server ini).
+     * `include_files` + `include_volumes`. Tidak butuh `volume`/`snapshot` dan
+     * tidak boleh memicu materialisasi artefak compose (direktori app sudah ada
+     * di server ini).
      */
     public const MIGRATION_OPS = ['migration_push', 'migration_pull'];
 
@@ -432,10 +433,12 @@ class AgentJobController
         }
 
         // Migrasi app fase 4a: penanda sempit `migration_id` (16 hex) +
-        // `include_files` (bool). Tidak ada kredensial yang diteruskan — server
-        // agent memakai env/berkas passphrase repo migrasinya sendiri.
+        // `include_files` (bool) + `include_volumes` (bool, default true —
+        // kompatibilitas payload lama). Tidak ada kredensial yang diteruskan —
+        // server agent memakai env/berkas passphrase repo migrasinya sendiri.
         $migrationId = '';
         $includeFiles = true;
+        $includeVolumes = true;
         if (in_array($op, self::MIGRATION_OPS, true)) {
             $rawMigration = is_scalar($payload['migration_id'] ?? null) ? trim((string) $payload['migration_id']) : '';
             try {
@@ -450,6 +453,17 @@ class AgentJobController
                     return $this->error('`include_files` harus boolean.', 'invalid_request', 400);
                 }
                 $includeFiles = $rawInclude;
+            }
+
+            // `include_volumes` opsional: absen = true (perilaku lama). Payload
+            // `false` (files-only, mis. `localize` di host yang sama) bukan
+            // kredensial — hanya penanda cakupan snapshot.
+            if (array_key_exists('include_volumes', $payload)) {
+                $rawVolumes = $payload['include_volumes'];
+                if (!is_bool($rawVolumes)) {
+                    return $this->error('`include_volumes` harus boolean.', 'invalid_request', 400);
+                }
+                $includeVolumes = $rawVolumes;
             }
         }
 
@@ -517,6 +531,7 @@ class AgentJobController
         if ($migrationId !== '') {
             $jobPayload['migration_id'] = $migrationId;
             $jobPayload['include_files'] = $includeFiles;
+            $jobPayload['include_volumes'] = $includeVolumes;
         }
         if ($forget) {
             $jobPayload['forget'] = true;

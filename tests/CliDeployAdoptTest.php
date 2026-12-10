@@ -61,9 +61,6 @@ class CliDeployAdoptTest extends TestCase
     {
         SqliteDatabase::reset();
         self::removeTree($this->work);
-        // Worker menulis log deploy ke `runtime_path('logs/deploy')` (tidak bisa
-        // di-override lewat env) — bersihkan agar run uji tidak meninggalkan jejak.
-        @unlink(dirname(__DIR__) . '/runtime/logs/deploy/' . self::APP_ID . '.log');
     }
 
     public function testAdoptIsARealWorkerOp(): void
@@ -111,6 +108,7 @@ class CliDeployAdoptTest extends TestCase
                 'DATABASE_PATH' => $this->work . '/database',
                 'RAMES_DB_DIR' => $this->work . '/database',
                 'APPS_PATH' => $this->work . '/apps',
+                'RAMES_RUNTIME_PATH' => $this->work . '/runtime',
                 'SSH_KEYS_PATH' => $this->work . '/database/keys',
                 // Seam uji: adopsi tiruan (tanpa Docker/Engine nyata) — cabang
                 // worker tetap nyata (store + rekaman job + tanpa compose).

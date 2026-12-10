@@ -62,10 +62,12 @@ declare(strict_types=1);
  * Fase 4a relokasi (migrasi satu app): mode `migration_push|migration_pull`
  * memindahkan data app lewat repo restic migrasi (`RESTIC_MIGRATION_REPOSITORY`)
  * **di server ini** — `MigrationVolumes` + `MigrationFiles`, payload job hanya
- * `migration_id` + `include_files` (tanpa kredensial). `push` berjalan di server
- * sumber, `pull` di server tujuan (volume sudah dibuat deploy target). Kedua mode
- * tidak menyentuh compose/container/Nginx; hasil mesin ditulis ke `result`
- * rekaman job. Seam uji: `RAMES_MIGRATION_VOLUMES_CLASS`,
+ * `migration_id` + `include_files` + `include_volumes` (tanpa kredensial).
+ * `include_volumes=false` (default true) mematikan snapshot named volume —
+ * `localize` di host yang sama hanya memindahkan berkas bind. `push` berjalan di
+ * server sumber, `pull` di server tujuan (volume sudah dibuat deploy target).
+ * Kedua mode tidak menyentuh compose/container/Nginx; hasil mesin ditulis ke
+ * `result` rekaman job. Seam uji: `RAMES_MIGRATION_VOLUMES_CLASS`,
  * `RAMES_MIGRATION_FILES_CLASS`.
  */
 
@@ -459,6 +461,12 @@ if (in_array($mode, ['migration_push', 'migration_pull'], true)) {
         $includeFiles = array_key_exists('include_files', $jobPayload)
             ? (bool) $jobPayload['include_files']
             : true;
+        // `include_volumes` opsional (default true). `false` = snapshot berkas
+        // saja (mis. `localize` di host yang sama): volume bernama TIDAK
+        // di-snapshot maupun di-restore.
+        $includeVolumes = array_key_exists('include_volumes', $jobPayload)
+            ? (bool) $jobPayload['include_volumes']
+            : true;
 
         $repo = new \app\library\Relocate\MigrationRepo();
         // Pesan actionable bila repo migrasi server ini belum dikonfigurasi.
@@ -487,12 +495,12 @@ if (in_array($mode, ['migration_push', 'migration_pull'], true)) {
             . ' data app "' . (string) ($app['name'] ?? $appId) . '" (migrasi ' . $migrationId . ') ...');
 
         if ($mode === 'migration_push') {
-            $volumesResult = $volumes->push($app, $migrationId);
+            $volumesResult = $includeVolumes ? $volumes->push($app, $migrationId) : [];
             $filesResult = $includeFiles
                 ? $files->push($app, $migrationId)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
         } else {
-            $volumesResult = $volumes->pull($app, $migrationId);
+            $volumesResult = $includeVolumes ? $volumes->pull($app, $migrationId) : [];
             $filesResult = $includeFiles
                 ? $files->pull($app, $migrationId)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null];

@@ -379,4 +379,78 @@ final class BackupSelection
     {
         return (array) ($this->data()['volumes'] ?? []);
     }
+
+    /**
+     * Pindahkan entri seleksi volume dari scope server agent ke scope **local**
+     * (fitur `localize`: app agent dikonsolidasikan ke host dashboard).
+     *
+     * Hanya kunci `{serverId}::{volume}` untuk volume yang diberikan yang
+     * disentuh — entri server/app lain tidak pernah dibaca-tulis. Kunci tujuan
+     * (`{volume}`) yang **sudah ada** tidak ditimpa: entri itu dilaporkan
+     * `skipped` agar jadwal/mode yang berlaku di scope local tidak hilang.
+     *
+     * Satu `SqliteStore::update` (atomik). Nama volume tidak sah dilewati
+     * (dilaporkan), bukan menggagalkan seluruh remap.
+     *
+     * @param string            $serverId id server agent sumber
+     * @param array<int,string> $volumes  nama volume milik app (hasil bukti daemon)
+     * @return array{moved:array<int,string>,skipped:array<int,array{volume:string,reason:string}>}
+     */
+    public function remapToLocal(string $serverId, array $volumes): array
+    {
+        $serverId = trim($serverId);
+        $wanted = [];
+        $skipped = [];
+        foreach ($volumes as $volume) {
+            $name = trim((string) $volume);
+            if ($name === '' || $serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+                continue;
+            }
+            try {
+                VolumeStateGuard::assertVolumeName($name);
+            } catch (\Throwable) {
+                $skipped[] = ['volume' => $name, 'reason' => 'invalid_volume_name'];
+                continue;
+            }
+            $wanted[$name] = true;
+        }
+        if ($wanted === []) {
+            return ['moved' => [], 'skipped' => $skipped];
+        }
+
+        $moved = [];
+        $this->store->update(function (array &$data) use ($serverId, $wanted, &$moved, &$skipped): void {
+            if (!isset($data['version'])) {
+                $data['version'] = 1;
+            }
+            if (!isset($data['volumes']) || !is_array($data['volumes'])) {
+                $data['volumes'] = [];
+            }
+
+            $now = date('c');
+            foreach (array_keys($wanted) as $name) {
+                $sourceKey = BackupRegistry::scopeKey($serverId, $name);
+                $entry = $data['volumes'][$sourceKey] ?? null;
+                if (!is_array($entry)) {
+                    continue;
+                }
+                if (array_key_exists($name, $data['volumes'])) {
+                    $skipped[] = ['volume' => $name, 'reason' => 'target_exists'];
+                    continue;
+                }
+                $entry['server_id'] = ServerStore::LOCAL_ID;
+                $entry['updated_at'] = $now;
+                $entry['updated_by'] = 'localize';
+                $data['volumes'][$name] = $entry;
+                unset($data['volumes'][$sourceKey]);
+                $moved[] = $name;
+            }
+        });
+
+        // Segarkan memo — pembacaan lanjutan pada instance yang sama harus
+        // melihat kunci scope local (bukan state lintas-request).
+        $this->memo = $this->store->read();
+
+        return ['moved' => $moved, 'skipped' => $skipped];
+    }
 }

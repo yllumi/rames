@@ -16,10 +16,18 @@ use InvalidArgumentException;
  *  - `migration_pull` — restore snapshot migrasi ke volume/berkas yang **sudah
  *    dibuat deploy target** (tidak membuat volume, tidak men-start container).
  *
- * Payload job hanya `migration_id` + `include_files` (+ dokumen app dari
- * control plane): **tanpa kredensial** — passphrase & kredensial S3 dibaca dari
- * environment/berkas server agent. Hasil mesin (daftar snapshot) dikembalikan
- * lewat field `result` rekaman job (lihat `cli/deploy.php`).
+ * Payload job hanya `migration_id` + `include_files` + `include_volumes`
+ * (+ dokumen app dari control plane): **tanpa kredensial** — passphrase &
+ * kredensial S3 dibaca dari environment/berkas server agent. `include_volumes`
+ * (default true) memungkinkan snapshot **berkas saja** (mis. `localize` di host
+ * yang sama, volume lama tetap dipakai). Hasil mesin (daftar snapshot)
+ * dikembalikan lewat field `result` rekaman job (lihat `cli/deploy.php`).
+ *
+ * **Kompatibilitas agen lama:** worker agen yang belum membaca `include_volumes`
+ * akan tetap mem-backup volume (payload tetap sah karena field opsional). Itu
+ * hanya snapshot berlebih — tidak ada penghapusan volume dan tidak ada data yang
+ * berubah; gate capability `migration_push` tetap fail-closed. Dicatat untuk
+ * Docs Architect, bukan alasan menambah gate versi baru di sini.
  */
 final class AgentMigrationOps extends AgentService
 {
@@ -39,9 +47,14 @@ final class AgentMigrationOps extends AgentService
      * @throws InvalidArgumentException id migrasi tidak sah
      * @throws \app\library\Agent\AgentError / \RuntimeException job gagal
      */
-    public function migrationPush(array $app, string $migrationId, bool $includeFiles, ?callable $logger = null): array
-    {
-        return $this->run(self::OP_PUSH, $app, $migrationId, $includeFiles, $logger);
+    public function migrationPush(
+        array $app,
+        string $migrationId,
+        bool $includeFiles,
+        ?callable $logger = null,
+        bool $includeVolumes = true,
+    ): array {
+        return $this->run(self::OP_PUSH, $app, $migrationId, $includeFiles, $logger, $includeVolumes);
     }
 
     /**
@@ -50,17 +63,28 @@ final class AgentMigrationOps extends AgentService
      * @param array<string,mixed> $app
      * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
      */
-    public function migrationPull(array $app, string $migrationId, bool $includeFiles, ?callable $logger = null): array
-    {
-        return $this->run(self::OP_PULL, $app, $migrationId, $includeFiles, $logger);
+    public function migrationPull(
+        array $app,
+        string $migrationId,
+        bool $includeFiles,
+        ?callable $logger = null,
+        bool $includeVolumes = true,
+    ): array {
+        return $this->run(self::OP_PULL, $app, $migrationId, $includeFiles, $logger, $includeVolumes);
     }
 
     /**
      * @param array<string,mixed> $app
      * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
      */
-    private function run(string $op, array $app, string $migrationId, bool $includeFiles, ?callable $logger): array
-    {
+    private function run(
+        string $op,
+        array $app,
+        string $migrationId,
+        bool $includeFiles,
+        ?callable $logger,
+        bool $includeVolumes,
+    ): array {
         try {
             $migrationId = MigrationRepo::assertMigrationId($migrationId);
         } catch (InvalidArgumentException $e) {
@@ -72,6 +96,7 @@ final class AgentMigrationOps extends AgentService
         $job = $this->jobs->dataJob($op, $app, $logger, [
             'migration_id' => $migrationId,
             'include_files' => $includeFiles,
+            'include_volumes' => $includeVolumes,
         ]);
 
         $result = is_array($job['result'] ?? null) ? $job['result'] : [];

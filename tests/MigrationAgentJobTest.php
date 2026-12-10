@@ -147,6 +147,53 @@ class MigrationAgentJobTest extends TestCase
         $this->assertSame('invalid_request', $body['reason']);
     }
 
+    public function testIncludeVolumesDefaultsToTrueAndIsRecorded(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_push',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_files' => true,
+        ]);
+
+        $this->assertSame(200, $status);
+        $record = $this->jobs->find((string) $body['job_id']);
+        $this->assertNotNull($record);
+        $this->assertTrue($record['payload']['include_volumes'], 'payload lama tanpa include_volumes = volumes ikut');
+    }
+
+    public function testIncludeVolumesFalseIsRecordedForFilesOnlyMigration(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_push',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_files' => true,
+            'include_volumes' => false,
+        ]);
+
+        $this->assertSame(200, $status);
+        $record = $this->jobs->find((string) $body['job_id']);
+        $this->assertNotNull($record);
+        $this->assertFalse($record['payload']['include_volumes']);
+        $this->assertTrue($record['payload']['include_files']);
+    }
+
+    public function testIncludeVolumesMustBeBoolean(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_pull',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_volumes' => 'no',
+        ]);
+
+        $this->assertSame(400, $status);
+        $this->assertSame('invalid_request', $body['reason']);
+        $this->assertSame([], $this->spawned);
+        $this->assertSame([], $this->jobs->all());
+    }
+
     /**
      * @param array<string,mixed> $payload
      * @return array{0:int,1:array<string,mixed>}

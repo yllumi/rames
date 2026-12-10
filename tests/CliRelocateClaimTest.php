@@ -38,6 +38,7 @@ class CliRelocateClaimTest extends TestCase
 
         $this->work = sys_get_temp_dir() . '/rames_cli_relocate_' . bin2hex(random_bytes(4));
         mkdir($this->work . '/database', 0777, true);
+        file_put_contents($this->work . '/migration-password', 'passphrase-uji');
 
         $servers = new ServerStore($this->work . '/database/rames.sqlite');
         $server = $servers->create([
@@ -47,7 +48,7 @@ class CliRelocateClaimTest extends TestCase
             'enabled' => true,
             'base_url' => 'https://srv-cli.test:8443',
             'token' => 'agt_cli_uji',
-            'capabilities' => ['deploy', 'adopt'],
+            'capabilities' => ['deploy', 'adopt', 'migration_push', 'migration_pull'],
             'agent_version' => '0.1.0',
             'min_control_plane_version' => '0.1.0',
         ]);
@@ -103,6 +104,57 @@ class CliRelocateClaimTest extends TestCase
         $this->assertStringContainsString('--server', $result['stderr']);
     }
 
+    public function testUsageMentionsLocalizeCommand(): void
+    {
+        $result = $this->runCli([]);
+
+        $this->assertSame(1, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('localize --server=', $result['stderr']);
+    }
+
+    public function testLocalizeWithoutServerExitsTwo(): void
+    {
+        $result = $this->runCli(['localize']);
+
+        $this->assertSame(2, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('--server', $result['stderr']);
+    }
+
+    public function testLocalizeWithUnknownServerExitsTwo(): void
+    {
+        $result = $this->runCli(['localize', '--server=tidak-ada']);
+
+        $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('tidak dikenal', $result['stderr']);
+    }
+
+    public function testLocalizeLocalServerExitsTwo(): void
+    {
+        $result = $this->runCli(['localize', '--server=local']);
+
+        $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('scope local', $result['stderr']);
+    }
+
+    public function testLocalizeWithFailedAppExitsOne(): void
+    {
+        $result = $this->runCli(['localize', '--server=' . $this->serverId, '--app=tidak-ada']);
+
+        $this->assertSame(1, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('failed', $result['stderr']);
+        $this->assertStringContainsString('tidak ditemukan', $result['stderr']);
+    }
+
+    public function testLocalizeDryRunWithoutAppsExitsZero(): void
+    {
+        $result = $this->runCli(['localize', '--server=' . $this->serverId, '--dry-run']);
+
+        $this->assertSame(0, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('(dry-run)', $result['stdout']);
+        $this->assertStringContainsString('localized', $result['stdout']);
+        $this->assertStringContainsString('Tidak ada app', $result['stderr']);
+    }
+
     public function testInventoryWithUnknownServerExitsTwo(): void
     {
         $result = $this->runCli(['inventory', '--server=tidak-ada']);
@@ -125,6 +177,9 @@ class CliRelocateClaimTest extends TestCase
                 'RAMES_DB_DIR' => $this->work . '/database',
                 'DATABASE_PATH' => $this->work . '/database',
                 'APPS_PATH' => $this->work . '/apps',
+                'RAMES_RUNTIME_PATH' => $this->work . '/runtime',
+                'RESTIC_MIGRATION_REPOSITORY' => 's3:https://s3.example.test/bucket/rames-migration',
+                'RESTIC_MIGRATION_PASSWORD_FILE' => $this->work . '/migration-password',
             ]
         );
     }
