@@ -87,9 +87,9 @@ class ResticRunner
      * @return array{code:int,stdout:string,stderr:string,timedOut:bool}
      * @throws RuntimeException bila restic keluar non-zero / timeout
      */
-    public function backup(array $paths, array $tags, string $host): array
+    public function backup(array $paths, array $tags, string $host, array $excludes = []): array
     {
-        return $this->runArgv(self::buildBackupArgv($this->spec, $paths, $tags, $host));
+        return $this->runArgv(self::buildBackupArgv($this->spec, $paths, $tags, $host, $excludes));
     }
 
     /**
@@ -124,6 +124,61 @@ class ResticRunner
     public function restore(string $snapshotId, string $target): array
     {
         return $this->runArgv(self::buildRestoreArgv($this->spec, $snapshotId, $target));
+    }
+
+    /**
+     * Restore **isi volume** dari snapshot ke bind mount `/data` (`rw`).
+     *
+     * Dipakai jalur migrasi antar-server (`Relocate\MigrationVolumes`): snapshot
+     * dibuat dari path `/data` (mount volume) saat backup, jadi isi volume harus
+     * kembali ke **akar mount** — bukan ke `/data/data`.
+     *
+     * Karena restic mereproduksi path absolut snapshot, target restore adalah
+     * `/` dengan filter `--include /data` + `--delete` (berkas basi di dalam
+     * volume ikut terhapus). Ini bentuk yang sama dengan jalur restore volume
+     * `VolumeRestoreService` — jangan menduplikasi builder di sini.
+     *
+     * @param string $target path mount volume di helper; hanya `ResticRunner::DATA_PATH` yang sah
+     * @return array{code:int,stdout:string,stderr:string,timedOut:bool}
+     * @throws InvalidArgumentException target bukan mount data
+     * @throws RuntimeException restic gagal / timeout
+     */
+    public function restoreVolume(string $snapshotId, string $target = self::DATA_PATH): array
+    {
+        if (rtrim($target, '/') !== self::DATA_PATH) {
+            throw new InvalidArgumentException(
+                'restoreVolume hanya boleh menulis ke mount data helper (' . self::DATA_PATH . ').'
+            );
+        }
+
+        return $this->runArgv(self::buildRestoreArgv($this->spec, $snapshotId, '/', true, self::DATA_PATH));
+    }
+
+    /**
+     * Restore **subset path** dari snapshot tanpa menghapus path lain.
+     *
+     * Semantik restic: snapshot menyimpan path **absolut** seperti saat backup
+     * (mis. `/data/data/x.txt` ketika bind `<appDir>:/data`). Path itu
+     * direproduksi di bawah `--target`:
+     *
+     *  - `--target /` ⇒ `/data/data/x.txt` di helper = `<appDir>/data/x.txt`
+     *    (karena `/data` adalah mount `<appDir>`) — **ini yang dipakai migrasi
+     *    berkas** ({@see \app\library\Relocate\MigrationFiles::pull()});
+     *  - `--target /data` akan menghasilkan `/data/data/data/x.txt`
+     *    (`<appDir>/data/data/x.txt`, path dobel) — **jangan** dipakai.
+     *
+     * `--delete` tidak pernah dipakai di sini: berkas di luar `$includes`
+     * tidak boleh tersentuh. Pasangan volume memakai {@see self::restoreVolume()}
+     * dengan target `/` yang sama.
+     *
+     * @param array<int,string> $includes path di dalam helper (mis. `/data/storage`)
+     * @return array{code:int,stdout:string,stderr:string,timedOut:bool}
+     * @throws InvalidArgumentException daftar include kosong
+     * @throws RuntimeException restic gagal / timeout
+     */
+    public function restorePaths(string $snapshotId, string $target, array $includes): array
+    {
+        return $this->runArgv(self::buildRestoreFilteredArgv($this->spec, $snapshotId, $target, $includes));
     }
 
     /**
@@ -278,7 +333,7 @@ class ResticRunner
      * @param array<int,string>   $tags
      * @return array<int,string>
      */
-    public static function buildBackupArgv(array $spec, array $paths, array $tags, string $host = ''): array
+    public static function buildBackupArgv(array $spec, array $paths, array $tags, string $host = '', array $excludes = []): array
     {
         if ($paths === []) {
             throw new InvalidArgumentException('restic backup butuh minimal satu path.');
@@ -286,6 +341,10 @@ class ResticRunner
         $args = ['backup'];
         foreach ($paths as $path) {
             $args[] = self::assertContainerPath((string) $path);
+        }
+        foreach ($excludes as $exclude) {
+            $args[] = '--exclude';
+            $args[] = self::assertExcludePattern((string) $exclude);
         }
         foreach ($tags as $tag) {
             $args[] = '--tag';
@@ -347,6 +406,39 @@ class ResticRunner
         bool $delete = false,
         string $include = ''
     ): array {
+        return self::buildRestoreFilteredArgv(
+            $spec,
+            $snapshotId,
+            $target,
+            $include !== '' ? [$include] : [],
+            $delete
+        );
+    }
+
+    /**
+     * Varian `buildRestoreArgv()` dengan **beberapa** filter `--include`
+     * (restic menerima `--include` berulang). Dipakai restore subset path
+     * migrasi tanpa `--delete`.
+     *
+     * @param array<int,string> $includes path di dalam helper (kosong = tanpa filter)
+     * @return array<int,string>
+     * @throws InvalidArgumentException `--delete` tanpa filter
+     */
+    public static function buildRestoreFilteredArgv(
+        array $spec,
+        string $snapshotId,
+        string $target,
+        array $includes = [],
+        bool $delete = false
+    ): array {
+        $filters = [];
+        foreach ($includes as $include) {
+            $include = trim((string) $include);
+            if ($include !== '') {
+                $filters[] = self::assertContainerPath($include);
+            }
+        }
+
         $args = [
             'restore',
             self::assertSnapshotId($snapshotId),
@@ -354,16 +446,16 @@ class ResticRunner
             self::assertRestoreTarget($target),
         ];
         if ($delete) {
-            if ($include === '') {
+            if ($filters === []) {
                 throw new InvalidArgumentException(
                     'restic restore --delete wajib disertai --include (restic menolak --delete tanpa filter include/exclude).'
                 );
             }
             $args[] = '--delete';
         }
-        if ($include !== '') {
+        foreach ($filters as $filter) {
             $args[] = '--include';
-            $args[] = self::assertContainerPath($include);
+            $args[] = $filter;
         }
 
         return self::buildHelperArgv($spec, $args);
@@ -497,6 +589,21 @@ class ResticRunner
             throw new InvalidArgumentException("Tag restic tidak valid: \"{$tag}\".");
         }
         return $tag;
+    }
+
+    /**
+     * Pola `--exclude` restic (mis. `.git`). Bukan path absolut; hanya karakter
+     * aman, tanpa `..` agar tidak bisa keluar dari path yang di-backup.
+     *
+     * @throws InvalidArgumentException
+     */
+    public static function assertExcludePattern(string $pattern): string
+    {
+        $pattern = trim($pattern);
+        if ($pattern === '' || str_contains($pattern, '..') || !preg_match('#^[A-Za-z0-9._/*-]{1,200}$#', $pattern)) {
+            throw new InvalidArgumentException("Pola exclude restic tidak valid: \"{$pattern}\".");
+        }
+        return $pattern;
     }
 
     /**

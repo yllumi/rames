@@ -1,0 +1,146 @@
+<?php
+declare(strict_types=1);
+
+namespace Tests;
+
+use app\library\Storage\ServerStore;
+use app\library\Storage\SqliteDatabase;
+use app\library\Support\ProcessRunner;
+use PHPUnit\Framework\TestCase;
+
+if (!defined('BASE_PATH')) {
+    define('BASE_PATH', dirname(__DIR__));
+}
+
+/**
+ * Kode keluar `cli/relocate.php claim|inventory` (fase 3 relokasi).
+ *
+ * Semantik yang dikunci (R-5 — jangan diubah per subcommand):
+ *  - **1** = opsi/argumen tidak dikenal (penggunaan salah) atau kegagalan nyata
+ *    (claim dengan app `failed`);
+ *  - **2** = konfigurasi kurang/tidak sah (`--server` wajib, server tak ada /
+ *    bukan agent / tidak terjangkau);
+ *  - **0** = sukses.
+ *
+ * Semua uji memakai basis data **temp** (`RAMES_DB_DIR`/`DATABASE_PATH`) dan
+ * tidak pernah menghubungi agen nyata: `claim --app` yang tak ada gagal
+ * **sebelum** HTTP, dan `inventory` memakai server id yang tak dikenal.
+ */
+class CliRelocateClaimTest extends TestCase
+{
+    private string $work = '';
+
+    private string $serverId = '';
+
+    protected function setUp(): void
+    {
+        SqliteDatabase::reset();
+
+        $this->work = sys_get_temp_dir() . '/rames_cli_relocate_' . bin2hex(random_bytes(4));
+        mkdir($this->work . '/database', 0777, true);
+
+        $servers = new ServerStore($this->work . '/database/rames.sqlite');
+        $server = $servers->create([
+            'id' => 'srv-cli',
+            'name' => 'srv-cli',
+            'kind' => 'agent',
+            'enabled' => true,
+            'base_url' => 'https://srv-cli.test:8443',
+            'token' => 'agt_cli_uji',
+            'capabilities' => ['deploy', 'adopt'],
+            'agent_version' => '0.1.0',
+            'min_control_plane_version' => '0.1.0',
+        ]);
+        $this->serverId = (string) $server['id'];
+    }
+
+    protected function tearDown(): void
+    {
+        SqliteDatabase::reset();
+        self::removeTree($this->work);
+    }
+
+    public function testUnknownOptionExitsWithUsageCodeOne(): void
+    {
+        $result = $this->runCli(['claim', '--server=' . $this->serverId, '--bogus']);
+
+        $this->assertSame(1, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('Opsi tidak dikenal', $result['stderr']);
+        $this->assertStringContainsString('claim', $result['stderr'], 'usage ikut dicetak');
+    }
+
+    public function testClaimWithoutServerExitsWithConfigurationCodeTwo(): void
+    {
+        $result = $this->runCli(['claim']);
+
+        $this->assertSame(2, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('--server', $result['stderr']);
+    }
+
+    public function testClaimWithFailedAppExitsOne(): void
+    {
+        $result = $this->runCli(['claim', '--server=' . $this->serverId, '--app=tidak-ada']);
+
+        $this->assertSame(1, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('failed', $result['stderr']);
+        $this->assertStringContainsString('tidak ditemukan', $result['stderr']);
+    }
+
+    /** Tidak ada app lokal ⇒ sukses tanpa HTTP (tidak ada satu app pun disentuh). */
+    public function testClaimWithNoLocalAppsExitsZero(): void
+    {
+        $result = $this->runCli(['claim', '--server=' . $this->serverId]);
+
+        $this->assertSame(0, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('server', $result['stdout']);
+    }
+
+    public function testInventoryWithoutServerExitsTwo(): void
+    {
+        $result = $this->runCli(['inventory']);
+
+        $this->assertSame(2, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('--server', $result['stderr']);
+    }
+
+    public function testInventoryWithUnknownServerExitsTwo(): void
+    {
+        $result = $this->runCli(['inventory', '--server=tidak-ada']);
+
+        $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('Gagal membaca inventaris', $result['stderr']);
+    }
+
+    /**
+     * @param array<int,string> $args argumen setelah `cli/relocate.php`
+     * @return array{code:int,stdout:string,stderr:string}
+     */
+    private function runCli(array $args): array
+    {
+        return (new ProcessRunner())->run(
+            array_merge([PHP_BINARY, dirname(__DIR__) . '/cli/relocate.php'], $args),
+            dirname(__DIR__),
+            120,
+            [
+                'RAMES_DB_DIR' => $this->work . '/database',
+                'DATABASE_PATH' => $this->work . '/database',
+                'APPS_PATH' => $this->work . '/apps',
+            ]
+        );
+    }
+
+    private static function removeTree(string $dir): void
+    {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($items as $item) {
+            $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+        }
+        @rmdir($dir);
+    }
+}

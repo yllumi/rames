@@ -139,6 +139,9 @@ final class AgentJobRunner extends AgentService
         return [
             'status' => 'done',
             'message' => trim((string) ($job['message'] ?? '')),
+            // Hasil mesin opsional (mis. daftar snapshot migrasi). Rekaman job
+            // sudah diredaksi `AgentJobStore`; tidak pernah memuat kredensial.
+            'result' => is_array($job['result'] ?? null) ? $job['result'] : [],
         ];
     }
 

@@ -1,0 +1,544 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+/**
+ * CLI relokasi dashboard (Fase 1: backup state ke S3 via restic; Fase 2:
+ * restore state ke server baru; Fase 3: claim app server lama sebagai agent).
+ *
+ *   php cli/relocate.php backup [--with-apps] [--no-dotenv] [--no-letsencrypt] [--dry-run]
+ *   php cli/relocate.php init
+ *   php cli/relocate.php inspect [--snapshot=<id|latest>]
+ *   php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencrypt] [--dotenv=none|merge] [--dry-run]
+ *   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
+ *   php cli/relocate.php inventory --server=<id> [--json]
+ *   php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
+ *
+ * Backup dijalankan oleh timer host yang memanggil skrip ini DI DALAM container
+ * dashboard. Restore dijalankan manual di server baru setelah container
+ * dashboard dihentikan (`docker compose stop webman`). Repo restic state
+ * terpisah dari repo volume app (§8h).
+ *
+ * Fase 3 (setelah restore): server lama (dulu dashboard) didaftarkan sebagai
+ * server `kind=agent`, lalu `claim` memindahkan record app lokal ke server itu
+ * **tanpa men-deploy ulang** — worker agent mencatat proyeksi + env lalu
+ * mengamati container yang sudah berjalan (`adopt`). `inventory` hanya membaca
+ * project compose yang berjalan di server itu (read-only, tanpa env/secret).
+ *
+ * Fase 4a: `migrate` memindahkan **satu app beserta datanya** ke server lain
+ * (`--to=<server_id|local>`) lewat repo restic migrasi bersama
+ * (`RESTIC_MIGRATION_REPOSITORY`, terpisah dari repo volume & state). App
+ * `origin=folder|imported` ditolak. Alur: stop sumber → push data → pindah
+ * `server_id` → deploy target → stop/pull/start target → tarik state; kegagalan
+ * setelah switch di-rollback (server_id kembali, sumber di-start, target
+ * di-teardown kecuali `--keep-target-on-failure`). `--no-data` melewati
+ * push/pull data (stop sumber tetap dilakukan agar tidak dobel).
+ *
+ * Override aman untuk uji: `RAMES_DB_FILE`, `RAMES_DB_BACKUP_DIR`,
+ * `STATE_BACKUP_DIR`, `RESTIC_STATE_REPOSITORY`, `RESTIC_STATE_PASSWORD_FILE`.
+ * Tidak ada rahasia yang dicetak (passphrase hanya lewat berkas; token/PEM agent
+ * tidak pernah ditampilkan).
+ *
+ * **Kode keluar** (semua subcommand, jangan diubah per subcommand):
+ *  - **1** = opsi/argumen tidak dikenal (**penggunaan salah**) atau kegagalan
+ *    nyata (termasuk `claim` yang punya app `failed`);
+ *  - **2** = **konfigurasi kurang/tidak sah** (mis. `--server` wajib tetapi
+ *    kosong, repo state belum dikonfigurasi, server tak ada/bukan agent/tidak
+ *    terjangkau pada `inventory`);
+ *  - **0** = sukses (termasuk `--dry-run`).
+ */
+
+use app\library\Deploy\AgentDeployer;
+use app\library\Deploy\ServerResolver;
+use app\library\Relocate\ClaimService;
+use app\library\Relocate\MigrationBusyException;
+use app\library\Relocate\MigrationService;
+use app\library\Relocate\StateBackup;
+use app\library\Relocate\StateRestore;
+use app\library\Relocate\StateRestic;
+
+if (PHP_SAPI !== 'cli') {
+    exit(1);
+}
+
+require __DIR__ . '/../vendor/autoload.php';
+require __DIR__ . '/../support/bootstrap.php';
+
+/** @var callable(string):void $out */
+$out = static function (string $line): void {
+    // `@`: pipe yang ditutup lebih awal memunculkan E_WARNING "Broken pipe" yang
+    // oleh bootstrap Webman diubah menjadi ErrorException — bukan kegagalan.
+    @fwrite(STDOUT, $line . PHP_EOL);
+};
+/** @var callable(string):void $err */
+$err = static function (string $line): void {
+    @fwrite(STDERR, $line . PHP_EOL);
+};
+
+$usage = <<<TXT
+Usage:
+  php cli/relocate.php backup [--with-apps] [--no-dotenv] [--no-letsencrypt] [--dry-run]
+  php cli/relocate.php init
+  php cli/relocate.php inspect [--snapshot=<id|latest>]
+  php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencrypt] [--dotenv=none|merge] [--dry-run]
+  php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
+  php cli/relocate.php inventory --server=<id> [--json]
+  php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
+
+Exit: 1 = opsi/argumen tidak dikenal atau kegagalan; 2 = konfigurasi kurang
+      (mis. --server wajib, repo state belum dikonfigurasi).
+
+TXT;
+
+$mode = (string) ($argv[1] ?? '');
+if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'migrate'], true)) {
+    $err($usage);
+    exit(1);
+}
+
+$options = array_slice($argv, 2);
+$dryRun = in_array('--dry-run', $options, true);
+$withApps = in_array('--with-apps', $options, true);
+$noDotenv = in_array('--no-dotenv', $options, true);
+$noLetsencrypt = in_array('--no-letsencrypt', $options, true);
+$force = in_array('--force', $options, true);
+$json = in_array('--json', $options, true);
+$noData = in_array('--no-data', $options, true);
+$keepTargetOnFailure = in_array('--keep-target-on-failure', $options, true);
+$dotenv = 'merge';
+$snapshot = null;
+$serverId = '';
+$claimedAppId = '';
+$migrateTo = '';
+foreach ($options as $option) {
+    if (str_starts_with($option, '--snapshot=')) {
+        $snapshot = substr($option, strlen('--snapshot='));
+    } elseif (str_starts_with($option, '--dotenv=')) {
+        $dotenv = substr($option, strlen('--dotenv='));
+    } elseif (str_starts_with($option, '--server=')) {
+        $serverId = trim(substr($option, strlen('--server=')));
+    } elseif (str_starts_with($option, '--app=')) {
+        $claimedAppId = trim(substr($option, strlen('--app=')));
+    } elseif (str_starts_with($option, '--to=')) {
+        $migrateTo = trim(substr($option, strlen('--to=')));
+    } elseif (str_starts_with($option, '--')) {
+        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure'], true)) {
+            $err('Opsi tidak dikenal: ' . $option);
+            $err($usage);
+            exit(1);
+        }
+    }
+}
+
+/**
+ * Jalankan aksi; exit non-zero saat gagal (pola cli/db.php).
+ *
+ * @param callable():void $action
+ */
+$runGuarded = static function (callable $action) use ($err): void {
+    try {
+        $action();
+    } catch (InvalidArgumentException $e) {
+        // Kesalahan konfigurasi (mis. semua STATE_BACKUP_KEEP_* = 0).
+        $err('Konfigurasi tidak valid: ' . $e->getMessage());
+        exit(2);
+    } catch (MigrationBusyException $e) {
+        // App sedang deploying/migrating atau lock per app dipegang — bukan
+        // kegagalan migrasi; pesannya sudah actionable.
+        $err('Migrasi ditolak: ' . $e->getMessage());
+        exit(1);
+    } catch (Throwable $e) {
+        $err('Gagal: ' . $e->getMessage());
+        exit(1);
+    }
+};
+
+switch ($mode) {
+    case 'backup':
+        $runGuarded(static function () use ($out, $err, $dryRun, $withApps, $noDotenv, $noLetsencrypt): void {
+            $backup = StateBackup::fromConfig();
+            $summary = $backup->run([
+                'dry_run' => $dryRun,
+                'with_apps' => $withApps,
+                'no_dotenv' => $noDotenv,
+                'no_letsencrypt' => $noLetsencrypt,
+            ]);
+
+            if (!empty($summary['skipped'])) {
+                $reason = (string) ($summary['reason'] ?? '');
+                $message = match ($reason) {
+                    'busy' => 'Backup state lain sedang berjalan — run ini dilewati (busy).',
+                    'not_configured' => 'Repo state restic belum dikonfigurasi — backup dilewati. '
+                        . 'Isi RESTIC_STATE_REPOSITORY & RESTIC_STATE_PASSWORD_FILE.',
+                    'disabled' => 'Backup state dimatikan (STATE_BACKUP_ENABLED=false) — dilewati.',
+                    default => 'Backup state dilewati: ' . $reason . '.',
+                };
+                $out($message);
+                return;
+            }
+
+            if ($dryRun) {
+                $out('dry-run  : validasi selesai (restic tidak dipanggil, status tidak ditulis)');
+                $out('files    : ' . (int) $summary['files']);
+                $out('bytes    : ' . (int) $summary['bytes']);
+                $out('durasi   : ' . (int) $summary['duration_ms'] . ' ms');
+                $out('manifest :');
+                $out((string) json_encode($summary['manifest'] ?? [], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+                return;
+            }
+
+            $out('snapshot : ' . (string) ($summary['snapshot'] ?? '-'));
+            $out('files    : ' . (int) $summary['files']);
+            $out('bytes    : ' . (int) $summary['bytes']);
+            $out('durasi   : ' . (int) $summary['duration_ms'] . ' ms');
+            if (!empty($summary['retention_error'])) {
+                $err('Retensi gagal (snapshot tetap tersimpan): ' . (string) $summary['retention_error']);
+            }
+        });
+        break;
+
+    case 'init':
+        $runGuarded(static function () use ($out, $err): void {
+            $restic = StateRestic::fromConfig();
+            if (!$restic->configured()) {
+                $err('Repo state restic belum dikonfigurasi: isi RESTIC_STATE_REPOSITORY & RESTIC_STATE_PASSWORD_FILE.');
+                exit(2);
+            }
+            $restic->init();
+            $out('repo state siap: ' . $restic->repository());
+            $out('snapshots: ' . count($restic->snapshots()));
+        });
+        break;
+
+    case 'inspect':
+        $runGuarded(static function () use ($out, $err, $snapshot): void {
+            $restic = StateRestic::fromConfig();
+            if (!$restic->configured()) {
+                $err('Repo state restic belum dikonfigurasi: isi RESTIC_STATE_REPOSITORY & RESTIC_STATE_PASSWORD_FILE.');
+                exit(2);
+            }
+            $restic->assertConfigured();
+
+            if ($snapshot === null || $snapshot === '') {
+                $snapshots = $restic->snapshots();
+                if ($snapshots === []) {
+                    $out('(belum ada snapshot state di repo)');
+                    return;
+                }
+                $out(sprintf('%-10s %-22s %-20s %s', 'id', 'waktu', 'host', 'tag'));
+                foreach (array_reverse($snapshots) as $row) {
+                    $tags = is_array($row['tags'] ?? null) ? implode(',', array_map('strval', $row['tags'])) : '';
+                    $out(sprintf(
+                        '%-10s %-22s %-20s %s',
+                        (string) ($row['short_id'] ?? substr((string) ($row['id'] ?? ''), 0, 8)),
+                        (string) ($row['time'] ?? ''),
+                        (string) ($row['hostname'] ?? ''),
+                        $tags
+                    ));
+                }
+                return;
+            }
+
+            $manifest = $restic->dumpManifest($snapshot);
+            $counts = $manifest['counts'] ?? null;
+            $out('bundle_version : ' . (string) ($manifest['bundle_version'] ?? ''));
+            $out('created_at     : ' . (string) ($manifest['created_at'] ?? ''));
+            $out('hostname       : ' . (string) ($manifest['hostname'] ?? ''));
+            $out('app_domain     : ' . (string) ($manifest['app_domain'] ?? ''));
+            $out('git_ref        : ' . (string) ($manifest['git_ref'] ?? '-'));
+            $out('git_commit     : ' . (string) ($manifest['git_commit'] ?? '-'));
+            $out('schema_version : ' . (string) ($manifest['schema_version'] ?? ''));
+            if (is_array($counts)) {
+                $out(sprintf(
+                    'counts         : apps=%d users=%d servers=%d parked=%d',
+                    (int) ($counts['apps'] ?? 0),
+                    (int) ($counts['users'] ?? 0),
+                    (int) ($counts['servers'] ?? 0),
+                    (int) ($counts['parked'] ?? 0)
+                ));
+            } else {
+                $out('counts         : tidak tersedia');
+            }
+            $out('includes       : ' . implode(', ', array_map('strval', (array) ($manifest['includes'] ?? []))));
+            foreach ((array) ($manifest['warnings'] ?? []) as $warning) {
+                if (is_string($warning) && $warning !== '') {
+                    $out('warning        : ' . $warning);
+                }
+            }
+
+            foreach ((array) ($manifest['servers'] ?? []) as $row) {
+                if (is_array($row)) {
+                    $out(sprintf(
+                        'server         : %s [%s] %s%s',
+                        (string) ($row['id'] ?? ''),
+                        (string) ($row['kind'] ?? ''),
+                        (string) ($row['name'] ?? ''),
+                        (string) ($row['domain'] ?? '') !== '' ? ' (' . (string) $row['domain'] . ')' : ''
+                    ));
+                }
+            }
+            foreach ((array) ($manifest['apps'] ?? []) as $row) {
+                if (is_array($row)) {
+                    $out(sprintf(
+                        'app            : %s %s (server: %s)',
+                        (string) ($row['id'] ?? ''),
+                        (string) ($row['name'] ?? ''),
+                        (string) ($row['server_id'] ?? '')
+                    ));
+                }
+            }
+
+            $files = (array) ($manifest['files'] ?? []);
+            $bytes = array_sum(array_map(static fn (mixed $f): int => is_array($f) ? (int) ($f['bytes'] ?? 0) : 0, $files));
+            $out('files          : ' . count($files) . ' (' . $bytes . ' B)');
+            foreach (array_slice($files, 0, 20) as $file) {
+                if (!is_array($file)) {
+                    continue;
+                }
+                $path = (string) ($file['path'] ?? '');
+                if (($file['type'] ?? 'file') === 'symlink') {
+                    $out('  - ' . $path . ' -> ' . (string) ($file['target'] ?? ''));
+                } else {
+                    $out('  - ' . $path . ' (' . (int) ($file['bytes'] ?? 0) . ' B)');
+                }
+            }
+            if (count($files) > 20) {
+                $out('  … ' . (count($files) - 20) . ' berkas lain');
+            }
+        });
+        break;
+
+    case 'restore':
+        $runGuarded(static function () use ($out, $err, $snapshot, $force, $noLetsencrypt, $dotenv, $dryRun): void {
+            $restore = StateRestore::fromConfig();
+            $summary = $restore->restore([
+                'snapshot' => $snapshot ?? 'latest',
+                'force' => $force,
+                'letsencrypt' => !$noLetsencrypt,
+                'dotenv' => $dotenv,
+                'dry_run' => $dryRun,
+            ]);
+
+            $out('snapshot   : ' . (string) ($summary['snapshot'] ?? '-'));
+            if ($dryRun) {
+                $bundle = is_array($summary['bundle'] ?? null) ? $summary['bundle'] : [];
+                $out('dry-run    : rencana terbentuk — TIDAK ada berkas yang ditulis');
+                $out('bundle     : ' . (string) ($bundle['created_at'] ?? '-')
+                    . ' (' . (string) ($bundle['hostname'] ?? '-') . ', domain ' . (string) ($bundle['app_domain'] ?? '-') . ')');
+                $out('skema      : ' . (int) ($bundle['schema_version'] ?? 0));
+                $out('berkas     : ' . (int) ($summary['files'] ?? 0) . ' (' . (int) ($summary['bytes'] ?? 0) . ' B)');
+                $out('letsencrypt: ' . (!empty($summary['letsencrypt']) ? 'ya' : 'tidak'));
+                $out('dotenv     : ' . (string) ($summary['dotenv'] ?? '-')
+                    . ' (kunci baru: ' . implode(', ', array_map('strval', (array) ($summary['dotenv_added'] ?? []))) . ')');
+                $safetyDir = $summary['safety_snapshot_dir'] ?? null;
+                $out('safety DB  : ' . (is_string($safetyDir) ? 'akan dibuat di ' . $safetyDir : '-'));
+            } else {
+                $out('database   : ' . (string) ($summary['database'] ?? '-'));
+                $out('berkas     : ' . (int) ($summary['files'] ?? 0) . ' (' . (int) ($summary['bytes'] ?? 0) . ' B)');
+                $out('app reset  : ' . (int) ($summary['apps_reset'] ?? 0));
+                $server = is_array($summary['server'] ?? null) ? $summary['server'] : [];
+                $range = is_array($server['port_range'] ?? null) ? $server['port_range'] : [];
+                $out('server     : ' . (string) ($server['name'] ?? '-')
+                    . ' domain ' . (string) ($server['domain'] ?? '-')
+                    . ' port ' . (int) ($range['start'] ?? 0) . '-' . (int) ($range['end'] ?? 0));
+                $out('letsencrypt: ' . (!empty($summary['letsencrypt']) ? 'ya' : 'tidak'));
+                $out('dotenv     : ' . (string) ($summary['dotenv'] ?? '-')
+                    . ' (kunci baru: ' . implode(', ', array_map('strval', (array) ($summary['dotenv_added'] ?? []))) . ')');
+                if (is_string($summary['dotenv_restored_review'] ?? null)) {
+                    $out('review env : ' . (string) $summary['dotenv_restored_review']);
+                }
+                $out('safety DB  : ' . (string) ($summary['safety_snapshot'] ?? '-'));
+                $out('status     : ' . $restore->statusFile());
+                $out('catatan    : vhost Nginx dibuat saat deploy ulang; reload Nginx terjadi saat container dashboard start.');
+                $out('lanjut     : docker compose start webman (deploy ulang app untuk alokasi host port final).');
+            }
+
+            foreach ((array) ($summary['warnings'] ?? []) as $warning) {
+                if (is_string($warning) && $warning !== '') {
+                    $err('warning    : ' . $warning);
+                }
+            }
+        });
+        break;
+
+    case 'claim':
+        if ($serverId === '') {
+            $err('Konfigurasi tidak valid: `--server=<id>` wajib untuk claim.');
+            $err($usage);
+            exit(2);
+        }
+
+        $claimSummary = null;
+        $runGuarded(static function () use ($out, $serverId, $claimedAppId, $dryRun, &$claimSummary): void {
+            $claim = new ClaimService(
+                null,
+                null,
+                null,
+                null,
+                static function (string $stage, string $message) use ($out): void {
+                    $out('[' . $stage . '] ' . $message);
+                }
+            );
+
+            $claimSummary = $claim->claim([
+                'server_id' => $serverId,
+                'app_id' => $claimedAppId,
+                'dry_run' => $dryRun,
+            ]);
+        });
+
+        /** @var array{claimed?:array<int,array<string,mixed>>,skipped?:array<int,array<string,mixed>>,failed?:array<int,array<string,mixed>>,dry_run?:bool}|null $claimSummary */
+        $summary = is_array($claimSummary) ? $claimSummary : ['claimed' => [], 'skipped' => [], 'failed' => []];
+        $out('server     : ' . $serverId . (!empty($summary['dry_run']) ? ' (dry-run)' : ''));
+        foreach ((array) ($summary['claimed'] ?? []) as $row) {
+            $out(sprintf(
+                'claimed    : %s (%s) — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['status'] ?? '-'),
+                (string) ($row['message'] ?? '')
+            ));
+            if ((string) ($row['warning'] ?? '') !== '') {
+                $err('warning    : ' . (string) $row['warning']);
+            }
+        }
+        foreach ((array) ($summary['skipped'] ?? []) as $row) {
+            $out(sprintf(
+                'skipped    : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['reason'] ?? '')
+            ));
+        }
+        foreach ((array) ($summary['failed'] ?? []) as $row) {
+            $err(sprintf(
+                'failed     : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['error'] ?? '')
+            ));
+        }
+
+        // Kegagalan per app adalah kegagalan perintah (skipped bukan kegagalan).
+        if (($summary['failed'] ?? []) !== []) {
+            exit(1);
+        }
+        break;
+
+    case 'inventory':
+        if ($serverId === '') {
+            $err('Konfigurasi tidak valid: `--server=<id>` wajib untuk inventory.');
+            $err($usage);
+            exit(2);
+        }
+        // Semua kegagalan di sini berarti "server tidak ada/bukan agent/tidak
+        // terjangkau" ⇒ exit 2 (kegagalan konfigurasi/koneksi, bukan hasil parsial).
+        try {
+            $server = (new ServerResolver())->resolve($serverId);
+            $agent = AgentDeployer::forServer($server);
+            if ($agent === null) {
+                throw new InvalidArgumentException(
+                    'Server "' . $serverId . '" bukan server agent (kind=local) — inventory hanya untuk server agent.'
+                );
+            }
+            $inventory = $agent->appInventory();
+        } catch (Throwable $e) {
+            $err('Gagal membaca inventaris server: ' . $e->getMessage());
+            exit(2);
+        }
+
+        if ($json) {
+            $encoded = json_encode($inventory, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+            @fwrite(STDOUT, ($encoded !== false ? $encoded : '{}') . PHP_EOL);
+            break;
+        }
+
+        $projects = (array) ($inventory['projects'] ?? []);
+        if ($projects === []) {
+            $out('(tidak ada project compose di server itu)');
+            break;
+        }
+
+        $out(sprintf('%-24s %-10s %-11s %s', 'project', 'state', 'containers', 'working_dir'));
+        foreach ($projects as $row) {
+            $out(sprintf(
+                '%-24s %-10s %-11d %s',
+                (string) ($row['project'] ?? ''),
+                (string) ($row['state'] ?? ''),
+                (int) ($row['containers'] ?? 0),
+                (string) ($row['working_dir'] ?? '')
+            ));
+        }
+        if (!empty($inventory['truncated'])) {
+            $err('catatan    : daftar project dipotong (batas agen) — lihat inspector Docker di server itu.');
+        }
+        break;
+
+    case 'migrate':
+        if ($claimedAppId === '' || $migrateTo === '') {
+            $err('Konfigurasi tidak valid: `--app=<id>` dan `--to=<server_id|local>` wajib untuk migrate.');
+            $err($usage);
+            exit(2);
+        }
+
+        $migrationSummary = null;
+        $runGuarded(static function () use ($out, $claimedAppId, $migrateTo, $noData, $dryRun, $keepTargetOnFailure, &$migrationSummary): void {
+            $service = new MigrationService(
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                static function (string $stage, string $message) use ($out): void {
+                    $out('[' . $stage . '] ' . $message);
+                }
+            );
+
+            $migrationSummary = $service->migrate([
+                'app_id' => $claimedAppId,
+                'to' => $migrateTo,
+                'include_data' => !$noData,
+                'dry_run' => $dryRun,
+                'keep_target_on_failure' => $keepTargetOnFailure,
+            ]);
+        });
+
+        /** @var array<string,mixed> $summary */
+        $summary = is_array($migrationSummary) ? $migrationSummary : [];
+        $out('migrasi    : ' . (string) ($summary['migration_id'] ?? '-'));
+        $out('app        : ' . (string) ($summary['app'] ?? $claimedAppId));
+        $out('arah       : ' . (string) ($summary['from'] ?? '-') . ' → ' . (string) ($summary['to'] ?? '-'));
+        $out('status     : ' . (string) ($summary['status'] ?? '-'));
+        if (!empty($summary['rolled_back'])) {
+            $out('rollback   : ya — app dikembalikan ke server ' . (string) ($summary['from'] ?? '-'));
+        }
+
+        $snapshots = is_array($summary['snapshots'] ?? null) ? $summary['snapshots'] : [];
+        $volumes = is_array($snapshots['volumes'] ?? null) ? $snapshots['volumes'] : [];
+        $files = is_array($snapshots['files'] ?? null) ? $snapshots['files'] : [];
+        $out('volume     : ' . count($volumes));
+        foreach ($volumes as $row) {
+            if (is_array($row)) {
+                $out('  - ' . (string) ($row['volume'] ?? '') . ' ← ' . (string) ($row['snapshot'] ?? ''));
+            }
+        }
+        $out('berkas     : ' . (string) ($files['status'] ?? 'skipped')
+            . (($files['snapshot'] ?? null) !== null ? ' (snapshot ' . (string) $files['snapshot'] . ')' : ''));
+
+        foreach ((array) ($summary['warnings'] ?? []) as $warning) {
+            if (is_string($warning) && $warning !== '') {
+                $err('warning    : ' . $warning);
+            }
+        }
+
+        if ((string) ($summary['status'] ?? '') === MigrationService::STATUS_ERROR) {
+            $err('error      : ' . (string) ($summary['error'] ?? 'migrasi gagal'));
+            if (!empty($summary['rolled_back'])) {
+                $err('catatan    : migrasi GAGAL & sudah di-rollback ke server ' . (string) ($summary['from'] ?? '-')
+                    . ' (app sumber dijalankan kembali; target dibersihkan kecuali --keep-target-on-failure).');
+            }
+            exit(1);
+        }
+        break;
+}
+
+exit(0);

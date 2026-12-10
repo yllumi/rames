@@ -1,0 +1,66 @@
+<?php
+declare(strict_types=1);
+
+namespace app\library\Relocate;
+
+/**
+ * Satu sisi migrasi app (server sumber atau tujuan) — kontrak sempit yang
+ * dipakai {@see MigrationService}.
+ *
+ * Implementasi:
+ *  - {@see LocalMigrationSide}: server lokal (control plane) memakai
+ *    `DeployerInterface` + `MigrationVolumes` + `MigrationFiles`;
+ *  - {@see AgentMigrationSide}: server `kind=agent` memakai job agent
+ *    (`migration_push`/`migration_pull`) — eksekusi tidak pernah turun ke
+ *    Engine/daemon tempat dashboard berjalan.
+ *
+ * Semua method menerima dokumen app **saat dipanggil** (bukan disimpan di
+ * properti) supaya perubahan `server_id` di tengah migrasi tidak tertinggal di
+ * cache.
+ */
+interface MigrationSide
+{
+    /** @param array<string,mixed> $app */
+    public function stop(array $app): void;
+
+    /** @param array<string,mixed> $app */
+    public function start(array $app): void;
+
+    /**
+     * Deploy app di sisi ini.
+     *
+     * @param array<string,mixed> $app
+     * @param callable(string,string):void $logger
+     * @return array<string,mixed> dokumen/patch state hasil deploy
+     */
+    public function deploy(array $app, callable $logger): array;
+
+    /** @param array<string,mixed> $app */
+    public function teardown(array $app): void;
+
+    /**
+     * Kirim data app ke repo migrasi.
+     *
+     * @param array<string,mixed> $app
+     * @param callable(string,string):void $logger
+     * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
+     */
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger): array;
+
+    /**
+     * Pulihkan data app dari repo migrasi.
+     *
+     * @param array<string,mixed> $app
+     * @param callable(string,string):void $logger
+     * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
+     */
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger): array;
+
+    /**
+     * Dokumen state eksekusi dari sisi ini (`[]` bila state milik control plane).
+     *
+     * @param array<string,mixed> $app
+     * @return array<string,mixed>
+     */
+    public function state(array $app): array;
+}

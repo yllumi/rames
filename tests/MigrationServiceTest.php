@@ -1,0 +1,518 @@
+<?php
+declare(strict_types=1);
+
+namespace Tests;
+
+use app\library\Relocate\MigrationBusyException;
+use app\library\Relocate\MigrationLock;
+use app\library\Relocate\MigrationLog;
+use app\library\Relocate\MigrationRepo;
+use app\library\Relocate\MigrationService;
+use app\library\Relocate\MigrationSide;
+use app\library\Storage\AppStore;
+use app\library\Storage\ServerStore;
+use app\library\Storage\SqliteDatabase;
+use InvalidArgumentException;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+
+if (!defined('BASE_PATH')) {
+    define('BASE_PATH', dirname(__DIR__));
+}
+
+/**
+ * Sisi migrasi tiruan: merekam panggilan + bisa gagal pada deploy.
+ */
+final class RecordingMigrationSide implements MigrationSide
+{
+    /** @var array<int,array{0:string,1?:mixed}> */
+    public array $calls = [];
+
+    public ?RuntimeException $deployError = null;
+
+    /** @var array<int,array{volume:string,snapshot:string}> */
+    public array $volumes = [];
+
+    /** @var array<string,mixed> */
+    public array $files = ['status' => 'ok', 'paths' => ['data'], 'snapshot' => '1a2b3c4d5e6f7890'];
+
+    /** @var array<string,mixed> */
+    public array $stateDoc = [];
+
+    public function stop(array $app): void
+    {
+        $this->calls[] = ['stop'];
+    }
+
+    public function start(array $app): void
+    {
+        $this->calls[] = ['start'];
+    }
+
+    public function deploy(array $app, callable $logger): array
+    {
+        $this->calls[] = ['deploy'];
+        if ($this->deployError !== null) {
+            throw $this->deployError;
+        }
+
+        return ['status' => 'running', 'stage' => null, 'message' => 'ok', 'containers' => [['name' => 'demo-web-1']]];
+    }
+
+    public function teardown(array $app): void
+    {
+        $this->calls[] = ['teardown'];
+    }
+
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger): array
+    {
+        $this->calls[] = ['push', $migrationId];
+
+        return ['volumes' => $this->volumes, 'files' => $this->files];
+    }
+
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger): array
+    {
+        $this->calls[] = ['pull', $migrationId];
+
+        return ['volumes' => $this->volumes, 'files' => $this->files];
+    }
+
+    public function state(array $app): array
+    {
+        $this->calls[] = ['state'];
+
+        return $this->stateDoc;
+    }
+
+    /**
+     * @return array<int,string>
+     */
+    public function stages(): array
+    {
+        return array_map(static fn (array $call): string => (string) $call[0], $this->calls);
+    }
+}
+
+/**
+ * Orkestrasi migrasi app (fase 4a): urutan langkah, tidak ada push/pull saat
+ * `--no-data`, rollback memulihkan `server_id` + start sumber + teardown target,
+ * dan id migrasi unik per run.
+ *
+ * Seluruh state di `/tmp`; sisi lokal/agent = fake (tanpa Docker/HTTP/log nyata).
+ */
+class MigrationServiceTest extends TestCase
+{
+    private const APP_ID = 'a1b2c3d4e5f60718';
+
+    private string $tmp;
+    private string $db;
+    private AppStore $apps;
+    private ServerStore $servers;
+    private MigrationLog $log;
+    private MigrationRepo $repo;
+
+    /** @var array<string,RecordingMigrationSide> */
+    private array $sides = [];
+
+    protected function setUp(): void
+    {
+        SqliteDatabase::reset();
+        $this->tmp = sys_get_temp_dir() . '/rames_migration_service_' . bin2hex(random_bytes(4));
+        mkdir($this->tmp, 0777, true);
+        $this->db = $this->tmp . '/rames.sqlite';
+        $this->apps = new AppStore($this->db);
+        $this->servers = new ServerStore($this->db);
+        $this->log = new MigrationLog($this->tmp . '/migrations');
+
+        $password = $this->tmp . '/migration-password';
+        file_put_contents($password, 'passphrase-uji');
+        $this->repo = new MigrationRepo(
+            's3:https://s3.example.test/bucket/rames-migration',
+            $password,
+            120,
+            'restic:test',
+            null,
+            null,
+            [],
+            $this->tmp . '/env'
+        );
+
+        $this->sides = [
+            'srv-a' => new RecordingMigrationSide(),
+            'srv-b' => new RecordingMigrationSide(),
+            'srv-c' => new RecordingMigrationSide(),
+        ];
+    }
+
+    protected function tearDown(): void
+    {
+        SqliteDatabase::reset();
+        self::removeTree($this->tmp);
+    }
+
+    public function testMigrateMovesServerStopsSourcePushesAndPullsData(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $this->sides['srv-a']->volumes = [['volume' => 'demo_data', 'snapshot' => '1a2b3c4d5e6f7890']];
+        $this->sides['srv-b']->volumes = [['volume' => 'demo_data', 'snapshot' => '1a2b3c4d5e6f7890']];
+
+        $summary = $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
+        $this->assertSame('srv-a', $summary['from']);
+        $this->assertSame('srv-b', $summary['to']);
+        $this->assertSame([['volume' => 'demo_data', 'snapshot' => '1a2b3c4d5e6f7890']], $summary['snapshots']['volumes']);
+        $this->assertMatchesRegularExpression('/^[a-f0-9]{16}$/', $summary['migration_id']);
+
+        $stored = $this->apps->find(self::APP_ID);
+        $this->assertNotNull($stored);
+        $this->assertSame('srv-b', $stored['server_id']);
+        $this->assertSame('running', $stored['status']);
+        $this->assertNull($stored['stage']);
+        $this->assertSame([['name' => 'demo-web-1']], $stored['containers']);
+        $this->assertArrayNotHasKey('host_ports', $stored);
+
+        $this->assertSame(['stop', 'push'], $this->sides['srv-a']->stages());
+        $this->assertSame(['deploy', 'stop', 'pull', 'start', 'state'], $this->sides['srv-b']->stages());
+
+        $record = $this->log->read($summary['migration_id']);
+        $this->assertSame('done', $record['status']);
+        $this->assertFileExists($this->log->logPath($summary['migration_id']));
+    }
+
+    public function testNoDataSkipsPushAndPullButStopsSource(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $summary = $this->service()->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+            'include_data' => false,
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status']);
+        $this->assertSame(['stop'], $this->sides['srv-a']->stages());
+        $this->assertSame(['deploy', 'state'], $this->sides['srv-b']->stages(), 'tanpa data: tidak stop/pull/start target');
+    }
+
+    public function testDeployFailureRollsBackServerIdStartsSourceAndTearsDownTarget(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $this->sides['srv-b']->deployError = new RuntimeException('deploy target gagal (uji)');
+        $this->sides['srv-a']->stateDoc = ['status' => 'running', 'containers' => [['name' => 'lama']]];
+
+        $summary = $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+
+        $this->assertSame(MigrationService::STATUS_ERROR, $summary['status']);
+        $this->assertTrue($summary['rolled_back']);
+        $this->assertStringContainsString('deploy target gagal', (string) $summary['error']);
+
+        $stored = $this->apps->find(self::APP_ID);
+        $this->assertNotNull($stored);
+        $this->assertSame('srv-a', $stored['server_id'], 'rollback mengembalikan server_id');
+        $this->assertSame('running', $stored['status'], 'state sumber dipulihkan (pull)');
+        $this->assertSame([['name' => 'lama']], $stored['containers']);
+
+        $this->assertContains('start', $this->sides['srv-a']->stages());
+        $this->assertContains('teardown', $this->sides['srv-b']->stages(), 'target gagal dibersihkan');
+
+        $record = $this->log->read($summary['migration_id']);
+        $this->assertSame('error', $record['status']);
+        $this->assertTrue($record['rolled_back']);
+    }
+
+    public function testKeepTargetOnFailureLeavesTargetAlone(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $this->sides['srv-b']->deployError = new RuntimeException('deploy gagal (uji)');
+
+        $summary = $this->service()->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+            'keep_target_on_failure' => true,
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_ERROR, $summary['status']);
+        $this->assertNotContains('teardown', $this->sides['srv-b']->stages());
+        $this->assertNotEmpty($summary['warnings']);
+        $this->assertSame('srv-a', $this->apps->find(self::APP_ID)['server_id']);
+    }
+
+    public function testOriginFolderAndImportedAreRejectedWithoutSideEffects(): void
+    {
+        $this->servers_();
+        $this->apps->create([
+            'id' => 'folder-1',
+            'name' => 'folder-app',
+            'server_id' => 'srv-a',
+            'origin' => 'folder',
+            'compose_dir' => $this->tmp . '/folder',
+        ]);
+
+        try {
+            $this->service()->migrate(['app_id' => 'folder-1', 'to' => 'srv-b']);
+            $this->fail('app folder harus ditolak');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('folder', strtolower($e->getMessage()));
+        }
+
+        $this->assertSame([], $this->sides['srv-a']->calls);
+        $this->assertSame([], $this->sides['srv-b']->calls);
+    }
+
+    public function testSameServerIsRejected(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/sama/');
+
+        $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-a']);
+    }
+
+    public function testMissingMigrationRepositoryFailsFast(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $emptyRepo = new MigrationRepo('', $this->tmp . '/x', 120, 'restic:test', null, null, [], $this->tmp . '/env');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/RESTIC_MIGRATION_REPOSITORY/');
+
+        $this->service($emptyRepo)->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+    }
+
+    public function testTargetWithoutPullCapabilityIsRejected(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $this->servers->update('srv-b', static function (array &$row): void {
+            $row['capabilities'] = ['deploy'];
+        });
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/migration_pull/');
+
+        $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+    }
+
+    public function testDeployingAppIsRejectedAsBusy(): void
+    {
+        $this->servers_();
+        $this->app('srv-a', ['status' => 'deploying']);
+
+        $this->expectException(MigrationBusyException::class);
+        $this->expectExceptionMessageMatches('/sedang deploying/');
+
+        try {
+            $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+        } finally {
+            $this->assertSame([], $this->sides['srv-a']->calls);
+            $this->assertSame([], $this->sides['srv-b']->calls);
+        }
+    }
+
+    public function testAppInMigrationStageIsRejectedAsBusy(): void
+    {
+        $this->servers_();
+        $this->app('srv-a', ['status' => 'unknown', 'stage' => 'migration']);
+
+        $this->expectException(MigrationBusyException::class);
+        $this->expectExceptionMessageMatches('/stage=migration/');
+
+        $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+    }
+
+    public function testConcurrentMigrationIsRejectedByPerAppLock(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $lock = $this->lock();
+        $handle = $lock->acquire(self::APP_ID);
+        try {
+            $this->expectException(MigrationBusyException::class);
+            $this->expectExceptionMessageMatches('/sedang berjalan di proses lain/');
+            $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+        } finally {
+            $lock->release($handle);
+            $this->assertSame([], $this->sides['srv-a']->calls, 'lock busy: tidak ada efek samping');
+            $this->assertSame([], $this->sides['srv-b']->calls);
+        }
+
+        // Lock sudah bebas ⇒ migrasi berikutnya boleh berjalan.
+        $summary = $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status']);
+    }
+
+    public function testLockSetupFailureIsConfigurationErrorNotBusy(): void
+    {
+        $blocked = $this->tmp . '/bukan-direktori';
+        file_put_contents($blocked, 'x');
+        $lock = new MigrationLock($blocked);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/Tidak bisa menyiapkan direktori lock/');
+
+        $lock->acquire(self::APP_ID);
+    }
+
+    public function testLockOpenFailureIsConfigurationErrorNotBusy(): void
+    {
+        $lock = $this->lock();
+        $path = $lock->lockPath(self::APP_ID);
+        mkdir($path, 0777, true); // berkas lock berupa direktori ⇒ fopen('c') gagal
+
+        try {
+            $lock->acquire(self::APP_ID);
+            $this->fail('lock yang tidak bisa dibuka harus melempar InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('Tidak bisa membuka berkas lock', $e->getMessage());
+        } finally {
+            @rmdir($path);
+        }
+    }
+
+    public function testLockIsReleasedAfterSuccessAndFailure(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+        $lock = $this->lock();
+        $handle = $lock->acquire(self::APP_ID);
+        $lock->release($handle);
+
+        // Kegagalan setelah switch (rollback) juga wajib melepas lock.
+        $this->sides['srv-c']->deployError = new RuntimeException('deploy gagal (uji lock)');
+        $failed = $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-c']);
+        $this->assertSame(MigrationService::STATUS_ERROR, $failed['status']);
+        $this->assertTrue($failed['rolled_back']);
+
+        $handle = $lock->acquire(self::APP_ID);
+        $lock->release($handle);
+        $this->assertTrue(true, 'lock terlepas setelah migrasi sukses maupun gagal');
+    }
+
+    public function testDryRunDoesNotTouchStoreOrSides(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $summary = $this->service()->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+            'dry_run' => true,
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_PLANNED, $summary['status']);
+        $this->assertSame('srv-a', $this->apps->find(self::APP_ID)['server_id']);
+        $this->assertSame([], $this->sides['srv-a']->calls);
+        $this->assertSame([], $this->sides['srv-b']->calls);
+    }
+
+    public function testMigrationIdsAreUniquePerRun(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $first = $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+        $second = $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-c']);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $first['status']);
+        $this->assertSame(MigrationService::STATUS_DONE, $second['status']);
+        $this->assertNotSame($first['migration_id'], $second['migration_id']);
+        $this->assertMatchesRegularExpression('/^[a-f0-9]{16}$/', $first['migration_id']);
+        $this->assertMatchesRegularExpression('/^[a-f0-9]{16}$/', $second['migration_id']);
+        $this->assertNotSame(
+            $this->pullMigrationId($this->sides['srv-b']),
+            $this->pullMigrationId($this->sides['srv-c'])
+        );
+    }
+
+    private function pullMigrationId(RecordingMigrationSide $side): string
+    {
+        foreach ($side->calls as $call) {
+            if ($call[0] === 'pull') {
+                return (string) $call[1];
+            }
+        }
+
+        return '';
+    }
+
+    private function service(?MigrationRepo $repo = null): MigrationService
+    {
+        return new MigrationService(
+            $this->apps,
+            $this->servers,
+            $this->log,
+            $repo ?? $this->repo,
+            null,
+            static fn (array $app): MigrationSide => new RecordingMigrationSide(),
+            function (array $server, array $app): MigrationSide {
+                return $this->sides[(string) $server['id']] ?? new RecordingMigrationSide();
+            }
+        );
+    }
+
+    private function servers_(): void
+    {
+        foreach (['srv-a', 'srv-b', 'srv-c'] as $id) {
+            $this->servers->create([
+                'id' => $id,
+                'name' => $id,
+                'kind' => 'agent',
+                'enabled' => true,
+                'base_url' => 'https://' . $id . '.test:8443',
+                'token' => 'agt_uji_migration_123',
+                'capabilities' => ['deploy', 'migration_push', 'migration_pull'],
+                'agent_version' => '0.1.0',
+                'min_control_plane_version' => '0.1.0',
+            ]);
+        }
+    }
+
+    private function app(string $serverId, array $overrides = []): array
+    {
+        return $this->apps->create(array_merge([
+            'id' => self::APP_ID,
+            'name' => 'demo',
+            'server_id' => $serverId,
+            'source' => 'compose',
+            'compose_files' => ['docker-compose.yml'],
+            'env' => ['APP_ENV' => 'prod'],
+            'status' => 'running',
+            'stage' => null,
+            'containers' => [['name' => 'demo-web-1']],
+            'deploy_history' => [],
+            'host_ports' => [['service' => 'web', 'container' => 80, 'host' => 8080]],
+        ], $overrides));
+    }
+
+    private function lock(): MigrationLock
+    {
+        return new MigrationLock($this->log->dir());
+    }
+
+    private static function removeTree(string $dir): void
+    {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($items as $item) {
+            $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+        }
+        @rmdir($dir);
+    }
+}

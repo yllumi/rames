@@ -84,6 +84,39 @@ services:
       AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
       AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
       AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-}"
+      # Backup STATE dashboard (Fase 1 relokasi) — RESTIC_STATE_REPOSITORY adalah
+      # repo restic TERPISAH dari RESTIC_REPOSITORY (volume app) di atas, JANGAN
+      # disamakan. Password repo state (RESTIC_STATE_PASSWORD_FILE) WAJIB disimpan
+      # di luar server agar restore tetap mungkin saat server hilang.
+      RESTIC_STATE_REPOSITORY: "${RESTIC_STATE_REPOSITORY:-}"
+      RESTIC_STATE_PASSWORD_FILE: "${RESTIC_STATE_PASSWORD_FILE:-}"
+      STATE_BACKUP_ENABLED: "${STATE_BACKUP_ENABLED:-true}"
+      STATE_BACKUP_DIR: "${STATE_BACKUP_DIR:-}"
+      STATE_BACKUP_KEEP_DAILY: "${STATE_BACKUP_KEEP_DAILY:-7}"
+      STATE_BACKUP_KEEP_WEEKLY: "${STATE_BACKUP_KEEP_WEEKLY:-4}"
+      STATE_BACKUP_KEEP_MONTHLY: "${STATE_BACKUP_KEEP_MONTHLY:-3}"
+      STATE_BACKUP_TIMEOUT: "${STATE_BACKUP_TIMEOUT:-1800}"
+      # Hanya mengatur `.env` dashboard (etc/dashboard.env); env app
+      # (data/env/**) selalu ikut snapshot karena metadata app mewajibkannya.
+      STATE_BACKUP_INCLUDE_DOTENV: "${STATE_BACKUP_INCLUDE_DOTENV:-true}"
+      STATE_BACKUP_INCLUDE_LETSENCRYPT: "${STATE_BACKUP_INCLUDE_LETSENCRYPT:-true}"
+      STATE_BACKUP_INCLUDE_APPS: "${STATE_BACKUP_INCLUDE_APPS:-false}"
+      # Repo restic MIGRASI app antar-server (Fase 4 relokasi). Ini repo
+      # KETIGA yang TERPISAH — jangan disamakan dengan RESTIC_REPOSITORY (volume
+      # app per-server) maupun RESTIC_STATE_REPOSITORY (state dashboard); beda
+      # repo = beda passphrase, dan hanya dipakai saat memindahkan app beserta
+      # datanya dari satu server ke server lain. Kosong = fitur migrasi
+      # nonaktif. Password repo migrasi (RESTIC_MIGRATION_PASSWORD_FILE, kosong =
+      # database/restic/migration-password) WAJIB disimpan di luar server
+      # (password manager) — passphrase harus SAMA / dapat diakses setiap server
+      # yang ikut migrasi (dashboard + agent sumber/target). MIGRATION_IMAGE
+      # kosong = pakai image volume backup/dashboard.
+      RESTIC_MIGRATION_REPOSITORY: "${RESTIC_MIGRATION_REPOSITORY:-}"
+      RESTIC_MIGRATION_PASSWORD_FILE: "${RESTIC_MIGRATION_PASSWORD_FILE:-}"
+      MIGRATION_TIMEOUT: "${MIGRATION_TIMEOUT:-3600}"
+      MIGRATION_IMAGE: "${MIGRATION_IMAGE:-}"
+      # Path sertifikat Let's Encrypt di dalam container (dibaca snapshot state).
+      LETSENCRYPT_PATH: "${LETSENCRYPT_PATH:-/etc/letsencrypt}"
       # Mode "Folder project" (/apps/create): allowlist root folder project yang
       # boleh dideploy in-place. Kosong ⇒ tab tidak tampil. Root WAJIB di-mount
       # path-identik (lihat volumes) — path yang tidak terlihat container

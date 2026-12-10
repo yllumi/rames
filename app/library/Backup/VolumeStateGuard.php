@@ -137,6 +137,39 @@ class VolumeStateGuard
     }
 
     /**
+     * Tolak bila masih ada container `running` di sebuah project compose.
+     *
+     * Dipakai operasi tingkat project yang tidak memakai volume (mis. migrasi
+     * berkas direktori app): `assertStopped()` hanya memeriksa container yang
+     * me-mount volume tertentu, sedangkan project tanpa volume tetap bisa
+     * berjalan dan menulis berkas.
+     *
+     * @throws RuntimeException pesan menyebut project + container yang harus dihentikan
+     */
+    public function assertProjectStopped(string $project): void
+    {
+        self::assertProjectName($project);
+
+        $names = [];
+        foreach ($this->docker->listContainersForProject($project) as $container) {
+            if (strtolower((string) ($container['State'] ?? '')) !== 'running') {
+                continue;
+            }
+            $name = self::firstName($container['Names'] ?? []);
+            $names[] = $name !== '' ? $name : (string) ($container['Id'] ?? '');
+        }
+
+        if ($names === []) {
+            return;
+        }
+
+        throw new RuntimeException(
+            "Migrasi project \"{$project}\" ditolak: masih ada container berjalan ({$names[0]}"
+            . (count($names) > 1 ? ', …' : '') . '). Hentikan app lebih dulu (tidak ada jalur paksa).'
+        );
+    }
+
+    /**
      * Hentikan seluruh container project (`docker compose stop`, tanpa `-v`).
      *
      * App impor: **tidak** memanggil compose (tidak ada direktori artefak lokal —

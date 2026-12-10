@@ -367,6 +367,22 @@ SSL_WEBROOT=/srv/rames-agent/webroot
   pertama** — nilai operator tidak hilang, hanya berpindah ke wilayah operator,
   dan **komentar header installer versi lama dibuang** (pencocokan persis per baris
   — komentar operator yang mirip secara kebetulan tetap dipertahankan).
+- **Migrasi app antar-server (Fase 4a)** — agent yang menjadi **sumber** atau
+  **target** migrasi butuh repo restic ketiga, terpisah dari
+  `RESTIC_REPOSITORY` (volume app per-server) dan `RESTIC_STATE_REPOSITORY`
+  (state dashboard). Tambahkan kunci-kunci berikut **di wilayah operator**
+  (`# rames-installer:preserved` ke bawah) `secrets/agent.env` agar aman
+  terhadap rerun `agent/install.sh`:
+  `RESTIC_MIGRATION_REPOSITORY` + `RESTIC_MIGRATION_PASSWORD_FILE` (path berkas
+  password 0600 yang **tidak** masuk repo), plus `MIGRATION_TIMEOUT` /
+  `MIGRATION_IMAGE` bila perlu. Passphrase repo migrasi **wajib sama / dapat
+  diakses oleh setiap server** yang ikut migrasi (dashboard + agent sumber &
+  target) dan disimpan di luar server; **jangan** menaruhnya di payload job/log.
+  Env hanya berlaku **setelah container agent di-recreate**
+  (`./agent/install.sh`, bukan `restart`) karena `env_file` dibaca saat create.
+  Setelah recreate, jalankan **Test connection** dari dashboard (capability
+  `migration_push`/`migration_pull` dibaca dari registry). Runbook lengkap:
+  [DETAILS.md § Memindahkan app antar-server](../DETAILS.md#memindahkan-app-antar-server-beserta-data).
 - **Jangan menyunting `secrets/agent.env` dengan editor Windows (Notepad/WordPad).**
   Berkas ber-CRLF membuat `sed` membaca `\r` sebagai bagian nilai (dulu rerun
   **gagal** dengan pesan menyesatkan). Installer kini menormalkan ke LF + hanya
