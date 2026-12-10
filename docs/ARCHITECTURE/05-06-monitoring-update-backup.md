@@ -310,3 +310,46 @@ flowchart TD
 > **GOTCHA — `STATE_BACKUP_DIR` kustom mengubah bentuk path bundle.** `restic restore` mempertahankan path absolut snapshot di bawah target, sehingga `manifest.json` bisa berada di `…/<state_backup_dir relatif>/staging/<timestamp>/` — bukan hanya `runtime/state-backup/...`. `StateRestore::locateBundleRoot()` memilih dengan urutan: (1) `manifest.json` di root target; (2) kandidat yang cocok **turunan `state_backup_dir`** (tepat satu ⇒ dipakai, >1 ⇒ `Bundle hasil restore ambigu`); (3) fallback **pola umum** `*/staging/<14 digit>(-hex)?/manifest.json` (tepat satu ⇒ dipakai, >1 ⇒ ambigu); (4) selain itu ⇒ error. Kandidat di luar pola tidak pernah dipilih; **batas disengaja**: decoy tunggal di path umum tetap diterima bila tidak ada kandidat turunan (snapshot tidak memberi info pembeda).
 
 > **DILARANG — menganggap restore = migrasi server.** `restore` hanya memulihkan state di server tempat ia berjalan; ia tidak memindahkan container/volume app, tidak men-deploy ulang, dan tidak menerbitkan sertifikat. Pendaftaran server lama sebagai agent + **claim** app-nya adalah langkah terpisah yang **sudah tersedia** lewat CLI (§5.47, SPECS §8m.14) — dan claim pun **tidak** memindahkan data: container lama tetap berjalan di server lama. Pemindahan app beserta data adalah operasi lain lagi (`php cli/relocate.php migrate`, §5.48/SPECS §8m.15) yang memakai repo migrasi ketiga, bukan `restore`.
+
+## 5.15c Reconcile Status App Pasca-Restore (relokasi)
+
+`StateRestore` (§5.15b) sengaja mengosongkan state turunan app (`status=unknown`, `stage=restored`, `containers=[]`, `host_ports` dihapus, SSL dibersihkan) karena dashboard di host baru tidak bisa membuktikan apa pun. Tanpa job deploy/stop/start, `/apps` akan menampilkan seluruh app **Unknown** dan kolom **Domain** kosong (`AppPorts::hasHostPort()` membaca `containers[].ports`). `relocate reconcile` menutup celah itu **tanpa** efek samping ke container. Kebutuhan: SPECS §8m.16; runbook: [DETAILS.md](../../DETAILS.md#restore-dashboard-ke-server-baru-relokasi).
+
+```mermaid
+flowchart TD
+    C["php cli/relocate.php reconcile<br/>--server=id|local · --app=id · --all · --dry-run"] --> S{"sasaran sah?"}
+    S -->|"tanpa sasaran / server tak dikenal"| E2["exit 2 · tanpa efek samping"]
+    S -->|ya| B{"app status=deploying<br/>atau stage=migration?"}
+    B -->|ya| SK["skipped reason=busy<br/>tidak dibaca, tidak ditulis"]
+    B -->|tidak| K{"server kind"}
+    K -->|agent| A1["AgentDeployer::appState<br/>GET /apps/{id} (tanpa job)"]
+    A1 -->|404| A2["status=unknown · stage=unreconciled<br/>containers=[] · warning claim/adopt"]
+    A1 -->|galat| A3["app TIDAK diubah · failed<br/>app lain lanjut"]
+    A1 -->|dokumen ada| A4["salin EXECUTION + SSL saja<br/>metadata tidak disentuh"]
+    K -->|local| L1["LocalDeployer::getContainers<br/>Engine read-only"]
+    L1 --> L2["status=running|stopped<br/>stage/message/error dibersihkan · SSL utuh"]
+    A4 --> H["host_ports dari containers[].ports<br/>HANYA bila kosong"]
+    L2 --> H
+    H --> W["tulis hanya field yang berbeda<br/>dry-run: nol tulis"]
+    W --> OK["exit 0 (failed kosong) / 1 (ada failed)"]
+```
+
+**Invarian.** Read-only terhadap container: tanpa job tulis, tanpa `compose`, tanpa start/stop/remove. Agent hanya dibaca `GET /apps/{id}`; pemilihan deployer tetap satu pintu `DeployerFactory::createFor()`. Idempoten: field yang nilainya sama tidak ditulis (`updated_at` utuh), `--dry-run` **nol tulis** (tetapi tetap melaporkan `skipped`).
+
+| Hal | Aturan |
+|---|---|
+| Disalin dari agent | `AgentAppProjection::EXECUTION` (`status/stage/message/error/containers/deploy_history/ssl_status`) + `ClaimService::SSL_FIELDS` |
+| **Tidak** disalin | metadata control plane: `name`, `server_id`, `env`, `ssh_key`, `subdomain`, `custom_domain`, `custom_domains`, `owner_id` |
+| Proyeksi hilang (404) | `status=unknown`, `stage=unreconciled`, `message` "jalankan claim/adopt", `containers=[]`, **warning** (bukan `failed`; `deploy_history`/SSL lama dibiarkan) |
+| Agent tak terjangkau/galat | app **tidak diubah** + `failed` (pesan disanitasi per server); app berikutnya tetap diproses |
+| Server lokal | `containers` dari Engine; `running` bila ada container `running`, selain itu `stopped`; `stage/message=''`, `error=null`; **SSL tidak disentuh** |
+| `host_ports` | diisi dari `containers[].ports` (dedupe dual-stack, urutan host→container→service) **hanya bila kosong** — rencana port eksisting tidak pernah ditimpa |
+| Guard sibuk | `status=deploying` / `stage=migration` ⇒ `skipped[{app,name,reason:'busy'}]` + warning; **bukan** `failed` |
+
+**Exit code.** **0** sukses (termasuk `--dry-run`, `--all` tanpa app); **1** ada `failed` (app lain tetap diproses); **2** tanpa sasaran atau `--server` tak dikenal/`kind` tak dikenal (fail-fast dari CLI sebelum satu app dibaca).
+
+> **GOTCHA — `reconcile` bukan claim/deploy.** Proyeksi app yang tidak ada di agent **tidak** dibuat oleh reconcile; `host_ports` juga tetap kosong karena `containers` kosong. Job app-scoped (mis. simpan domain pada app yang sudah punya host port, atau **Deploy Ulang**) mem-`upsert` proyeksi lewat `AgentJobController`; setelah itu `reconcile` lagi menyalin state sebenarnya. App yang memang belum pernah ada di agent harus lewat `claim`/`adopt` (§5.47). App lokal yang sebenarnya berjalan di server lain tampil `stopped` sampai di-claim.
+
+> **WAJIB — jangan "menyegarkan" app sibuk.** Guard `deploying`/`stage=migration` ada agar penanda sibuk tidak terhapus (deploy/migrasi kedua bisa lolos). Jalankan reconcile setelah pekerjaan selesai, bukan saat berjalan.
+
+**Pengujian**: `tests/ReconcileServiceTest.php` (salin hanya EXECUTION+SSL & metadata utuh, `host_ports` hanya-bila-kosong + dedupe, 404 ⇒ `unreconciled` + warning, galat agent ⇒ `failed` tanpa mengubah app, lokal running/stopped/Engine gagal, dry-run nol tulis, filter sasaran, guard busy termasuk `--dry-run`, idempoten, exit code CLI 0/1/2).

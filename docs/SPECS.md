@@ -773,7 +773,7 @@ UI kelola/hapus pin host dan **rotasi kunci provisioning bersama** (ganti pasang
 
 ## 8m. Relokasi Dashboard & Backup State
 
-Tujuan **relokasi**: menyimpan salinan **state dashboard** (basis data SQLite, env app, deploy key, domain parkir, branding, `.env`, sertifikat) ke **repo restic terpisah** di object storage, sehingga state tetap dapat dipulihkan bila server dashboard hilang — tanpa bergantung pada volume app (§8h) atau snapshot DB lokal (§8i); lalu **memulihkannya** ke server dashboard baru. Alur teknis: `ARCHITECTURE/05-06-monitoring-update-backup.md` §5.15a (backup) & §5.15b (restore); runbook: `../DETAILS.md#backup-state-dashboard-ke-s3-relokasi` dan `../DETAILS.md#restore-dashboard-ke-server-baru-relokasi`.
+Tujuan **relokasi**: menyimpan salinan **state dashboard** (basis data SQLite, env app, deploy key, domain parkir, branding, `.env`, sertifikat) ke **repo restic terpisah** di object storage, sehingga state tetap dapat dipulihkan bila server dashboard hilang — tanpa bergantung pada volume app (§8h) atau snapshot DB lokal (§8i); lalu **memulihkannya** ke server dashboard baru. Alur teknis: `ARCHITECTURE/05-06-monitoring-update-backup.md` §5.15a (backup), §5.15b (restore) & §5.15c (reconcile status pasca-restore); runbook: `../DETAILS.md#backup-state-dashboard-ke-s3-relokasi` dan `../DETAILS.md#restore-dashboard-ke-server-baru-relokasi`.
 
 ### 8m.1 Ruang lingkup & non-goals
 
@@ -781,7 +781,8 @@ Tujuan **relokasi**: menyimpan salinan **state dashboard** (basis data SQLite, e
 - **Fase 2 — restore (sudah ada)**: `cli/relocate.php restore` di server tujuan, dijalankan **manual saat container dashboard berhenti** — preflight fail-fast, verifikasi manifest/sha256/`integrity_check`, safety snapshot DB, urutan apply (DB diganti paling akhir), re-identitas server `local`, reset state app. Rincian §8m.13.
 - **Fase 3 — server lama sebagai agent + claim app (sudah ada)**: server lama (A) didaftarkan sebagai server `kind=agent` (Add Server → Test connection), `cli/relocate.php inventory` membaca project compose yang masih berjalan di sana (read-only), lalu `cli/relocate.php claim --server=<id>` memindahkan **record** app lokal ke server itu tanpa men-deploy ulang (op agent `adopt`). Container/volume app **tidak** dipindahkan. Ringkas: §8m.14; perilaku mengikat: §7.14; runbook: `../DETAILS.md#jadikan-server-lama-a-agent-lalu-claim-app-nya`.
 - **Fase 4a — migrasi satu app beserta data (sudah ada, CLI)**: `php cli/relocate.php migrate --app=<id> --to=<server_id|local>` memindahkan **satu** app managed (`origin` bukan `folder`/`imported`) + volume project + berkas bind di dalam direktori app antar-server, lewat **repo restic migrasi ketiga** (`RESTIC_MIGRATION_REPOSITORY`) yang terpisah dari repo volume app (§8h) dan repo state dashboard (§8m). Alur, rollback, lock, tag, dan batasannya ada di **§8m.15**; alur teknis: `ARCHITECTURE/05-09-multiserver-operasional.md` §5.48; runbook: `../DETAILS.md#memindahkan-app-antar-server-beserta-data`.
-- **Belum ada — DILARANG didokumentasikan/dijanjikan sebagai tersedia**: **finalize/penghapusan sumber otomatis** setelah migrasi sukses (teardown sumber tetap manual), **UI migrasi**, migrasi app `origin=folder`/`origin=imported`, verifikasi restore otomatis, dan UI relokasi (claim & inventory masih CLI-only). Restore **tidak** menulis/mengaktifkan vhost Nginx dan **tidak** men-deploy ulang app — itu langkah manual lanjutan (§8m.13).
+- **Penyegaran status pasca-restore (sudah ada, CLI)**: `php cli/relocate.php reconcile` menyegarkan **state turunan** app (`status`, `containers`, `host_ports` bila kosong, state SSL) dari server pemiliknya — server agent lewat `GET /apps/{id}` **tanpa job**, server lokal lewat Docker Engine (`listContainersForProject`). Read-only terhadap container: tanpa job tulis, tanpa `compose`, tanpa start/stop/remove. Ini **bukan** pengganti `claim`/`migrate` dan bukan verifikasi end-to-end. Rincian: **§8m.16**; alur teknis: `ARCHITECTURE/05-06-monitoring-update-backup.md` §5.15c.
+- **Belum ada — DILARANG didokumentasikan/dijanjikan sebagai tersedia**: **finalize/penghapusan sumber otomatis** setelah migrasi sukses (teardown sumber tetap manual), **UI migrasi**, migrasi app `origin=folder`/`origin=imported`, dan UI relokasi (claim, inventory, reconcile masih CLI-only). Restore **tidak** menulis/mengaktifkan vhost Nginx dan **tidak** men-deploy ulang app — itu langkah manual lanjutan (§8m.13). **Verifikasi restore end-to-end** (deploy ulang, vhost, SSL) juga tetap manual; yang otomatis hanyalah **penyegaran status app** lewat `reconcile` (§8m.16).
 - Backup state **bukan** pengganti backup volume app (§8h): volume app (named volume per app) tetap tanggung jawab §8h; backup state hanya menyalin state **dashboard** di server tempat CLI berjalan dan **tidak fan-out** ke server agent.
 
 ### 8m.2 Repo terpisah & aturan passphrase
@@ -825,9 +826,10 @@ php cli/relocate.php backup [--with-apps] [--no-dotenv] [--no-letsencrypt] [--dr
 php cli/relocate.php init
 php cli/relocate.php inspect [--snapshot=<id|latest>]
 php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencrypt] [--dotenv=none|merge] [--dry-run]
+php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
 ```
 
-`backup`/`init`/`inspect` dijalankan di dalam container dashboard yang hidup, mis. `docker exec rames-webman php cli/relocate.php backup`. **`restore` sebaliknya**: dijalankan di server **tujuan** saat container dashboard **berhenti** (§8m.13).
+`backup`/`init`/`inspect`/`reconcile` dijalankan di dalam container dashboard yang hidup, mis. `docker exec rames-webman php cli/relocate.php backup`. **`restore` sebaliknya**: dijalankan di server **tujuan** saat container dashboard **berhenti** (§8m.13).
 
 | Kondisi | Exit | Perilaku |
 |---|---|---|
@@ -839,6 +841,7 @@ php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencryp
 
 - Exit code `restore` punya pemetaan sendiri (semua **preflight** = **2**, kegagalan saat menerapkan = **1**, `--dry-run` sukses = **0**) — tabelnya di §8m.13. Pesan preflight memakai prefiks `Konfigurasi tidak valid: …` walau sebabnya bukan kesalahan konfigurasi (mis. worker masih hidup) — itu perilaku CLI saat ini, bukan penanda jenis galat.
 - Exit code **`migrate`** juga punya pemetaan sendiri (**0** sukses/`--dry-run`; **1** lock dipegang/kegagalan nyata; **2** konfigurasi kurang/tidak sah) — rinciannya di §8m.15. Jangan menyamakan "Migrasi ditolak" (sibuk, exit 1) dengan konfigurasi salah (exit 2).
+- Exit code **`reconcile`**: **0** sukses (termasuk `--dry-run`), **1** bila ringkasan memuat `failed` (app lain tetap diproses), **2** tanpa sasaran (`--server`/`--app`/`--all`) atau server tak dikenal — rincian §8m.16.
 
 - `init` idempoten (`restic cat config` sukses ⇒ no-op) dan mencetak repo + jumlah snapshot. `init`/`inspect` yang lolos pemeriksaan "terkonfigurasi" tetapi menemukan berkas passphrase tidak ada/tak terbaca berhenti sebagai kegagalan nyata (exit **1**, pesan menyebut `RESTIC_STATE_PASSWORD_FILE`).
 - `inspect` tanpa `--snapshot` mendaftar snapshot (id pendek, waktu, host, tag); dengan `--snapshot=<id|latest>` mencetak ringkasan manifest + daftar berkas (≤20 baris pertama).
@@ -888,7 +891,8 @@ Symlink **relatif** yang targetnya tetap di dalam root yang disalin dibuat ulang
 
 ### 8m.11 Keterbatasan yang disengaja
 
-- **Migrasi fase 4a sudah ada sebagai CLI** (§8m.15), tetapi **finalize/UI belum**: penghapusan sumber otomatis, UI migrasi, dan migrasi app `origin=folder`/`origin=imported` tidak tersedia. **Claim** (§8m.14) tetap hanya mendaftarkan app yang **sudah berjalan** ke record server agent — tanpa memindahkan container/volume/artefak. `inspect` hanya membaca, `restore` (§8m.13) hanya memulihkan state di server tempat ia dijalankan.
+- **Migrasi fase 4a sudah ada sebagai CLI** (§8m.15), tetapi **finalize/UI belum**: penghapusan sumber otomatis, UI migrasi, dan migrasi app `origin=folder`/`origin=imported` tidak tersedia. **Claim** (§8m.14) tetap hanya mendaftarkan app yang **sudah berjalan** ke record server agent — tanpa memindahkan container/volume/artefak. `inspect` hanya membaca, `restore` (§8m.13) hanya memulihkan state di server tempat ia dijalankan, dan `reconcile` (§8m.16) hanya **membaca state** server pemilik app.
+- **`reconcile` bukan pengganti claim/migrate dan bukan verifikasi end-to-end.** Ia tidak menulis vhost Nginx, tidak men-deploy ulang, dan tidak mengubah metadata control plane (nama, `server_id`, env, SSH key, subdomain, custom domain, owner). App lokal yang sebenarnya berjalan di server lain (belum di-claim) akan tampil `stopped` setelah reconcile karena Engine dashboard tidak menemukan container project app itu; app agent tanpa proyeksi (404) menjadi `status=unknown`, `stage=unreconciled`.
 - `restore` **tidak** menulis/mengaktifkan vhost Nginx dan **tidak** men-deploy ulang app: host port & container belum ada di server baru, jadi vhost dibuat saat deploy ulang (WAJIB manual, §8m.13).
 - `apps/` hanya ikut bila diminta saat **backup** (`--with-apps`/`STATE_BACKUP_INCLUDE_APPS=true`) dan `.git/` di dalamnya dikecualikan — volume/data app tetap di §8h.
 - State yang disalin adalah state **dashboard lokal**; app di server agent tidak termasuk (backup volume agent tetap §8h.12).
@@ -1017,12 +1021,13 @@ Kandidat di luar kedua pola **tidak pernah** dipilih. Batas yang disengaja: `man
 - `--dry-run` **tidak** menulis status. Penulisan status bersifat **best-effort/telemetri, bukan bagian transaksi**: bila direktori status tidak writable, restore **tetap berjalan** dan kegagalan itu hanya berarti **tidak ada jejak** status (tidak membatalkan/menggagalkan restore).
 - Hanya **satu** status terakhir yang disimpan: status `error` **menimpa** status sukses sebelumnya (tidak ada riwayat `last_success` terpisah).
 
-**Langkah lanjutan setelah restore (manual, belum otomatis)**
+**Langkah lanjutan setelah restore (manual, kecuali penyegaran status)**
 
 1. `docker compose start webman` (reload Nginx terjadi saat container start), lalu login memakai user dari DB bundle.
-2. **Deploy ulang** tiap app lokal agar container/host port dialokasikan dan vhost Nginx ditulis.
-3. SSL: terbitkan ulang (HTTP-01 setelah DNS mengarah ke server baru) atau pakai sertifikat yang ikut di bundle (`etc/letsencrypt/**`).
-4. Daftarkan server lama (A) sebagai **agent** di registry lalu **claim** app-nya — **sudah ada** (fase 3, §8m.14); container lama tetap berjalan di server A dan **tidak** dipindahkan. Pemindahan app beserta data tersedia terpisah sebagai **fase 4a** (`php cli/relocate.php migrate`, §8m.15) untuk app managed; finalize/UI belum ada.
+2. **Segarkan status app** — sekarang **otomatis tersedia** lewat CLI (§8m.16): `php cli/relocate.php reconcile --server=local --dry-run` lalu tanpa `--dry-run`; untuk app agent pakai `--server=<idAgent>`. Status/Domain di `/apps` terisi lagi **tanpa** job deploy/stop/start. App agent yang proyeksinya hilang tetap `unknown`/`unreconciled` (warning, bukan gagal) sampai di-claim/di-deploy.
+3. **Deploy ulang** tiap app lokal agar container/host port dialokasikan dan vhost Nginx ditulis.
+4. SSL: terbitkan ulang (HTTP-01 setelah DNS mengarah ke server baru) atau pakai sertifikat yang ikut di bundle (`etc/letsencrypt/**`).
+5. Daftarkan server lama (A) sebagai **agent** di registry lalu **claim** app-nya — **sudah ada** (fase 3, §8m.14); container lama tetap berjalan di server A dan **tidak** dipindahkan. Pemindahan app beserta data tersedia terpisah sebagai **fase 4a** (`php cli/relocate.php migrate`, §8m.15) untuk app managed; finalize/UI belum ada.
 
 **Kriteria uji (§8m.13)**
 
@@ -1101,6 +1106,62 @@ php cli/relocate.php migrate --app=<id> --to=<server_id|local> \
 **Kriteria uji (§8m.15)**
 
 `tests/MigrationServiceTest.php` (alur sukses stop→push→switch→deploy→pull→state; `--no-data`; rollback sebelum switch dan setelah switch + `server_id`/state/`host_ports` pulih; `--keep-target-on-failure`; folder/imported & server sama ditolak tanpa efek samping; repo belum dikonfigurasi & target tanpa capability ditolak; app `deploying`/`stage=migration` sibuk; lock konkuren, kegagalan setup/open lock = `InvalidArgumentException` bukan busy, lock dilepas saat sukses/gagal; dry-run tanpa lock/tulis; id unik), `tests/MigrationResticArgvTest.php` (push volume `:ro` + tag lengkap tanpa secret argv, tolak project berjalan sebelum restic, pull volume `--delete --include /data` hanya ke volume yang sudah ada, rencana berkas menolak bind luar/variabel tak dikenal, push berkas hanya path dalam + exclude `.git`, pull berkas tanpa `--delete` dan target `/` menghasilkan path app-relatif, tag unik & bentuk id divalidasi), `tests/MigrationAgentJobTest.php` (job push/pull diterima tanpa materialisasi artefak, `migration_id` salah/hilang ⇒ 400 tanpa job/spawn, `include_files` non-boolean ⇒ 400), `tests/MigrationEnvWiringTest.php` (empat key compose/.env.example, repo migrasi tidak dialiaskan ke repo volume/state, passphrase tidak dicontohkan bernilai, agent README menyebut wilayah operator + recreate).
+
+### 8m.16 Reconcile status app (pasca-restore)
+
+`StateRestore::resetApps()` (§8m.13) sengaja mengosongkan state turunan seluruh app (`status=unknown`, `containers=[]`, `host_ports` dihapus, status SSL dibersihkan) karena dashboard baru tidak bisa membuktikan apa pun tentang host baru. Akibatnya `/apps` menampilkan semua app **Unknown** — termasuk kolom **Domain**, yang dibaca `AppPorts::hasHostPort()` dari `containers[].ports` — sampai ada job deploy/stop/start yang memicu penarikan state. `reconcile` menutup celah itu dengan pembacaan **read-only**: kelas `app\library\Relocate\ReconcileService`, CLI `cli/relocate.php reconcile`, alur teknis `ARCHITECTURE/05-06-monitoring-update-backup.md` §5.15c, runbook `../DETAILS.md#restore-dashboard-ke-server-baru-relokasi`.
+
+**CLI**
+
+```bash
+php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
+```
+
+**WAJIB salah satu sasaran**: `--server` (id server agent atau `local`), `--app`, atau `--all`. Kombinasi `--server` + `--app` hanya sah bila app memang milik server itu (selain itu `failed` tanpa efek samping). `--dry-run` menghitung rencana (termasuk `skipped`) tanpa menulis apa pun — **nol tulis**, `updated_at` tidak berubah.
+
+| Kondisi | Exit | Perilaku |
+|---|---|---|
+| Sukses, termasuk `--dry-run` dan `--all` tanpa app | **0** | Ringkasan dicetak (`sasaran`, `reconciled`, `unchanged`, `skipped`, baris per app) |
+| Ada app `failed` | **1** | App lain tetap diproses; baris `failed:` ke stderr |
+| Tanpa sasaran, atau `--server` tak dikenal / `kind` tak dikenal | **2** | Fail-fast **sebelum** satu app dibaca/ditulis (CLI memetakan `InvalidArgumentException`) |
+| Opsi tidak dikenal | **1** | Usage ke stderr (aturan umum CLI, §8m.5) |
+
+**Invarian read-only.** Tanpa job/HTTP tulis, tanpa `docker compose`, tanpa start/stop/remove container. Agent hanya dibaca lewat `GET /apps/{id}` (tanpa job, `AgentDeployer::appState()` → `AgentJobRunner::pullApp()`); server lokal hanya lewat Engine (`LocalDeployer::getContainers()` → `listContainersForProject()`). Pemilihan deployer tetap satu pintu `DeployerFactory::createFor()`.
+
+**Jalur server agent** — salin **hanya state** dari proyeksi:
+
+| Disalin (`AgentAppProjection::EXECUTION` + `ClaimService::SSL_FIELDS`) | **Tidak pernah** disalin (metadata control plane) |
+|---|---|
+| `status`, `stage`, `message`, `error`, `containers`, `deploy_history`, `ssl_status`, `ssl_stage`, `ssl_message`, `ssl_error`, `ssl_expires_at`, `custom_ssl_*` (bila ada di dokumen agent) | `name`, `server_id`, `env`, `ssh_key`, `subdomain`, `custom_domain`, `custom_domains`, `owner_id`, `origin`, `host_ports` (kecuali kosong — lihat di bawah) |
+
+- **Proyeksi tidak ada** (agent menjawab 404 ⇒ `appState()` = `[]`, atau app belum pernah di-claim): app ditandai `status='unknown'`, `stage='unreconciled'`, `message` = "Proyeksi app tidak ditemukan di server agent — jalankan claim/adopt.", `error=null`, `containers=[]`; dicatat di `warnings[]`. Field lain (`deploy_history`, state SSL) **dibiarkan** apa adanya. Ini **warning, bukan `failed`** — app tetap sah di control plane (bisa saja memang belum diproyeksikan), dan exit tetap **0**.
+- **Agent tak terjangkau / galat lain** (5xx, timeout, konfigurasi server cacat): app **tidak diubah sama sekali** dan masuk `failed` (pesan disanitasi `AgentError::sanitizeForServer()`); app berikutnya tetap diproses — satu server mati tidak menggagalkan seluruh run.
+
+**Jalur server lokal** — baca container project app dari Engine: `containers` = hasil `getContainers($name)`; `status='running'` bila ada container berstatus `running`, selain itu `stopped` (termasuk project tanpa container); `stage=''`, `message=''`, `error=null`. **State SSL lokal tidak diubah** — status sertifikat tidak dapat diverifikasi tanpa membaca config Nginx/cert, dan menebaknya lebih buruk daripada membiarkannya. App tanpa nama ⇒ `failed` (nama project tidak bisa ditentukan).
+
+**`host_ports` hanya bila kosong.** Di kedua jalur, `host_ports` (bentuk kanonik `{service,container,host}` + `protocol` untuk non-tcp) diisi dari `containers[].ports` **hanya bila field itu tidak ada/kosong**; duplikat dual-stack (IPv4 + IPv6 untuk pasangan port sama) dibuang dan urutan hasil deterministik (host → container → service). Rencana port yang sudah ada (hasil edit user/claim sebelumnya) **tidak pernah ditimpa** — `reconcile` bukan jalur perubahan port.
+
+**Guard app sibuk (WAJIB).** App `status=deploying` atau `stage=migration` **dilewati sepenuhnya** — tidak dibaca dari server, tidak ditulis — dan dicatat di `skipped[{app,name,reason:'busy'}]` + `warnings[]`; **bukan** `failed` (exit tetap 0). Alasannya: menulis `status`/`stage`/`message` dari observasi container pada app yang sedang sibuk akan **menghapus penanda sibuk** sehingga deploy/migrasi kedua bisa lolos. `--dry-run` juga melaporkan `skipped`. Predikat sibuk sama dengan guard `MigrationService` (§8m.15).
+
+**Ringkasan.** `{reconciled:int, unchanged:int, skipped[{app,name,reason}], failed[{app,name,error}], warnings[string], dry_run:bool, results[{app,name,server_id,status,changed,warning,skipped?,reason?}]}`. `reconciled` = app yang (akan) ditulis, `unchanged` = state sudah sama (idempoten: field yang nilainya sama tidak ditulis sehingga `updated_at` tidak tersentuh), `skipped` = app sibuk, `failed` = app yang tidak bisa dibaca/ditulis.
+
+**Efek UI.** Kolom **Status** dan **Domain** di `/apps` kembali terisi karena `app/view/app/index.php` memakai `AppPorts::hasHostPort()` yang membaca `containers[].ports`; app tanpa port publish tetap "tanpa domain". Detail app menampilkan alert `alert-info` berisi `message` (untuk `stage=unreconciled` judulnya **Status belum diketahui**). **Subdomain/`custom_domain` tidak berubah** — reconcile tidak menyentuh metadata maupun vhost Nginx.
+
+**Kapan dipakai — dan kapan bukan.**
+
+| Pakai `reconcile` | Jangan pakai `reconcile` |
+|---|---|
+| Setelah `restore` (§8m.13): semua app `unknown`/`restored` | Sebagai pengganti **claim** app di server lama (§8m.14) — app lokal yang sebenarnya berjalan di server lain akan tampil `stopped` sampai di-claim |
+| Setelah **agent di-reinstall** (store agent kosong ⇒ semua proyeksi hilang) | Sebagai pengganti **migrate** app beserta data (§8m.15) |
+| Saat status dashboard **basi** (container diubah di luar dashboard, server sempat mati) | Untuk menerbitkan SSL, menulis vhost, atau men-deploy ulang app |
+
+> **GOTCHA — `reconcile` tidak memproyeksikan app ke agent.** Bila agent menjawab 404, yang ditulis hanya penanda `unreconciled` + `host_ports` **tetap kosong** (tidak ada `containers`). Memicu job app-scoped (mis. simpan domain/subdomain — hanya bila app sudah punya host port — atau **Deploy Ulang**) membuat `AgentJobController` mem-`upsert` proyeksi app di agent; setelah itu `reconcile` lagi akan menyalin state sebenarnya. Untuk app yang belum pernah ada di agent, jalur yang benar tetap **claim/adopt** (§8m.14).
+
+> **DILARANG** menjalankan `reconcile` pada app `deploying`/`stage=migration` dengan harapan "menyegarkan sementara" — guard busy sengaja melewatinya; jalankan setelah pekerjaan selesai.
+
+**Kriteria uji (§8m.16)**
+
+`tests/ReconcileServiceTest.php`: agent menyalin hanya EXECUTION + state SSL sambil mempertahankan metadata control plane dan mengisi `host_ports` (dedupe duplikat) hanya bila kosong; proyeksi 404 ⇒ `unknown`/`unreconciled` + warning tanpa `failed` dan tanpa mengosongkan `deploy_history`/SSL; galat agent menandai satu app `failed` (pesan tersanitasi) sementara app lain lanjut; `host_ports` eksisting tidak ditimpa dan container tanpa port publish membuat domain tersembunyi; lokal `running`/`stopped` (project kosong) + `host_ports`; Engine gagal ⇒ `failed`, app tidak berubah; subdomain/`custom_domain`/`host_ports` lama dipertahankan; `--dry-run` menghitung rencana tanpa menulis; filter `--server`/`--app`/`--all` (filter server lokal tidak menghubungi agent, sasaran tidak cocok ⇒ `failed` tanpa HTTP); app/server tak dikenal; guard busy (deploying & `stage=migration`) dilewati termasuk pada `--dry-run`, penanda sibuk utuh, app lain tetap direkonsiliasi; idempoten (run kedua `unchanged`); CLI: usage menyebut `reconcile`, tanpa sasaran/server tak dikenal ⇒ exit 2, `--all` tanpa app ⇒ 0, `--app` tak dikenal ⇒ 1.
 
 ## 9. Environment Variables (`.env`)
 
