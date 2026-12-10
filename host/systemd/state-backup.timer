@@ -1,0 +1,16 @@
+# Rames — Timer backup STATE dashboard harian (jendela jam sepi + jeda acak)
+# Diinstal ke /etc/systemd/system/state-backup.timer oleh host/install.sh.
+[Unit]
+Description=Rames — Timer backup state dashboard harian (restic → S3)
+
+[Timer]
+# 03:15 — sengaja digeser dari 02:30 milik volume-backup.timer agar dua job
+# restic (repo state & repo volume) tidak berjalan bersamaan.
+OnCalendar=*-*-* 03:15:00
+# Jeda acak agar run tidak menumpuk tepat di detik yang sama dengan beban lain.
+RandomizedDelaySec=300
+# Jalankan susulan bila jadwal terlewat (mis. host mati saat jadwal).
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -13,6 +13,7 @@
 #   5. Watcher nginx reload (systemd) — SPECS §8.3 (fitur 2)
 #   6. Renewal certbot otomatis (systemd timer) — SPECS §8a (fitur 3)
 #   7. Backup volume harian ke S3 via restic (systemd timer) — PLAN_VOLUME_BACKUP.md
+#   8. Backup state dashboard harian ke S3 via restic (systemd timer) — Fase 1 relokasi
 #
 # Pemakaian:
 #   sudo ./host/install.sh [opsi]            (lihat --help)
@@ -894,6 +895,49 @@ EOF
     warn "Isi kredensial S3 di .env (RESTIC_REPOSITORY, AWS_*) & passphrase restic di database/restic/password (chmod 0600) sebelum backup pertama."
 }
 
+# ---------------------------------------------------------------- backup state dashboard (Fase 1 relokasi)
+install_state_backup_timer() {
+    local script_src="$SCRIPT_DIR/relocate-backup.sh"
+    local unit_src="$SCRIPT_DIR/systemd/state-backup.service"
+    local timer_src="$SCRIPT_DIR/systemd/state-backup.timer"
+    local script_dst="/usr/local/bin/rames-state-backup.sh"
+    local unit_dst="/etc/systemd/system/state-backup.service"
+    local timer_dst="/etc/systemd/system/state-backup.timer"
+    local env_dst="/etc/rames/state-backup.env"
+
+    [ -f "$script_src" ] && [ -f "$unit_src" ] && [ -f "$timer_src" ] \
+        || { warn "File backup state tidak lengkap di host/ — lewati instalasi timer state-backup."; return; }
+
+    install -m 0755 "$script_src" "$script_dst"
+    install -m 0644 "$unit_src" "$unit_dst"
+    install -m 0644 "$timer_src" "$timer_dst"
+
+    mkdir -p /etc/rames
+    # GOTCHA: STATE_BACKUP_TIMEOUT punya dua konteks — nilai di bawah ini milik
+    # wrapper host (2100), sedangkan STATE_BACKUP_TIMEOUT container/.env (default
+    # 1800) adalah batas internal CLI. Wrapper WAJIB lebih besar agar `timeout`
+    # tidak memutus `docker exec` sebelum CLI melaporkan timeout-nya sendiri;
+    # bila operator menaikkan timeout CLI di .env, naikkan nilai ini juga.
+    # JANGAN timpa berkas yang sudah ada: pada rerun (jalur upgrade) nilai yang
+    # sudah disesuaikan operator harus dipertahankan, kalau tidak wrapper
+    # kembali ke 2100 dan memutus `docker exec` sebelum CLI melapor (rc=124).
+    if [ ! -f "$env_dst" ]; then
+        cat > "$env_dst" <<EOF
+STATE_BACKUP_HOST_CONTAINER=$CONTAINER_NAME
+DOCKER=docker
+STATE_BACKUP_TIMEOUT=2100
+EOF
+        chmod 0640 "$env_dst"
+    else
+        ok "$env_dst sudah ada — dipertahankan."
+    fi
+
+    systemctl daemon-reload
+    systemctl enable --now state-backup.timer >/dev/null 2>&1 || true
+    ok "Timer backup state dashboard diinstal (state-backup.timer, harian 03:15)."
+    warn "Isi RESTIC_STATE_REPOSITORY & RESTIC_STATE_PASSWORD_FILE di .env (password repo state disimpan di luar server) agar backup state berjalan."
+}
+
 # ---------------------------------------------------------------- summary
 detect_host_ip() {
     local ip=""
@@ -937,6 +981,7 @@ print_summary() {
     echo "    - dashboard-nginx-watcher.service (reload otomatis Nginx)"
     echo "    - certbot-renew.timer (renewal SSL 2×/hari)"
     echo "    - volume-backup.timer (backup volume ke S3, harian 02:30)"
+    echo "    - state-backup.timer (backup state dashboard ke S3, harian 03:15)"
     echo
     echo "  Langkah berikutnya:"
     echo "    - Log in dengan kredensial admin (dicetak saat admin pertama dibuat)"
@@ -945,7 +990,7 @@ print_summary() {
     echo "    - DNS: arahkan ${domain} DAN wildcard *.${domain} ke IP server ini ($ip)"
     echo "    - Isi kredensial S3 di .env (RESTIC_REPOSITORY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION)"
     echo "      dan passphrase restic di database/restic/password (chmod 0600) agar backup volume berjalan"
-    echo "    - Periksa service: systemctl status dashboard-nginx-watcher certbot-renew.timer volume-backup.timer"
+    echo "    - Periksa service: systemctl status dashboard-nginx-watcher certbot-renew.timer volume-backup.timer state-backup.timer"
 
     if [ "$ADMIN_CREATE_FAILED" -ne 0 ]; then
         echo
@@ -1033,6 +1078,7 @@ main() {
     install_watcher
     install_certbot_timer
     install_volume_backup_timer
+    install_state_backup_timer
     print_summary
 }
 

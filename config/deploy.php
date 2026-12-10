@@ -325,6 +325,46 @@ return [
     'aws_default_region' => getenv('AWS_DEFAULT_REGION') ?: '',
 
     // ---------------------------------------------------------------------
+    // Backup state dashboard untuk relokasi (repo restic TERPISAH)
+    // ---------------------------------------------------------------------
+    // Repo ini HANYA memuat bundle state dashboard (snapshot SQLite, keys, env,
+    // dsb) — terpisah dari repo volume app (§8h). restic dijalankan DI DALAM
+    // container dashboard karena proses ini sudah melihat semua path state.
+    // Passphrase via FILE (--password-file); kredensial S3 dari environment.
+    'restic_state_repository' => getenv('RESTIC_STATE_REPOSITORY') ?: '',
+    'restic_state_password_file' => getenv('RESTIC_STATE_PASSWORD_FILE') ?: (base_path() . '/database/restic/state-password'),
+    'state_backup_enabled' => $billingBool('STATE_BACKUP_ENABLED', true),
+    'state_backup_dir' => getenv('STATE_BACKUP_DIR') ?: (base_path() . '/runtime/state-backup'),
+    // Retensi mengikuti default backup DB/volume (7/4/3). Minimal satu > 0 —
+    // `restic forget --prune` tanpa `--keep-*` menghapus SEMUA snapshot.
+    'state_backup_keep_daily' => $billingInt('STATE_BACKUP_KEEP_DAILY', 7),
+    'state_backup_keep_weekly' => $billingInt('STATE_BACKUP_KEEP_WEEKLY', 4),
+    'state_backup_keep_monthly' => $billingInt('STATE_BACKUP_KEEP_MONTHLY', 3),
+    'state_backup_timeout' => $billingInt('STATE_BACKUP_TIMEOUT', 1800),   // detik, timeout satu run restic
+    // Hanya `etc/dashboard.env` (`.env` dashboard). Env app (`data/env/**`)
+    // SELALU ikut karena bagian metadata wajib — tidak ada flag untuk itu.
+    'state_backup_include_dotenv' => $billingBool('STATE_BACKUP_INCLUDE_DOTENV', true),
+    'state_backup_include_letsencrypt' => $billingBool('STATE_BACKUP_INCLUDE_LETSENCRYPT', true),
+    'state_backup_include_apps' => $billingBool('STATE_BACKUP_INCLUDE_APPS', false),
+    'state_backup_letsencrypt_path' => getenv('LETSENCRYPT_PATH') ?: '/etc/letsencrypt',
+
+    // ---------------------------------------------------------------------
+    // Migrasi app antar-server (relokasi fase 4a) — repo restic KETIGA
+    // ---------------------------------------------------------------------
+    // Dipakai untuk memindahkan volume + berkas bind direktori app SATU app
+    // antara dua server (agent↔agent, agent↔lokal). Terpisah dari repo volume
+    // per-server (`RESTIC_REPOSITORY`, §8h) dan repo state dashboard
+    // (`RESTIC_STATE_REPOSITORY`, §8m): retensi & umur snapshot berbeda, dan
+    // snapshot migrasi boleh dibersihkan setelah migrasi selesai.
+    // Kosong = fitur nonaktif (migrasi ditolak dengan pesan actionable).
+    // Passphrase hanya lewat FILE (--password-file); kredensial S3 dibaca dari
+    // environment server yang menjalankan restic — tidak pernah disalin.
+    'restic_migration_repository' => getenv('RESTIC_MIGRATION_REPOSITORY') ?: '',
+    'restic_migration_password_file' => getenv('RESTIC_MIGRATION_PASSWORD_FILE') ?: (base_path() . '/database/restic/migration-password'),
+    'migration_timeout' => (int) (getenv('MIGRATION_TIMEOUT') ?: 3600),   // detik, timeout satu run restic
+    'migration_image' => getenv('MIGRATION_IMAGE') ?: '',                  // kosong = volume_backup_image lalu image dashboard
+
+    // ---------------------------------------------------------------------
     // Self-update dashboard (docs/SPECS.md §7.8 / docs/ARCHITECTURE.md §5.14)
     // ---------------------------------------------------------------------
     // Update dijalankan oleh HELPER CONTAINER detached di luar lifecycle
