@@ -26,6 +26,13 @@ services:
       ADMIN_EMAIL: "${ADMIN_EMAIL:-admin@example.com}"
       DOCKER_SOCKET: "${DOCKER_SOCKET:-/var/run/docker.sock}"
       DEPLOY_TIMEOUT: "${DEPLOY_TIMEOUT:-600}"
+      # Self-update (helper container) HANYA untuk instalasi yang SELURUHNYA
+      # dijalankan sebagai root dengan kepemilikan repo + `.git` konsisten root;
+      # bila aktif, helper berjalan `--user 0:0`. Default false (fail-closed):
+      # repo milik root ditolak kecuali opt-in ini menyala. Env dibaca saat
+      # container dibuat ⇒ ubah `.env` lalu RECREATE (`docker compose up -d`),
+      # bukan `restart`.
+      UPDATE_ALLOW_ROOT: "${UPDATE_ALLOW_ROOT:-false}"
       SSL_CHALLENGE: "${SSL_CHALLENGE:-http}"
       SSL_CA_SERVER: "${SSL_CA_SERVER:-production}"
       SSL_WEBROOT: "${SSL_WEBROOT:-}"
