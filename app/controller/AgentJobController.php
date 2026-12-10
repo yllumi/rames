@@ -17,6 +17,7 @@ use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeployLog;
 use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\ResourceLimits;
+use app\library\Relocate\MigrationRepo;
 use app\library\Storage\AppStore;
 use app\library\Template\TemplateCatalog;
 use app\library\Template\TemplatePullService;
@@ -102,6 +103,14 @@ use Webman\Http\Response;
  * (`template_pull` ⇒ {@see TemplatePullService::preflight()}; `self_update` ⇒
  * gerbang kompatibilitas {@see AgentVersionGate::assertControlPlaneCompatibleWithAgent()}),
  * pencatatan job, spawn worker, dan `log_offset`.
+ *
+ * **Op `adopt`** (fase 3 relokasi) memakai jalur yang sama, tetapi **tidak**
+ * mematerialisasi artefak: app-nya sudah berjalan di server ini (dulu dashboard)
+ * dan direktori/compose-nya adalah artefak hidup — hanya deploy key (bila
+ * dikirim) yang ditulis ({@see AgentArtifactMaterializer::materializeSecrets()}),
+ * bukan `dropStaleDir()`/`materialize()` (tanpa clone, tanpa tulis compose).
+ * Worker `adopt` mencatat proyeksi + managed env lalu mengamati Engine untuk
+ * `containers`/`host_ports` — tanpa `docker compose up/build`.
  *
  * `log_offset` pada respons = **ukuran berkas log deploy app** saat job dibuat
  * ({@see DeployWorkerLauncher::logPath()}). Wajib dipakai control plane
@@ -267,13 +276,21 @@ class AgentJobController
      * `restore_archived` (nama volume, bukan kredensial). Token/PEM tetap tidak
      * pernah masuk rekaman job.
      */
-    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version'];
+    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files'];
 
     /**
      * Op data F4 (plan §4.1): backup/restore/dump volume dijalankan di server
      * ini. Semua butuh `volume`; `restore` tambahan butuh `snapshot`.
      */
     public const DATA_OPS = ['backup_run', 'restore', 'db_dump'];
+
+    /**
+     * Op migrasi app fase 4a — app-scoped, payload sempit `migration_id` +
+     * `include_files`. Tidak butuh `volume`/`snapshot` dan tidak boleh memicu
+     * materialisasi artefak compose (direktori app sudah ada di server ini).
+     */
+    public const MIGRATION_OPS = ['migration_push', 'migration_pull'];
+
 
     /** Trigger run backup yang dikenal (selain itu → `manual`, bukan galat). */
     private const TRIGGERS = ['manual', 'schedule'];
@@ -414,6 +431,28 @@ class AgentJobController
             $snapshot = '';
         }
 
+        // Migrasi app fase 4a: penanda sempit `migration_id` (16 hex) +
+        // `include_files` (bool). Tidak ada kredensial yang diteruskan — server
+        // agent memakai env/berkas passphrase repo migrasinya sendiri.
+        $migrationId = '';
+        $includeFiles = true;
+        if (in_array($op, self::MIGRATION_OPS, true)) {
+            $rawMigration = is_scalar($payload['migration_id'] ?? null) ? trim((string) $payload['migration_id']) : '';
+            try {
+                $migrationId = MigrationRepo::assertMigrationId($rawMigration);
+            } catch (InvalidArgumentException) {
+                return $this->error('`migration_id` wajib 16 karakter hex huruf kecil.', 'invalid_request', 400);
+            }
+
+            if (array_key_exists('include_files', $payload)) {
+                $rawInclude = $payload['include_files'];
+                if (!is_bool($rawInclude)) {
+                    return $this->error('`include_files` harus boolean.', 'invalid_request', 400);
+                }
+                $includeFiles = $rawInclude;
+            }
+        }
+
         // Artefak app (file compose / deploy key / template) divalidasi di
         // library — controller hanya mediator. Bentuk salah ⇒ 400 tanpa
         // menggemakan isi payload (bisa memuat kunci deploy).
@@ -475,6 +514,10 @@ class AgentJobController
         if ($snapshot !== '') {
             $jobPayload['snapshot'] = $snapshot;
         }
+        if ($migrationId !== '') {
+            $jobPayload['migration_id'] = $migrationId;
+            $jobPayload['include_files'] = $includeFiles;
+        }
         if ($forget) {
             $jobPayload['forget'] = true;
         }
@@ -490,15 +533,29 @@ class AgentJobController
         // direktori app & deploy key. Gagal ⇒ job ditandai error (jangan ada job
         // `pending` yang tidak pernah dikerjakan) dan worker TIDAK dijalankan.
         try {
-            // Direktori `apps/<name>` sisa app lain (app yang sudah dihapus di
-            // control plane, mis. instalasi lama / penghapusan yang gagal
-            // separuh) dibuang LEBIH DULU. Proyeksi di atas menjamin tidak ada
-            // app lain yang memegang nama ini di store agent, jadi direktori
-            // ber-penanda id lain itu bukan milik app sah mana pun di server ini
-            // — tanpa dibuang, materialisasi ditolak penanda kepemilikan dan nama
-            // app tidak bisa dipakai lagi (GOTCHA §8 no. 35).
-            $this->materializer()->dropStaleDir($app);
-            $this->materializer()->materialize($app, $artifacts);
+            if ($op === 'adopt') {
+                // Fase 3 relokasi: adopsi app yang **sudah berjalan** di server
+                // ini. Direktori/compose/repo yang ada adalah artefak hidup app
+                // itu — jangan di-drop, jangan di-clone, jangan ditimpa. Hanya
+                // deploy key (bila dikirim) yang ditulis; env ditulis worker
+                // dari metadata proyeksi.
+                $this->materializer()->materializeSecrets($app, $artifacts);
+            } elseif (in_array($op, self::MIGRATION_OPS, true)) {
+                // Migrasi fase 4a: direktori app/compose adalah artefak hidup
+                // yang sudah ada (sumber) atau baru dibuat deploy target. Jangan
+                // materialisasi/drop — job ini hanya menyentuh data volume/berkas.
+                $this->materializer()->materializeSecrets($app, $artifacts);
+            } else {
+                // Direktori `apps/<name>` sisa app lain (app yang sudah dihapus di
+                // control plane, mis. instalasi lama / penghapusan yang gagal
+                // separuh) dibuang LEBIH DULU. Proyeksi di atas menjamin tidak ada
+                // app lain yang memegang nama ini di store agent, jadi direktori
+                // ber-penanda id lain itu bukan milik app sah mana pun di server ini
+                // — tanpa dibuang, materialisasi ditolak penanda kepemilikan dan nama
+                // app tidak bisa dipakai lagi (GOTCHA §8 no. 35).
+                $this->materializer()->dropStaleDir($app);
+                $this->materializer()->materialize($app, $artifacts);
+            }
         } catch (\Throwable $e) {
             $message = AgentArtifactMaterializer::sanitizeError($e->getMessage(), $artifacts);
             $this->jobs()->update($jobId, static function (array &$record) use ($message): void {

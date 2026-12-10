@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace app\library\Deploy;
 
 use app\library\Docker\ComposeParser;
+use InvalidArgumentException;
 use RuntimeException;
 use Symfony\Component\Yaml\Yaml;
 
@@ -39,10 +40,17 @@ class EnvManager
 
     /**
      * Path managed env file untuk sebuah app.
+     *
+     * Nama app **wajib** satu segmen berkas aman ({@see self::assertAppName()}):
+     * nama seperti `../../x`, `a/b`, atau yang memuat NUL/karakter kontrol
+     * ditolak sebelum path dibentuk — tanpa validasi ini env app bisa ditulis
+     * di luar `{database_path}/env/`.
+     *
+     * @throws InvalidArgumentException nama app kosong/tidak aman
      */
     public function managedPath(string $appName): string
     {
-        return $this->envDir . '/' . $appName . '.env';
+        return $this->envDir . '/' . self::assertAppName($appName) . '.env';
     }
 
     /**
@@ -54,6 +62,9 @@ class EnvManager
      */
     public function write(string $appName, array $env): void
     {
+        // Validasi SEBELUM direktori dibuat/berkas ditulis (fail-fast).
+        $appName = self::assertAppName($appName);
+
         if ($env === []) {
             $this->remove($appName);
             return;
@@ -278,6 +289,39 @@ class EnvManager
         }
 
         return $merged;
+    }
+
+    /**
+     * Nama app yang aman dipakai sebagai **satu segmen** nama berkas env
+     * (`{envDir}/<name>.env`).
+     *
+     * Validasi pertahanan-berlapis untuk semua penulis/penghapus berkas env:
+     * tolak kosong, `.`/`..`, `/`, `\`, NUL/karakter kontrol, atau nilai yang
+     * bukan basename dirinya sendiri — nama app tidak pernah boleh menjadi path
+     * relatif. Pemanggil sah (nama app slug) tidak terpengaruh.
+     *
+     * @throws InvalidArgumentException nama app kosong/tidak aman
+     */
+    private static function assertAppName(string $appName): string
+    {
+        // `trim()` dulu, lalu periksa karakter berbahaya SEBELUM `basename()`
+        // (basename() dengan NUL bisa melempar ValueError di PHP 8).
+        $name = trim($appName);
+        if ($name === ''
+            || $name === '.'
+            || $name === '..'
+            || str_contains($name, "\0")
+            || str_contains($name, '/')
+            || str_contains($name, '\\')
+            || preg_match('/[\x00-\x1F\x7F]/', $name) === 1
+            || $name !== basename($name)
+        ) {
+            throw new InvalidArgumentException(
+                'Nama app tidak sah untuk berkas env (harus satu segmen nama berkas, tanpa / \\ atau karakter kontrol).'
+            );
+        }
+
+        return $name;
     }
 
     /**

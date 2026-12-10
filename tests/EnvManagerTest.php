@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use app\library\Deploy\EnvManager;
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -57,6 +58,44 @@ class EnvManagerTest extends TestCase
 
         $m->remove('myapp');
         $this->assertFileDoesNotExist($this->envDir . '/myapp.env');
+    }
+
+    /**
+     * Nama app tak aman tidak boleh menjadi path relatif: `managedPath()` /
+     * `write()` menolak sebelum menyentuh disk (path traversal env).
+     */
+    public function testUnsafeAppNameIsRejectedBeforeWriting(): void
+    {
+        $m = new EnvManager($this->envDir);
+
+        foreach (['../../escape2', '..', '.', 'a/b', 'a\\b', "a\0b", "a\x01b", ''] as $bad) {
+            try {
+                $m->write($bad, ['A' => '1']);
+                $this->fail('nama env tidak aman harus ditolak: ' . var_export($bad, true));
+            } catch (InvalidArgumentException $e) {
+                $this->assertNotSame('', $e->getMessage());
+            }
+
+            try {
+                $m->managedPath($bad);
+                $this->fail('managedPath harus menolak nama tidak aman: ' . var_export($bad, true));
+            } catch (InvalidArgumentException $e) {
+                $this->assertNotSame('', $e->getMessage());
+            }
+        }
+
+        $this->assertFileDoesNotExist($this->tmp . '/escape2.env', 'env tidak boleh tertulis di luar env/');
+        $this->assertSame([], array_values(array_diff(scandir($this->envDir) ?: [], ['.', '..'])));
+    }
+
+    /** Nama app yang sah tetap bekerja setelah hardening. */
+    public function testSafeAppNameStillWorks(): void
+    {
+        $m = new EnvManager($this->envDir);
+        $m->write('demo-2.app_1', ['A' => '1']);
+
+        $this->assertFileExists($this->envDir . '/demo-2.app_1.env');
+        $this->assertSame($this->envDir . '/demo-2.app_1.env', $m->managedPath('demo-2.app_1'));
     }
 
     public function testParseEnvExample(): void

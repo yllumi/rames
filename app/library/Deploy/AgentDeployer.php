@@ -10,6 +10,7 @@ use app\library\Deploy\Remote\AgentBackupOps;
 use app\library\Deploy\Remote\AgentContext;
 use app\library\Deploy\Remote\AgentFileOps;
 use app\library\Deploy\Remote\AgentJobRunner;
+use app\library\Deploy\Remote\AgentMigrationOps;
 use app\library\Deploy\Remote\AgentNetworkOps;
 use app\library\Deploy\Remote\AgentNginxSslOps;
 use app\library\Deploy\Remote\AgentService;
@@ -79,6 +80,7 @@ final class AgentDeployer extends AgentService implements DeployerInterface
     private readonly AgentNetworkOps $network;
     private readonly AgentNginxSslOps $nginxSsl;
     private readonly AgentBackupOps $backup;
+    private readonly AgentMigrationOps $migration;
 
     /**
      * @param array<string,mixed> $server dokumen server (identitas di pesan galat
@@ -133,6 +135,7 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         $this->network = new AgentNetworkOps($ctx);
         $this->nginxSsl = new AgentNginxSslOps($ctx, $this->jobs);
         $this->backup = new AgentBackupOps($ctx, $this->jobs);
+        $this->migration = new AgentMigrationOps($ctx, $this->jobs);
 
         parent::__construct($ctx);
     }
@@ -219,6 +222,70 @@ final class AgentDeployer extends AgentService implements DeployerInterface
     public function applyPorts(array $app, callable $logger): array
     {
         return $this->jobs->runJob('apply_ports', $app, $logger);
+    }
+
+    /**
+     * Adopsi app lama di server agent (op job `adopt`, fase 3 relokasi).
+     *
+     * **Bukan deploy**: worker agent hanya mencatat proyeksi + managed env lalu
+     * mengamati Engine server itu untuk `containers`/`host_ports`
+     * ({@see \app\library\Agent\AgentAdoption}). Tidak ada artefak yang
+     * dipaketkan otomatis di sini (compose app lama hidup di server agent, bukan
+     * di control plane); `$payload['artifacts']` hanya boleh memuat `ssh_key`
+     * bila pemanggil memang memilikinya (`AgentArtifactPackager::secrets()`).
+     *
+     * Job ditunggu sampai `done`/`error` lewat {@see AgentJobRunner::dataJob()}
+     * (tanpa penarikan state — pemanggil yang memutuskan kapan menarik
+     * `appState()`), sehingga kegagalan job menjadi exception yang bisa
+     * ditindaklanjuti (mis. revert `server_id`).
+     *
+     * @param array<string,mixed> $app
+     * @param array<string,mixed> $payload payload tambahan (mis. `artifacts`)
+     * @return array{status:string,message:string}
+     * @throws AgentError|RuntimeException job gagal / transport
+     */
+    public function adopt(array $app, array $payload = [], ?callable $logger = null): array
+    {
+        return $this->jobs->dataJob('adopt', $app, $logger, $payload);
+    }
+
+    /**
+     * Inventaris project compose server agent (`GET /inventory/apps`).
+     *
+     * Read-only & metadata saja: nama project, direktori kerja, berkas compose,
+     * jumlah container, dan state. Bentuknya dinormalisasi di sini supaya CLI
+     * (`cli/relocate.php inventory`) tidak perlu menebak bentuk respons.
+     * Agen lama tanpa endpoint ini menjawab 404 ⇒ {@see AgentError} `not_found`
+     * dengan pesan yang menyuruh memperbarui agen.
+     *
+     * @return array{projects:array<int,array{project:string,working_dir:string,config_files:array<int,string>,containers:int,state:string}>,truncated:bool}
+     * @throws AgentError transport / respons tak dikenal
+     */
+    public function appInventory(): array
+    {
+        $data = $this->short('membaca inventaris app', fn (): array => $this->ctx->client->get('/inventory/apps'));
+        $data = $this->ok($data, 'membaca inventaris app');
+
+        $payload = $data['data'] ?? null;
+        if (!is_array($payload) || !is_array($payload['projects'] ?? null)) {
+            throw AgentError::badResponse($this->label() . ': respons inventaris app dari agent tidak dikenali.');
+        }
+
+        $projects = [];
+        foreach ($payload['projects'] as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $projects[] = [
+                'project' => (string) ($row['project'] ?? ''),
+                'working_dir' => (string) ($row['working_dir'] ?? ''),
+                'config_files' => array_values(array_map('strval', (array) ($row['config_files'] ?? []))),
+                'containers' => (int) ($row['containers'] ?? 0),
+                'state' => (string) ($row['state'] ?? ''),
+            ];
+        }
+
+        return ['projects' => $projects, 'truncated' => (bool) ($payload['truncated'] ?? false)];
     }
 
     public function stop(array $app): void
@@ -1343,6 +1410,30 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         ?callable $logger = null,
     ): array {
         return $this->backup->restoreArchivedVolume($volume, $snapshot, $targetName, $logger);
+    }
+
+    /**
+     * Kirim data app ke repo migrasi dari server agent (job `migration_push`).
+     *
+     * @param array<string,mixed> $app
+     * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
+     * @see AgentMigrationOps::migrationPush()
+     */
+    public function migrationPush(array $app, string $migrationId, bool $includeFiles = true, ?callable $logger = null): array
+    {
+        return $this->migration->migrationPush($app, $migrationId, $includeFiles, $logger);
+    }
+
+    /**
+     * Pulihkan data app dari repo migrasi di server agent (job `migration_pull`).
+     *
+     * @param array<string,mixed> $app
+     * @return array{volumes:array<int,array<string,mixed>>,files:array<string,mixed>}
+     * @see AgentMigrationOps::migrationPull()
+     */
+    public function migrationPull(array $app, string $migrationId, bool $includeFiles = true, ?callable $logger = null): array
+    {
+        return $this->migration->migrationPull($app, $migrationId, $includeFiles, $logger);
     }
 
     /** Unduh satu potongan dump `.sql` dari server agent. {@see AgentBackupOps::downloadDumpChunk()} */

@@ -74,6 +74,34 @@ include app_path() . '/view/app/partials/detail-setup.php'; ?>
   </div>
 <?php endif; ?>
 
+<?php
+// App yang state-nya belum pasti (mis. adopsi fase 3 Relocate: `status='unknown'`
+// + `stage='claimed'`; pemulihan backup relokasi: `status='unknown'` +
+// `stage='restored'`) menyimpan penjelasannya di field `message` apps.json.
+// Tanpa blok ini pesan itu tidak pernah tampil di halaman detail.
+// `status='error'` punya alert sendiri di bawah dan app busy sudah menampilkan
+// `message` di panel progres — jangan menggandakan. Judul mengikuti `stage`
+// supaya tidak kontradiktif dengan pesannya (claimed = state belum tersalin,
+// restored = state sudah dipulihkan dan perlu deploy ulang).
+$statusMessage = trim((string) ($app['message'] ?? ''));
+$appStage = (string) ($app['stage'] ?? '');
+$showStatusNotice = !$isBusy
+    && $status !== 'error'
+    && ($status === 'unknown' || $appStage === 'claimed' || $appStage === 'restored')
+    && $statusMessage !== '';
+$statusNoticeTitle = match ($appStage) {
+    'claimed' => 'Status belum tersalin',
+    'restored' => 'Status perlu disegarkan',
+    default => 'Status belum diketahui',
+};
+?>
+<?php if ($showStatusNotice): ?>
+  <div class="alert alert-info d-flex align-items-start gap-2 py-2 small" role="alert">
+    <?= svg_icon('message') ?>
+    <div class="flex-grow-1"><strong><?= e($statusNoticeTitle) ?></strong> — <?= e($statusMessage) ?></div>
+  </div>
+<?php endif; ?>
+
 <!-- Panel progres deploy/rebuild. Muncul saat app busy (mis. usai me-refresh),
      atau langsung saat tombol Rebuild ditekan via AJAX. -->
 <div id="deploy-progress" class="card mb-4<?= $isBusy ? '' : ' d-none' ?>" data-busy="<?= $isBusy ? '1' : '0' ?>">

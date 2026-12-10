@@ -106,6 +106,26 @@ final class AgentAppProjection
     /** Batas id app yang boleh ditulis (id berkas/kolom, bukan teks bebas). */
     private const ID_PATTERN = '/^[A-Za-z0-9_-]{1,128}$/';
 
+    /**
+     * Bentuk `name` app yang boleh masuk store agent **dan** dipakai sebagai
+     * segmen nama berkas (managed env `env/<name>.env`, direktori `apps/<name>`).
+     *
+     * Satu sumber validasi (dipakai {@see self::upsert()} dan
+     * {@see \app\library\Agent\AgentAdoption::adopt()}): diawali huruf/angka,
+     * sisanya huruf/angka/`.`/`_`/`-`, maks 128 karakter. Pola ini menolak
+     * `/`, `\`, NUL, karakter kontrol, spasi, serta `.`/`..` secara struktural —
+     * nama app **tidak pernah** bisa menjadi path relatif.
+     *
+     * **Lebih longgar dari pola create app** (slug `[a-z0-9-]`) secara sengaja:
+     * app impor/legacy boleh bernama huruf besar atau ber-`.`/`_`, dan app itu
+     * tetap harus bisa diproyeksikan/diadopsi di agent. Yang dijamin pola ini
+     * bukan gaya penamaan, melainkan **keamanan sebagai satu segmen nama
+     * berkas** — batas yang sama dipakai {@see \app\library\Deploy\EnvManager}
+     * (`assertAppName()`) sebelum membentuk `env/<name>.env`. Jangan
+     * mempersempitnya ke slug create tanpa memigrasikan app lama.
+     */
+    public const NAME_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/';
+
     private readonly AppStore $apps;
 
     /**
@@ -137,10 +157,10 @@ final class AgentAppProjection
             throw new InvalidArgumentException('Proyeksi app: `id` wajib dan hanya boleh [A-Za-z0-9_-].');
         }
 
-        $name = is_scalar($app['name'] ?? null) ? trim((string) $app['name']) : '';
-        if ($name === '') {
-            throw new InvalidArgumentException('Proyeksi app: `name` wajib.');
-        }
+        // Nama divalidasi di sini juga (pertahanan berlapis): nilai ini dipakai
+        // sebagai nama berkas env/direktori app di server agent.
+        $name = self::normalizeName($app['name'] ?? null);
+        $app['name'] = $name;
 
         // Agent selalu mengeksekusi di dirinya sendiri — lihat catatan kelas.
         $app['server_id'] = ServerStore::LOCAL_ID;
@@ -223,6 +243,36 @@ final class AgentAppProjection
         $id = is_scalar($raw) ? trim((string) $raw) : '';
 
         return preg_match(self::ID_PATTERN, $id) === 1 ? $id : '';
+    }
+
+    /**
+     * Nama app yang boleh masuk store agent / dipakai sebagai nama berkas —
+     * **satu sumber** validasi (dipakai proyeksi & op `adopt`).
+     *
+     * Melempar `InvalidArgumentException` (bukan `RuntimeException`/`ValueError`)
+     * supaya `AgentJobController` menjawab **400** untuk payload dengan nama tak
+     * sah, bukan 500. Nilai yang tidak bisa menjadi nama berkas aman
+     * (`/`, `\`, NUL, karakter kontrol, spasi, `.`/`..`, >128 karakter) ditolak
+     * sebelum menyentuh disk apa pun.
+     *
+     * Pola yang dipakai sengaja **lebih longgar** daripada slug create app
+     * (app impor/legacy boleh berhuruf besar/`.`/`_`), tetapi hasilnya selalu
+     * aman sebagai **satu segmen nama berkas** — invarian yang sama ditegakkan
+     * {@see \app\library\Deploy\EnvManager::managedPath()}.
+     *
+     * @throws InvalidArgumentException `name` kosong atau tidak aman
+     */
+    public static function normalizeName(mixed $raw): string
+    {
+        $name = is_scalar($raw) ? trim((string) $raw) : '';
+        if ($name === '' || preg_match(self::NAME_PATTERN, $name) !== 1) {
+            throw new InvalidArgumentException(
+                'Proyeksi app: `name` wajib dan hanya boleh [A-Za-z0-9._-] (diawali huruf/angka, maks 128 karakter) '
+                . '— nilai itu dipakai sebagai nama berkas env/direktori app di server agent.'
+            );
+        }
+
+        return $name;
     }
 
     /**

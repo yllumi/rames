@@ -399,6 +399,36 @@ final class AgentArtifactMaterializer
         }
     }
 
+    /**
+     * Tulis **hanya** secret artefak (deploy key) — dipakai op `adopt`
+     * (fase 3 relokasi), yang tidak boleh menyentuh artefak/compose/repo yang
+     * sudah berjalan di server ini.
+     *
+     * Direktori app **tidak** dibuat/disentuh, repo **tidak** di-clone, file
+     * compose/override **tidak** ditulis: adopsi app lama hanya menyelaraskan
+     * metadata + secret ke proyeksi agent. Kunci ditulis ke path yang sama
+     * dengan {@see self::materialize()} (`LocalDeployer::appSshKeyPath()`),
+     * mode `0600`, atomik (`rename()`).
+     *
+     * @param array<string,mixed> $app       dokumen app (dipakai untuk nama & path kunci)
+     * @param array<string,mixed> $artifacts payload `artifacts` (divalidasi di sini)
+     * @throws InvalidArgumentException bentuk artefak tidak sah
+     * @throws RuntimeException kunci tak bisa ditulis
+     */
+    public function materializeSecrets(array $app, array $artifacts): void
+    {
+        $art = self::validate($artifacts);
+        $sshKey = $art[AgentArtifactPackager::KEY_SSH_KEY];
+        if ($sshKey === null) {
+            return;
+        }
+
+        // Nama app wajib sah (segmen direktori/kunci) — diverifikasi sebelum
+        // menulis apa pun, pola yang sama dengan `materialize()`.
+        self::appDirName($app);
+        $this->writeKey($app, $sshKey);
+    }
+
     // ==================================================================
     // Clone repo (app `source=repo`)
     // ==================================================================

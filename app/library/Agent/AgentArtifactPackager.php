@@ -220,6 +220,28 @@ final class AgentArtifactPackager
         return $artifacts;
     }
 
+    /**
+     * Artefak **secret saja** untuk op `adopt` (fase 3 relokasi): deploy key
+     * app bila ada, tanpa isi compose & tanpa override port.
+     *
+     * Alasan tidak memakai {@see self::pack()}: adopsi app lama di server agent
+     * tidak boleh mengirim (apalagi menulis) file compose/override — artefak
+     * app itu **sudah ada** di server tersebut dan container-nya sedang
+     * berjalan. `pack()` juga membaca master compose dari control plane yang
+     * belum tentu memilikinya (app lama hidup di host lain), sehingga akan
+     * gagal sebelum job dikirim.
+     *
+     * @param array<string,mixed> $app dokumen app control plane
+     * @return array<string,mixed> `{ssh_key: ?string}` (kontrak `artifacts` agent)
+     * @throws RuntimeException kunci ada tapi tak terbaca
+     */
+    public function secrets(array $app): array
+    {
+        self::appDirName($app);
+
+        return [self::KEY_SSH_KEY => $this->sshKeyOf($app)];
+    }
+
     // ==================================================================
     // Override port (pilihan host port user)
     // ==================================================================

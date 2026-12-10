@@ -516,6 +516,60 @@ class AgentJobControllerTest extends TestCase
     }
 
     // ==================================================================
+    // Op `adopt` (fase 3 relokasi): proyeksi + secret saja, TANPA deploy
+    // ==================================================================
+
+    /**
+     * Adopsi app repo **tidak** meng-clone & tidak menyentuh direktori app
+     * (artefaknya sudah hidup di server ini), tetapi deploy key yang dikirim
+     * tetap ditulis sebelum worker di-spawn.
+     */
+    public function testAdoptSkipsCloneAndWritesOnlyDeployKey(): void
+    {
+        $pem = "-----BEGIN OPENSSH PRIVATE KEY-----\ncmFoYXNpYS1hZG9wLWtleQ==\n-----END OPENSSH PRIVATE KEY-----\n";
+
+        [$status, , $body, $raw] = $this->decode($this->controller->create($this->request('POST', '/jobs', json_encode([
+            'op' => 'adopt',
+            'app' => $this->appPayload(['auth_method' => 'ssh', 'ssh_key' => 'keys/demo']),
+            'artifacts' => ['ssh_key' => $pem],
+        ]))));
+
+        $this->assertSame(200, $status, $raw);
+        $this->assertSame(0, $body['code']);
+        $this->assertSame(
+            [PHP_BINARY, $this->tmp . '/cli/deploy.php', self::APP_ID, 'adopt'],
+            $this->spawned[0],
+            'op adopt adalah mode worker nyata (argv sama seperti mode app lain)'
+        );
+
+        $this->assertSame([], $this->git->clones, 'adopsi tidak boleh clone repo — artefak app sudah ada di server ini');
+        $this->assertDirectoryDoesNotExist($this->tmp . '/apps/demo', 'adopsi tidak materialisasi direktori app');
+
+        $keyPath = $this->tmp . '/database/keys/demo';
+        $this->assertSame($pem, file_get_contents($keyPath));
+        $this->assertSame(0600, fileperms($keyPath) & 0777);
+
+        // Secret tidak pernah masuk rekaman job/respons.
+        $record = (array) $this->jobs->find((string) $body['job_id']);
+        $this->assertArrayNotHasKey('artifacts', (array) ($record['payload'] ?? []));
+        $this->assertStringNotContainsString('cmFoYXNpYS1hZG9wLWtleQ', $raw);
+    }
+
+    /** App mode compose boleh diadopsi tanpa mengirim file compose. */
+    public function testAdoptOfComposeAppDoesNotRequireComposeArtifact(): void
+    {
+        [$status, , $body, $raw] = $this->decode($this->controller->create($this->request('POST', '/jobs', json_encode([
+            'op' => 'adopt',
+            'app' => $this->composeAppPayload(),
+        ]))));
+
+        $this->assertSame(200, $status, $raw);
+        $this->assertSame(0, $body['code']);
+        $this->assertCount(1, $this->spawned);
+        $this->assertDirectoryDoesNotExist($this->tmp . '/apps/demo');
+    }
+
+    // ==================================================================
     // Op tingkat server (F4 lanjutan): template_pull / self_update
     // ==================================================================
 
@@ -930,6 +984,12 @@ class AgentJobControllerTest extends TestCase
                     if ($op === 'restore') {
                         $payload['snapshot'] = 'abcdef12';
                     }
+                }
+                // Op migrasi fase 4a wajib membawa `migration_id` (16 hex) —
+                // kontrak `MIGRATION_OPS`.
+                if (in_array($op, AgentJobController::MIGRATION_OPS, true)) {
+                    $payload['migration_id'] = '0123456789abcdef';
+                    $payload['include_files'] = true;
                 }
             }
 

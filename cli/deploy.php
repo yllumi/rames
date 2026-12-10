@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * Background worker deploy app.
  *
- *   php cli/deploy.php <appId> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update] [ref] [actorId]
+ *   php cli/deploy.php <appId> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|adopt|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update|migration_push|migration_pull] [ref] [actorId]
  *
  * Untuk op **tingkat server** (`template_pull`, `self_update` — op yang tidak
  * terikat satu app) slot `appId` berisi *target*: slug template (pull) atau
@@ -45,13 +45,31 @@ declare(strict_types=1);
  * pernah** dikirim control plane: server ini memakai env & berkas
  * kredensialnya sendiri.
  *
+ * Fase 3 relokasi (klaim app lama): mode `adopt` **TIDAK men-deploy**. Worker
+ * mencatat app ke proyeksi agent (metadata + managed env), memakai deploy key
+ * yang sudah ditulis materializer sebelum spawn, lalu mengamati project compose
+ * `apps.name` di Engine server ini untuk mengisi `containers`/`host_ports`.
+ * Tidak ada `docker compose up/build`, tidak ada container/volume/vhost yang
+ * disentuh — app sudah berjalan sebelum dashboard dipulihkan di server lain,
+ * jadi adopsi hanya menyelaraskan state.
+ *
  * F4 lanjutan (op tingkat server): mode `restore_archived` memulihkan volume
  * **arsip** (volume yang sudah dihapus, tanpa app) ke volume target BARU **di
  * server ini** — `VolumeArchiveRestore` (restic + `docker volume create`),
  * `VolumeStateGuard` tetap ditegakkan. Slot `appId` berisi **nama volume arsip**
  * dan `snapshot`/`target_name` dibaca dari payload job.
+ *
+ * Fase 4a relokasi (migrasi satu app): mode `migration_push|migration_pull`
+ * memindahkan data app lewat repo restic migrasi (`RESTIC_MIGRATION_REPOSITORY`)
+ * **di server ini** — `MigrationVolumes` + `MigrationFiles`, payload job hanya
+ * `migration_id` + `include_files` (tanpa kredensial). `push` berjalan di server
+ * sumber, `pull` di server tujuan (volume sudah dibuat deploy target). Kedua mode
+ * tidak menyentuh compose/container/Nginx; hasil mesin ditulis ke `result`
+ * rekaman job. Seam uji: `RAMES_MIGRATION_VOLUMES_CLASS`,
+ * `RAMES_MIGRATION_FILES_CLASS`.
  */
 
+use app\library\Agent\AgentAdoption;
 use app\library\Agent\AgentAppProjection;
 use app\library\Agent\AgentArtifactMaterializer;
 use app\library\Agent\AgentJobStore;
@@ -79,8 +97,8 @@ $ref = $argv[3] ?? '';
 
 // Daftar mode = satu sumber untuk `DeployWorkerLauncher::MODES` (capabilities
 // agent) — jangan menyalinnya di tempat lain.
-if ($appId === '' || !in_array($mode, ['deploy', 'rebuild', 'rollback', 'switch_branch', 'apply', 'stop', 'start', 'teardown', 'apply_env', 'apply_limits', 'apply_ports', 'nginx_write', 'nginx_remove', 'nginx_reload', 'ssl_issue', 'ssl_revoke', 'backup_run', 'restore', 'db_dump', 'restore_archived', 'template_pull', 'self_update'], true) || (in_array($mode, ['rollback', 'switch_branch'], true) && $ref === '')) {
-    fwrite(STDERR, "Usage: php cli/deploy.php <appId|target> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update] [ref] [actorId]\n");
+if ($appId === '' || !in_array($mode, ['deploy', 'rebuild', 'rollback', 'switch_branch', 'apply', 'stop', 'start', 'teardown', 'apply_env', 'apply_limits', 'apply_ports', 'adopt', 'nginx_write', 'nginx_remove', 'nginx_reload', 'ssl_issue', 'ssl_revoke', 'backup_run', 'restore', 'db_dump', 'restore_archived', 'template_pull', 'self_update', 'migration_push', 'migration_pull'], true) || (in_array($mode, ['rollback', 'switch_branch'], true) && $ref === '')) {
+    fwrite(STDERR, "Usage: php cli/deploy.php <appId|target> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|adopt|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update|migration_push|migration_pull] [ref] [actorId]\n");
     exit(1);
 }
 
@@ -328,6 +346,179 @@ if (!is_dir($logDir)) {
 }
 $logFile = $logDir . '/' . $appId . '.log';
 file_put_contents($logFile, '[' . date('c') . "] start mode={$mode}\n", FILE_APPEND);
+
+// ---------------------------------------------------------------------------
+// Adopsi app lama (Fase 3 relokasi) — **bukan deploy**.
+//
+// Server ini dulu dashboard; container app-nya masih berjalan. Control plane
+// baru (hasil restore) hanya perlu menyelaraskan state: proyeksi app di server
+// ini (metadata + managed env, deploy key sudah ditulis materializer SEBELUM
+// spawn — payload job tidak pernah memuat secret) lalu observasi Engine untuk
+// `containers`/`host_ports`. Tidak ada `docker compose up/build`, tidak ada
+// container/volume/vhost yang disentuh, dan tidak melewati gerbang kredit
+// (gerbang itu menilai operasi build/up).
+//
+// Seam uji `RAMES_ADOPTION_CLASS` (pola `RAMES_BACKUP_RUNNER_CLASS`): kelas
+// pengganti `AgentAdoption` supaya uji worker tidak menuntut Docker/Engine
+// nyata. Produksi tidak pernah mengisinya.
+// ---------------------------------------------------------------------------
+if ($mode === 'adopt') {
+    /** @var callable(string,string):void $logAdopt */
+    $logAdopt = function (string $stage, string $message) use ($logFile, $markJob): void {
+        file_put_contents($logFile, '[' . date('c') . "] [{$stage}] {$message}" . PHP_EOL, FILE_APPEND);
+        $markJob(['status' => 'running', 'stage' => $stage, 'message' => $message]);
+    };
+
+    try {
+        $adoptionClass = trim((string) getenv('RAMES_ADOPTION_CLASS'));
+        /** @var AgentAdoption $adoption */
+        $adoption = ($adoptionClass !== '' && class_exists($adoptionClass))
+            ? new $adoptionClass()
+            : new AgentAdoption();
+
+        $logAdopt('adopt', 'Mencatat app "' . (string) ($app['name'] ?? $appId) . '" di server ini (tanpa deploy ulang) ...');
+        $result = $adoption->adopt($app, []);
+
+        $message = trim((string) ($result['message'] ?? '')) !== ''
+            ? (string) $result['message']
+            : 'App diadopsi tanpa deploy ulang.';
+
+        $store->update($appId, static function (array &$s) use ($result, $message): void {
+            $s['stage'] = null;
+            $s['error'] = null;
+            $s['message'] = $message;
+
+            // State hanya ditimpa bila pengamatan Engine berhasil; kegagalan
+            // membaca Engine TIDAK mengosongkan data yang sudah ada (adopt
+            // bukan deploy — jangan merusak salinan state control plane).
+            if (is_string($result['status'] ?? null) && $result['status'] !== '') {
+                $s['status'] = (string) $result['status'];
+            }
+            if (is_array($result['containers'] ?? null)) {
+                $s['containers'] = $result['containers'];
+            }
+            if (array_key_exists('host_ports', $result)) {
+                if (is_array($result['host_ports']) && $result['host_ports'] !== []) {
+                    $s['host_ports'] = $result['host_ports'];
+                } elseif (is_array($result['host_ports'])) {
+                    unset($s['host_ports']);
+                }
+            }
+        });
+
+        $logAdopt('done', $message);
+        $markJob(['status' => 'done', 'stage' => null, 'message' => $message, 'error' => '', 'finished_at' => date('c')]);
+        file_put_contents($logFile, '[' . date('c') . "] done\n", FILE_APPEND);
+        exit(0);
+    } catch (\Throwable $e) {
+        $msg = $e->getMessage();
+        file_put_contents($logFile, '[' . date('c') . "] ERROR: {$msg}\n", FILE_APPEND);
+        try {
+            // Status deploy TIDAK diubah: adopsi gagal tidak berarti app-nya
+            // mati (container lama masih berjalan). Cukup pesan galatnya.
+            $store->update($appId, static function (array &$s) use ($msg): void {
+                $s['stage'] = null;
+                $s['message'] = $msg;
+                $s['error'] = $msg;
+            });
+        } catch (\Throwable $ignored) {
+            // Store bermasalah: jangan menutupi galat adopsi yang sebenarnya.
+        }
+        $markJob(['status' => 'error', 'stage' => null, 'message' => $msg, 'error' => $msg, 'finished_at' => date('c')]);
+        exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Migrasi data app antar-server (relokasi fase 4a) — dijalankan **DI server
+// tempat worker ini berjalan**: `migration_push` di server sumber,
+// `migration_pull` di server tujuan. Memakai repo restic migrasi server ini
+// (`RESTIC_MIGRATION_REPOSITORY`) dan daemon/berkas kredensialnya sendiri —
+// payload job tidak pernah memuat kredensial.
+//
+// Tidak menyentuh compose/container/Nginx: hanya volume project + berkas bind
+// di dalam direktori app. `VolumeStateGuard` menolak bila masih ada container
+// project berjalan (pemanggil sudah menghentikan app). Ringkasan mesin ditulis
+// ke `result` rekaman job agar control plane tidak perlu menebak dari log.
+// ---------------------------------------------------------------------------
+if (in_array($mode, ['migration_push', 'migration_pull'], true)) {
+    /** @var callable(string,string):void $logMigration */
+    $logMigration = function (string $stage, string $message) use ($logFile, $markJob): void {
+        file_put_contents($logFile, '[' . date('c') . "] [{$stage}] {$message}" . PHP_EOL, FILE_APPEND);
+        $markJob(['status' => 'running', 'stage' => $stage, 'message' => $message]);
+    };
+
+    try {
+        $migrationId = (string) ($jobPayload['migration_id'] ?? '');
+        try {
+            $migrationId = \app\library\Relocate\MigrationRepo::assertMigrationId($migrationId);
+        } catch (\InvalidArgumentException) {
+            throw new RuntimeException('Payload job tidak memuat `migration_id` yang sah — migrasi dibatalkan.');
+        }
+
+        $includeFiles = array_key_exists('include_files', $jobPayload)
+            ? (bool) $jobPayload['include_files']
+            : true;
+
+        $repo = new \app\library\Relocate\MigrationRepo();
+        // Pesan actionable bila repo migrasi server ini belum dikonfigurasi.
+        $repo->assertConfigured();
+
+        /** @var callable(string,string):void $projectLog */
+        $projectLog = static function (string $project, string $message) use ($logMigration): void {
+            $logMigration('migration', $message);
+        };
+
+        // Seam uji (pola `RAMES_BACKUP_RUNNER_CLASS`): kelas pengganti service
+        // supaya uji worker tidak menuntut Docker/restic nyata. Produksi: kosong.
+        $volumesClass = trim((string) getenv('RAMES_MIGRATION_VOLUMES_CLASS'));
+        $filesClass = trim((string) getenv('RAMES_MIGRATION_FILES_CLASS'));
+
+        /** @var \app\library\Relocate\MigrationVolumes $volumes */
+        $volumes = ($volumesClass !== '' && class_exists($volumesClass))
+            ? new $volumesClass(null, $repo, null, null, $projectLog)
+            : new \app\library\Relocate\MigrationVolumes(null, $repo, null, null, $projectLog);
+        /** @var \app\library\Relocate\MigrationFiles $files */
+        $files = ($filesClass !== '' && class_exists($filesClass))
+            ? new $filesClass(null, $repo, null, null, $projectLog)
+            : new \app\library\Relocate\MigrationFiles(null, $repo, null, null, $projectLog);
+
+        $logMigration('migration', ($mode === 'migration_push' ? 'Mengirim' : 'Memulihkan')
+            . ' data app "' . (string) ($app['name'] ?? $appId) . '" (migrasi ' . $migrationId . ') ...');
+
+        if ($mode === 'migration_push') {
+            $volumesResult = $volumes->push($app, $migrationId);
+            $filesResult = $includeFiles
+                ? $files->push($app, $migrationId)
+                : ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+        } else {
+            $volumesResult = $volumes->pull($app, $migrationId);
+            $filesResult = $includeFiles
+                ? $files->pull($app, $migrationId)
+                : ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+        }
+
+        $filesStatus = (string) ($filesResult['status'] ?? 'skipped');
+        $message = 'volume: ' . count($volumesResult) . ', files: ' . $filesStatus;
+        $logMigration('done', $message);
+
+        $markJob([
+            'status' => 'done',
+            'stage' => null,
+            'message' => $message,
+            'error' => '',
+            'result' => ['volumes' => $volumesResult, 'files' => $filesResult],
+            'finished_at' => date('c'),
+        ]);
+        file_put_contents($logFile, '[' . date('c') . "] done\n", FILE_APPEND);
+        exit(0);
+    } catch (\Throwable $e) {
+        $msg = $e->getMessage();
+        file_put_contents($logFile, '[' . date('c') . "] ERROR: {$msg}\n", FILE_APPEND);
+        $markJob(['status' => 'error', 'stage' => null, 'message' => $msg, 'error' => $msg, 'finished_at' => date('c')]);
+        exit(1);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Operasi Nginx & SSL (multi-server F2) — dijalankan DI server tempat worker ini

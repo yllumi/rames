@@ -94,6 +94,23 @@ final class DeployWorkerLauncher
      * (dikirim `AgentArtifactPackager`), lalu `up -d` tanpa build + tulis ulang
      * vhost Nginx (`LocalDeployer::applyPorts()`). Tanpa op ini perubahan host
      * port app agent tidak pernah sampai ke container/vhost.
+     *
+     * Fase 3 relokasi (klaim app lama): `adopt` — worker **di server agent**
+     * hanya **mencatat** app ke proyeksi agent (metadata + managed env +
+     * deploy key) lalu **mengamati** project compose yang sudah berjalan di
+     * Engine server itu untuk mengisi `containers`/`host_ports`
+     * ({@see \app\library\Agent\AgentAdoption}). Tidak ada `docker compose
+     * up/build`, tidak ada penyentuhan container/volume/vhost: app sudah
+     * berjalan sebelum dashboard dipulihkan di server lain.
+     *
+     * Fase 4a relokasi (migrasi satu app):
+     *  - `migration_push` — worker **di server sumber** mem-backup volume project
+     *    + (opsional) berkas bind direktori app ke repo restic migrasi
+     *    (`MigrationVolumes`/`MigrationFiles`), lalu menulis ringkasan mesin ke
+     *    `result` rekaman job. Tidak menyentuh container/compose/Nginx.
+     *  - `migration_pull` — worker **di server tujuan** memulihkan snapshot yang
+     *    sama ke volume/berkas yang **sudah dibuat deploy target**. Tidak membuat
+     *    volume, tidak men-start container, tidak menulis compose.
      */
     public const MODES = [
         'deploy',
@@ -107,6 +124,7 @@ final class DeployWorkerLauncher
         'apply_env',
         'apply_limits',
         'apply_ports',
+        'adopt',
         'nginx_write',
         'nginx_remove',
         'nginx_reload',
@@ -118,6 +136,8 @@ final class DeployWorkerLauncher
         'restore_archived',
         'template_pull',
         'self_update',
+        'migration_push',
+        'migration_pull',
     ];
 
     /**

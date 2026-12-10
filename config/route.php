@@ -18,6 +18,7 @@ use app\controller\AgentAdminerController;
 use app\controller\AgentController;
 use app\controller\AgentDockerController;
 use app\controller\AgentFilesController;
+use app\controller\AgentInventoryController;
 use app\controller\AgentJobController;
 use app\controller\AgentLogController;
 use app\controller\AgentNetworkController;
@@ -126,6 +127,12 @@ if ($ramesMode === 'agent') {
         // Operasi tulis/hapus/reload & SSL **bukan** route tersendiri: semuanya
         // job di `POST /jobs` (op `nginx_write|nginx_remove|nginx_reload|
         // ssl_issue|ssl_revoke`) supaya pipeline & log tetap satu jalur.
+        // Inventaris project compose server ini (fase 3 relokasi): control plane
+        // memakainya untuk memetakan app lama yang masih berjalan sebelum
+        // `claim`. Read-only & metadata saja (tanpa env/secret). Path-nya
+        // SENGAJA di luar `/apps/{id}` supaya tidak menabrak endpoint proyeksi.
+        Route::get('/inventory/apps', [AgentInventoryController::class, 'apps']);
+
         Route::get('/apps/{id}/nginx', [AgentJobController::class, 'renderNginx']);
         // Service + limit base compose **server ini** (batas CPU/memori app
         // agent): control plane tidak punya base compose app remote, jadi form

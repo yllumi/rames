@@ -334,6 +334,7 @@ class AgentModeTest extends TestCase
                 'GET /files/list',
                 'GET /files/read',
                 'GET /healthz',
+                'GET /inventory/apps',
                 'GET /jobs/{id}',
                 'GET /jobs/{id}/log',
                 'GET /monitor/containers',
@@ -569,7 +570,7 @@ class AgentModeTest extends TestCase
             $routes['pairs']['GET /healthz']->getCallback()
         );
         $this->assertCount(
-            47,
+            48,
             $routes['definitions'],
             'route agent F0 (diagnostik) + F1 (3 job + proyeksi app + preflight nama app + cancel job) + F2 (nginx)'
             . ' + F3a (log + 5 terminal)'
@@ -578,6 +579,7 @@ class AgentModeTest extends TestCase
             . ' + metrik per-app (2 ukuran: storage app + ukuran tiap volume compose)'
             . ' + batas resource app agent (1 daftar service dari base compose server itu)'
             . ' + pemeliharaan host Docker (laporan, status, prune, pool = 4 route)'
+            . ' + inventaris project compose server ini (1 route: fase 3 relokasi/claim)'
         );
     }
 
