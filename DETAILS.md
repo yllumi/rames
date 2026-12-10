@@ -486,7 +486,7 @@ Fase 3 relokasi (SPECS §8m.14, alur §5.47): dashboard sudah pulih di server **
 Yang dilakukan claim — dan yang **tidak**:
 
 - **Ya**: menulis proyeksi app + managed env (+ deploy key) di agent A, mengamati container yang sudah berjalan (**op `adopt`**), memindahkan record app di C ke `server_id` A, lalu menyalin **state** (`status`/`containers`/`deploy_history`/SSL) dari A ke C.
-- **Tidak**: clone repo, `docker compose up/down`, memindahkan volume/data, menghapus direktori, atau menulis vhost Nginx. Claim **bukan** migrasi — untuk memindahkan app beserta data gunakan [Memindahkan app antar-server (beserta data)](#memindahkan-app-antar-server-beserta-data).
+- **Tidak**: clone repo, `docker compose up/down`, memindahkan volume/data, menghapus direktori, atau menulis vhost Nginx. Claim **bukan** migrasi — bila server A dan dashboard C berada di **host/daemon yang sama**, gunakan [Konsolidasi app dari agent ke local](#konsolidasi-app-dari-agent-ke-local-host-yang-sama) (volume tidak disalin); untuk host berbeda gunakan [Memindahkan app antar-server (beserta data)](#memindahkan-app-antar-server-beserta-data).
 
 **1. Pasang agent di A (direktori terpisah dari dashboard lama).**
 ```bash
@@ -549,6 +549,8 @@ Setiap app diproses satu per satu: `server_id` diset → job `adopt` dikirim ke 
 ### Memindahkan app antar-server (beserta data)
 
 Fase 4a relokasi (SPECS §8m.15, alur §5.48): memindahkan **satu** app managed — record di control plane, **volume project**, dan **berkas bind di dalam direktori app** — dari server sumber ke server target. Container **tidak** disalin: target men-deploy ulang (membuat container, volume kosong, dan vhost Nginx baru). Migrasi **tidak** menghapus apa pun di sumber (finalize belum ada).
+
+> **Bila sumber dan target berada di host/daemon yang sama**, jangan pakai `migrate`: gunakan [Konsolidasi app dari agent ke local](#konsolidasi-app-dari-agent-ke-local-host-yang-sama) — named volume tidak perlu disalin dan langsung dipakai ulang.
 
 **Yang dipindahkan / tidak**
 
@@ -640,6 +642,92 @@ Finalize/penghapusan sumber otomatis **belum ada**. Setelah verifikasi data + DN
 > **DILARANG** menghapus volume/direktori sumber sebelum verifikasi target selesai — migrasi hanya membaca sumber, jadi sumber adalah salinan terakhir bila target bermasalah. Juga **DILARANG** memakai `docker compose down -v` sebagai langkah “bersih-bersih” otomatis.
 
 > **GOTCHA — path berkas dobel.** Bila memulihkan manual dengan restic, ingat snapshot berkas menyimpan `/data/<rel>` (bind `<appDir>:/data`). Restore **wajib** `--target /`; `--target /data` menghasilkan `<appDir>/data/<rel>`.
+
+### Konsolidasi app dari agent ke local (host yang sama)
+
+Fitur `localize` (SPECS §8m.17, alur §5.49): mengubah app milik server **agent** yang berjalan di **Docker daemon yang sama** dengan dashboard menjadi app `local` — setara app baru dashboard. Named volume **tidak dipindahkan**: nama project compose tidak berubah, sehingga volume lama otomatis dipakai deploy lokal. Yang di-snapshot hanya **berkas bind**. Downtime terjadwal; volume **tidak pernah** dihapus.
+
+**Kapan dipakai.** Setelah dashboard dipulihkan ke server C sementara server lama (A) masih menjalankan container app di **host yang sama** (pola [Restore dashboard ke server baru](#restore-dashboard-ke-server-baru-relokasi) + [claim](#jadikan-server-lama-a-agent-lalu-claim-app-nya)): claim hanya menyelaraskan record, container/volume tetap di A. `localize` memindahkan app itu ke scope `local` **tanpa** menyalin volume. Untuk app di host **berbeda**, gunakan [migrate](#memindahkan-app-antar-server-beserta-data).
+
+**Prasyarat (WAJIB).**
+
+- Dashboard dan agent berbagi Docker Engine. `localize` membuktikannya lewat (a) nama container project lokal == `containers[].container_name` state agent, dan (b) nama volume project lokal == `GET /volumes?project=` agent. Tidak terbukti ⇒ app ditolak **tanpa efek samping**.
+- Server agent aktif (`enabled`), `base_url` sah, dan **Test connection** sudah dijalankan setelah upgrade terakhir — dukungan op `migration_push`/`migration_pull` dibaca dari capability registry (`migration_push`), bukan ditebak.
+- Repo migrasi dashboard terkonfigurasi (`RESTIC_MIGRATION_REPOSITORY` + passphrase, lihat [migrate](#memindahkan-app-antar-server-beserta-data) langkah 1–2) dan agent memakai repo/passphrase miliknya sendiri.
+- App managed (`origin` bukan `folder`/`imported`), tidak sibuk (`status=deploying`, `stage=migration|localizing`), dan tidak bentrok nama app/domain/prefix container di scope `local`.
+- Tidak ada bind di luar direktori app — diperiksa saat push; bila ada, push gagal **sebelum** switch dan app agent di-start kembali.
+
+**1. Dry-run (bukti same-host + rencana port, tanpa tulis/hapus).**
+
+```bash
+docker exec rames-webman php cli/relocate.php localize --server=<server_id> --dry-run
+# satu app saja:
+docker exec rames-webman php cli/relocate.php localize --server=<server_id> --app=<idApp> --dry-run
+```
+
+Periksa keluaran: daftar `container` dan `volume` yang dibuktikan sama, rencana port (`host→container`), dan warning (mis. rencana port memakai state agent karena direktori app belum ada). Dry-run **tidak** menulis store, tidak menulis rekaman, dan tidak menghapus apa pun.
+
+**2. Jalankan konsolidasi.**
+
+```bash
+docker exec rames-webman php cli/relocate.php localize --server=<server_id>
+```
+
+Urutan internal: stop app di agent → `migration_push` **files-only** → pindah `server_id=local` (`status=unknown`, `stage=localizing`, `containers=[]`, `host_ports` dihapus; metadata domain/SSL/env/limits/prefix dipertahankan) → hapus container sumber **tanpa volume** → pull berkas ke direktori app lokal → alokasi host port dari rentang server `local` + tulis override → deploy lokal (vhost baru) → verifikasi `running` + tarik state → remap entri backup ke scope `local`.
+
+Exit code: **0** sukses/`--dry-run` (app `skipped` bukan kegagalan), **1** bila ada app `failed` (termasuk yang sudah di-rollback), **2** untuk masalah konfigurasi (tanpa `--server`, server tak dikenal/bukan agent/`local`, capability belum dilaporkan, repo migrasi belum dikonfigurasi, setup lock gagal).
+
+**3. Verifikasi per app (sebelum lanjut ke app berikutnya bila ragu).**
+
+- CLI mencetak `status: done`, container, dan port (`41100→80`); warning `host_ports disesuaikan …` berarti vhost mungkin perlu ditulis ulang/reload.
+- Dashboard: app berstatus `running`, server **Lokal**, domain/SSL masih sama seperti sebelumnya.
+- Uji data: isi database/unggahan app (volume lama), berkas bind di direktori app (`apps/<nama>/…`), dan log deploy lokal.
+- Uji HTTP: `curl -H 'Host: <domain>' http://127.0.0.1:<host_port>/` (DNS belum berubah) atau buka domain setelah DNS mengarah ke host ini.
+- Backup: entri seleksi/riwayat volume app kini memakai kunci scope `local` (nama volume tanpa prefiks `{serverId}::`). Bila ada warning `target_exists`/`app_mismatch`, entri lama **tidak** ditimpa — tinjau manual di `/backups`.
+- Rekaman: `runtime/relocate/localize/<runId>.json` + `.log`.
+
+**4. Bila gagal.** Kegagalan **sebelum** switch: app agent di-start kembali, record utuh. Kegagalan **setelah** switch: rollback — `server_id` kembali, state + `host_ports` asli dipulihkan, container lokal dihapus **tanpa volume**, agent di-deploy + di-start, state agent ditarik. Direktori app lokal **tidak** dihapus (pada host yang sama ia bisa berisi data bind app agent).
+
+**5. Setelah semua app dilokalkan.** Proyeksi/artefak app di sisi agent tidak dibersihkan otomatis (finalize belum ada), dan repo migrasi mungkin memuat snapshot berkas sisa. Bila agent akan dipensiunkan, bersihkan proyeksi/artefaknya secara manual — **jangan** menghapus volume project di host itu sampai app `local` terbukti sehat dan backup terbaru ada.
+
+> **DILARANG** menjalankan `docker compose down -v` atau `docker volume rm` pada project app kapan pun selama/setelah `localize`. Volume itu **bukan** salinan — ia satu-satunya data app dan dipakai ulang project lokal. Snapshot migrasi `localize` hanya berisi berkas bind.
+
+### Menyatukan repo restic ke satu zone/prefix
+
+Tujuan: seluruh snapshot (volume app per server, state dashboard, migrasi) berada di **satu bucket/zone** dengan **prefix terpisah**, sehingga kredensial & kebijakan retensi mudah dikelola setelah beberapa agent dikonsolidasikan.
+
+**Skema path yang dipakai Rames.** Repo dibaca dari env **server tempat worker berjalan**, bukan dari registry:
+
+| Jenis snapshot | Env (server yang menjalankannya) | Contoh repo |
+|---|---|---|
+| Volume app | `RESTIC_REPOSITORY` + `RESTIC_PASSWORD_FILE` (`config/deploy.php` → `restic_repository`) — **per server** | `s3:https://<endpoint>/<bucket>/rames/volumes/local`, `…/rames/volumes/agent-a` |
+| State dashboard | `RESTIC_STATE_REPOSITORY` + `RESTIC_STATE_PASSWORD_FILE` (dashboard saja) | `s3:https://<endpoint>/<bucket>/rames/state` |
+| Migrasi app | `RESTIC_MIGRATION_REPOSITORY` + `RESTIC_MIGRATION_PASSWORD_FILE` (dashboard **dan** agent sumber/target) | `s3:https://<endpoint>/<bucket>/rames/migration` |
+
+Ketiganya **wajib berbeda** dan boleh berbagi bucket selama prefix berbeda. Repo volume **tidak** di-prefix otomatis oleh Rames — prefix per server ditulis operator di env server itu.
+
+1. **Pilih satu zone/endpoint + satu set kredensial.** Semua server memakai endpoint, region, dan kredensial S3 yang sama (satu set `AWS_*` per server). Passphrase restic tetap **per repo** dan disimpan di luar server.
+2. **Tentukan prefix** sesuai tabel di atas (mis. `rames/volumes/<nama-server>`, `rames/state`, `rames/migration`). Jangan memakai prefix yang sama untuk dua server — riwayat volume akan tercampur dan registry control plane tidak bisa membedakannya dengan benar.
+3. **`init` repo baru** dari mesin operator (atau helper container) **sebelum** mengarahkan server:
+   ```bash
+   restic -r s3:https://<endpoint>/<bucket>/rames/volumes/local --password-file /path/password init
+   restic -r s3:https://<endpoint>/<bucket>/rames/state          --password-file /path/state-password init
+   restic -r s3:https://<endpoint>/<bucket>/rames/migration      --password-file /path/migration-password init
+   ```
+   `cli/relocate.php init` hanya untuk repo **state**.
+4. **Set env di tiap server lalu recreate** (bukan restart — env dibaca saat container dibuat). Dashboard: `.env` + `docker compose up -d`. Agent: wilayah operator `secrets/agent.env` + `docker compose -f docker-compose.agent.yml -p rames-agent up -d --force-recreate`.
+5. **Verifikasi** sebelum menghapus konfigurasi lama: `restic snapshots` pada tiap repo, lalu tombol **Segarkan status** di `/backups` (admin) dan `docker exec rames-webman php cli/relocate.php inspect --snapshot=latest` untuk repo state.
+
+**Catatan `restic copy` lintas zone.** `restic copy` membaca **dua** repo dalam satu proses dengan satu set kredensial lingkungan; bila zone/endpoint berbeda, satu set `AWS_*` tidak bisa menunjuk dua endpoint sekaligus — jadi **tidak ada jalur langsung** memindahkan riwayat antar zone. Snapshot lama **tetap di repo lama** dan hanya bisa dibaca selama repo itu masih dikonfigurasi (atau diakses manual dari mesin yang punya kredensialnya). Praktisnya: pertahankan repo lama (read-only) sampai retensi habis, atau pulihkan snapshot lama secara manual ke volume lalu backup ulang ke repo baru. **Jangan** menghapus repo lama sebelum ada salinan yang terverifikasi.
+
+**Urutan konsolidasi yang disarankan.**
+
+1. Siapkan repo/prefix baru + env di semua server, uji `restic snapshots`.
+2. **`localize` satu app dulu** ([Konsolidasi app dari agent ke local](#konsolidasi-app-dari-agent-ke-local-host-yang-sama)) dan verifikasi menyeluruh: `status=running`, data bind + volume, URL/SSL, serta backup (jalankan **Backup sekarang** untuk volume itu dan lihat snapshot baru muncul di repo `local`).
+3. Baru lokalkan sisanya, satu per satu atau per server; verifikasi app pertama dari tiap server sebelum lanjut.
+4. Baru setelah semua app sehat: pensiunkan agent lama (proyeksi/artefak manual), dan tetapkan retensi repo lama.
+
+> **DILARANG** menghapus volume project, `docker compose down -v`, atau `docker volume rm` selama konsolidasi. **DILARANG** menghapus repo restic lama sebelum snapshot baru terverifikasi dan retensi selesai. Kredensial/passphrase tetap di luar server dan tidak pernah masuk log/argv.
 
 ### Pengujian Lokal (subdomain)
 

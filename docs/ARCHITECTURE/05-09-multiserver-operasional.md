@@ -453,4 +453,66 @@ flowchart TD
 
 **Batasan.** Finalize/penghapusan sumber otomatis **belum ada** (teardown sumber manual setelah verifikasi), UI migrasi **belum ada**, app `origin=folder`/`origin=imported` ditolak, dan tidak ada retry otomatis. Source agent memeriksa bind luar saat job `migration_push` berjalan (dry-run hanya warning); opsi `allow_outside_binds` tidak didukung.
 
-**Pengujian**: `tests/MigrationServiceTest.php` (alur sukses, `--no-data`, rollback sebelum/setelah switch + pemulihan `host_ports`, `--keep-target-on-failure`, preflight folder/imported/server sama/repo/capability, busy & lock konkuren, setup lock = konfigurasi, dry-run tanpa efek samping, id unik), `tests/MigrationResticArgvTest.php` (argv volume/berkas tanpa secret, `:ro` saat push & `:rw` saat pull, `--delete --include /data` untuk volume, pull berkas tanpa `--delete` + target `/`, tolak project berjalan & volume tujuan hilang, tag unik, bind luar ditolak), `tests/MigrationAgentJobTest.php` (job push/pull tanpa materialisasi artefak, payload `migration_id`/`include_files` divalidasi), `tests/MigrationEnvWiringTest.php` (compose/.env.example/agent README untuk empat key migrasi).
+**Pengujian**: `tests/MigrationServiceTest.php` (alur sukses, `--no-data`, rollback sebelum/setelah switch + pemulihan `host_ports`, `--keep-target-on-failure`, preflight folder/imported/server sama/repo/capability, busy & lock konkuren, setup lock = konfigurasi, dry-run tanpa efek samping, id unik), `tests/MigrationResticArgvTest.php` (argv volume/berkas tanpa secret, `:ro` saat push & `:rw` saat pull, `--delete --include /data` untuk volume, pull berkas tanpa `--delete` + target `/`, tolak project berjalan & volume tujuan hilang, tag unik, bind luar ditolak), `tests/MigrationAgentJobTest.php` (job push/pull tanpa materialisasi artefak, payload `migration_id`/`include_files`/`include_volumes` divalidasi), `tests/MigrationEnvWiringTest.php` (compose/.env.example/agent README untuk empat key migrasi).
+
+## 5.49 Konsolidasi Agent → Local (same-host)
+
+Konsolidasi menjadikan app milik server `kind=agent` yang berjalan di **Docker daemon yang sama** dengan dashboard sebagai app `local` (setara app baru dashboard). Berbeda dari §5.48, **named volume tidak dipindahkan**: nama project compose (`<nama app>`) tidak berubah, sehingga volume `com.docker.compose.project=<nama app>` yang sudah ada dipakai ulang deploy lokal; yang dikirim lewat repo migrasi hanya **berkas bind**. Downtime terjadwal (stop → deploy lokal), volume **tidak pernah** dihapus. Kebutuhan & batasan: SPECS §8m.17; runbook: [DETAILS.md](../../DETAILS.md#konsolidasi-app-dari-agent-ke-local-host-yang-sama).
+
+**Komponen.** `LocalizeService` (orkestrasi + preflight + bukti same-host + rollback, `cli/relocate.php localize`) memakai dua `MigrationSide` yang sama dengan §5.48 — `AgentMigrationSide` untuk stop/push/start/deploy agent dan `LocalMigrationSide` (`DeployerFactory` + `MigrationFiles`) untuk pull/deploy lokal — dengan `includeVolumes=false` sehingga `MigrationVolumes` **tidak pernah** dipanggil. Lock: `MigrationLock` (direktori yang sama dengan migrasi). Rekaman: `runtime/relocate/localize/<runId>.{json,log}` (§4.5). Remap backup: `BackupSelection::remapToLocal()` + `BackupRegistry::remapToLocal()` (§4.3).
+
+**Bukti same-host (gerbang WAJIB).** Preflight ini berjalan **sebelum** stop/push/switch, juga pada `--dry-run`:
+
+| Bukti | Engine lokal (host dashboard) | Server agent | Tidak terbukti |
+|---|---|---|---|
+| Nama container project | `DockerClient::listContainersForProject(<nama app>)` | `GET /apps/{id}` → `containers[].container_name` | app `failed`, tanpa efek samping, rekaman tidak ditulis |
+| Nama volume project | `DockerClient::listVolumesForProject(<nama app>)` | `GET /volumes?project=<nama app>` | app `failed`, tanpa efek samping |
+
+Kegagalan **konektivitas** (Engine lokal/agent tak terbaca) dilempar sebagai galat tersendiri dengan pesan yang menyebut sumbernya (agent disanitasi) — bukan pesan "bukan host/daemon yang sama", yang hanya dipakai untuk perbedaan nama container/volume.
+
+```mermaid
+flowchart TD
+    P["Preflight server: agent aktif, enabled, base_url sah<br/>op migration_push/migration_pull ada di worker<br/>capability migration_push (registry) + repo migrasi"] --> B["Bukti same-host (read-only):<br/>himpunan container project lokal == state agent<br/>daftar volume project lokal == GET /volumes?project="]
+    B -->|mismatch / tidak ada container| X["failed tanpa efek samping<br/>exit 1"]
+    B -->|Engine/agent tak terbaca| C["failed: galat konektivitas<br/>(bukan mismatch), exit 1"]
+    B -->|--dry-run| D["planned: container, volume, port rencana<br/>tanpa lock/rekaman/tulis"]
+    B --> L["Lock per app<br/>runtime/relocate/migrations/.lock.appId"]
+    L --> S["Stop app di server agent"]
+    S --> U["migration_push files-only<br/>include_volumes=false, include_files=true"]
+    U --> W["Switch server_id=local<br/>status unknown / stage localizing<br/>containers kosong, host_ports dihapus<br/>metadata domain/SSL/env/limits/prefix dipertahankan"]
+    W --> R["Hapus container sumber di Engine lokal<br/>force=true, removeVolumes=false"]
+    R --> PR["migration_pull files-only<br/>--target / , tanpa --delete"]
+    PR --> PO["Alokasi host port dari rentang server local<br/>tulis override port + compose_files/host_ports"]
+    PO --> DP["Deploy lokal (LocalDeployer)<br/>vhost Nginx ditulis dengan port baru"]
+    DP --> V["Verifikasi container running<br/>tarik state dari Engine + syncHostPorts"]
+    V --> BK["Remap entri backup ke scope local<br/>(kegagalan = warning)"]
+    BK --> OK["done"]
+    S -.gagal sebelum switch.-> RS["Start agent kembali<br/>record utuh, rolled_back=false"]
+    U -.gagal sebelum switch.-> RS
+    W -.gagal.-> RB["Rollback"]
+    R -.gagal.-> RB
+    PR -.gagal.-> RB
+    PO -.gagal.-> RB
+    DP -.gagal.-> RB
+    V -.gagal.-> RB
+    RB --> RBD["server_id kembali + state/host_ports asli pulih<br/>stage=localizing_rollback<br/>container lokal dihapus tanpa volume<br/>agent deploy + start + state ditarik"]
+```
+
+| Langkah | Yang berubah | Catatan |
+|---|---|---|
+| Stop agent | container app berhenti | awal downtime; gagal stop/push ⇒ app di-start kembali bila stop sudah berhasil |
+| Push files-only | snapshot `migration:<id>` `kind:files` | `include_volumes=false`; agen lama bisa tetap snapshot volume (batasan, bukan kerusakan) |
+| Switch | record app: `server_id=local`, `status=unknown`, `stage=localizing`, `containers=[]`, `host_ports` dihapus | metadata tidak disentuh; satu `AppStore::update` |
+| Hapus container | container project lokal dihapus | **tanpa** volume/network |
+| Pull | `<appDir>` lokal terisi path bind yang sama | `--target /`, tanpa `--delete` |
+| Port + deploy | override port, `compose_files`, `host_ports`, vhost | port lokal dari `PORT_RANGE_*` server `local` |
+| Verifikasi | `status`/`containers` dari Engine; `host_ports` diselaraskan | `syncHostPorts()` toleran protokol (UDP dipertahankan); host berbeda ⇒ warning vhost perlu reload |
+| Remap backup | kunci `{serverId}::{volume}` → `{volume}` | target yang sudah ada **tidak** ditimpa; entri app/server lain tidak disentuh |
+
+**GOTCHA — jangan pernah menghapus volume project saat konsolidasi.** Volume itu **bukan** data sumber yang akan disalin; ia **satu-satunya** salinan data app dan justru dipakai ulang oleh project compose lokal setelah `server_id` dipindah. Penghapusan container memakai `removeVolumes=false`, dan rollback pun menghapus container **tanpa** volume. `docker compose down -v`/`docker volume rm` di tengah atau setelah `localize` = kehilangan data permanen (data hanya ada di volume itu; snapshot migrasi hanya berisi berkas bind).
+
+**GOTCHA — jangan memakai `migrate` lintas host untuk kasus same-host, dan jangan memakai `localize` lintas host.** `migrate` menyalin volume lewat repo migrasi (lambat, butuh ruang dua kali, dan target membuat volume kosong) padahal pada daemon yang sama volume lama sudah bisa dipakai apa adanya; sebaliknya `localize` **menolak** app yang tidak terbukti same-host (tidak ada flag paksa). Salah memilih berarti: `localize` gagal di preflight (aman, tanpa efek samping), atau `migrate` menyalin data besar tanpa perlu.
+
+**Batasan.** UI localize & finalize belum ada (pembersihan proyeksi/artefak agent setelah app menjadi `local` manual); `origin=folder`/`imported` ditolak; bind di luar direktori app menggagalkan push (sebelum switch, app agent di-start kembali); agen lama tanpa dukungan `include_volumes` tetap ikut snapshot volume (hanya snapshot berlebih) dan **belum ada gate versi** untuk itu.
+
+**Pengujian**: `tests/LocalizeServiceTest.php` (bukti same-host menolak nama container/volume berbeda tanpa efek samping & tanpa rekaman, galat Engine = konektivitas bukan mismatch, alur sukses mempertahankan metadata + memakai volume lama + urutan langkah + port lokal, `syncHostPorts` + warning vhost + UDP, fallback port dari state agent, gagal push sebelum switch, gagal deploy setelah switch ⇒ rollback agent, remap backup tanpa menimpa target/app lain, guard sibuk & origin, lock konkuren & setup lock = konfigurasi, dry-run nol tulis/hapus), `tests/LocalizeWorkerIncludeVolumesTest.php` (subproses worker: `include_volumes=false` tidak memanggil `MigrationVolumes`, default true, `include_files=false`, `RAMES_RUNTIME_PATH`), `tests/CliRelocateClaimTest.php` (usage memuat `localize`, exit 2/1/0), `tests/MigrationAgentJobTest.php` (validasi payload `include_volumes`).

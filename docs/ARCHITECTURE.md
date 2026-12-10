@@ -32,6 +32,7 @@ Dokumen dipecah per bagian di folder [`ARCHITECTURE/`](./ARCHITECTURE/): setiap 
 | 5.36–5.46 | SSL AJAX, env per app, domain parking, installer, branding, tema, rekam error, antrean aktivasi SSL, API eksternal + dokumentasi OpenAPI, mode **Folder project** (deploy in-place folder host) | [`05-10-fitur-lain.md`](./ARCHITECTURE/05-10-fitur-lain.md) |
 | 5.47 | Adopsi server lama sebagai agent & **claim** app (relokasi fase 3): op `adopt`, `GET /inventory/apps`, dua jalur kegagalan claim, capability dari registry; **reconcile** state app agent tanpa job | [`05-09-multiserver-operasional.md`](./ARCHITECTURE/05-09-multiserver-operasional.md) |
 | 5.48 | Migrasi app antar-server beserta data (relokasi fase 4a): repo restic migrasi ketiga, op `migration_push`/`migration_pull`, alur stop→push→switch→deploy→pull, rollback, lock & exit code | [`05-09-multiserver-operasional.md`](./ARCHITECTURE/05-09-multiserver-operasional.md) |
+| 5.49 | Konsolidasi app agent → `local` pada host/daemon yang sama (fitur `localize`): bukti same-host (nama container/volume project), push files-only (`include_volumes=false`), hapus container tanpa volume, pull + deploy lokal dengan volume lama, remap backup, rollback | [`05-09-multiserver-operasional.md`](./ARCHITECTURE/05-09-multiserver-operasional.md) |
 | 6 | Keputusan teknis penting | [`06-keputusan-teknis.md`](./ARCHITECTURE/06-keputusan-teknis.md) |
 | 7 | Keamanan | [`07-keamanan.md`](./ARCHITECTURE/07-keamanan.md) |
 | 8 | Batasan dan future work | [`08-batasan-future-work.md`](./ARCHITECTURE/08-batasan-future-work.md) |
