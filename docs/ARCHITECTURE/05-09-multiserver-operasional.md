@@ -354,3 +354,101 @@ Panel **Pemeliharaan Docker host** di halaman **edit** server `/servers/{id}` (�
 **Invarian**: satu operasi pool per host (`flock` + tolak status `running`), status `running` >1 jam = `stale` (helper mati), `daemon.json` tak terbaca **tidak** pernah ditimpa, dan host tanpa `systemd-run` tetap bisa prune tetapi **tidak** bisa expand.
 
 **Pengujian**: `tests/DockerHostMaintenanceTest.php` (validasi pool, kapasitas/pemakaian, klasifikasi prunable, merge/validate daemon), `tests/DockerHostRunnerTest.php` (argv posisional tanpa JSON mentah, preflight `systemd-run`, lock, status stale, sanitasi teks status), `tests/DockerHostServiceTest.php` (lokal vs agent, envelope, gagal-aman, sanitasi), `tests/ServerDockerHostControllerTest.php` (404 non-admin, CSRF/konfirmasi persis, validasi `names`, `unreachable` vs `failed`), `tests/ServerDockerHostViewTest.php` (panel edit lokal/agent, tanpa panel saat create/tanpa id, endpoint di JS), `tests/AgentModeTest.php` (jumlah route dashboard/agent).
+
+## 5.47 Adopsi Server Lama (`adopt`) & Claim App (relokasi fase 3)
+
+Fase 1–2 relokasi (§5.15a/§5.15b) menyelamatkan **state** dashboard ke server baru. Fase 3 menutup sisa yang tidak bisa dilakukan restore: server lama (A) masih **menjalankan** container app yang dulu dikelola dashboard, sedangkan record app-nya kini hidup di server **C**. Fase 3 tidak memindahkan apa pun — ia hanya membuat record di C dan proyeksi di A menunjuk ke keadaan yang **sudah ada**. Kebutuhan & batasan: SPECS §7.14 + §8m.14; runbook: [DETAILS.md](../../DETAILS.md#jadikan-server-lama-a-agent-lalu-claim-app-nya).
+
+Tiga komponen, satu arah:
+
+| Komponen | Peran |
+|---|---|
+| `GET /inventory/apps` (`AgentInventoryController` → `AgentInventory`) | agent-only; read-only daftar project compose **server itu** dari `ComposeDiscovery`. Bentuk `{code:0,data:{projects:[{project,working_dir,config_files,containers,state}],truncated}}`, plafon 200 project; project Rames (`ComposeDiscovery::EXCLUDED_PROJECTS`) tidak pernah muncul; gagal Engine ⇒ **502** `reason:'engine_failed'`. `working_dir`/`config_files` = path host ⇒ endpoint admin/CLI, bukan UI |
+| `ClaimService` (`cli/relocate.php claim`) | control plane: preflight server & app, set `server_id`, kirim job `adopt`, tarik state, putuskan sukses/gagal/revert |
+| `AgentAdoption` (op job `adopt`, `cli/deploy.php`) | agent: tulis proyeksi + managed env + (bila ada) deploy key, lalu **amati** Engine; tanpa deploy |
+
+```mermaid
+sequenceDiagram
+    participant Op as Operator (CLI di C)
+    participant C as Control plane (C)
+    participant A as Agent (A)
+    Op->>C: claim --server=idA [--app=id] [--dry-run]
+    C->>C: preflight server (kind=agent, enabled, base_url) + capability adopt dari registry
+    C->>C: set server_id = idA (nilai lama dicatat)
+    C->>A: POST /jobs {op: adopt, app: dokumen penuh, artifacts: ssh_key bila ada}
+    A->>A: proyeksi app (upsert) + managed env (env di payload) + deploy key
+    A->>A: observasi Engine project apps.name → containers[] + host_ports
+    A-->>C: job done (+ message)
+    C->>A: GET /apps/{id} (1 percobaan + 1 tarik ulang)
+    A-->>C: state (status/containers/deploy_history/ssl*)
+    C->>C: terapkan state + host_ports (hanya bila kosong)
+    Note over C: gagal job ⇒ server_id direvert, app failed
+    Note over C: job ok tapi pull gagal ⇒ server_id tetap, status=unknown / stage=claimed
+```
+
+**Non-destruktif (mengikat).** Op `adopt` **tidak** clone repo, **tidak** `docker compose up/build/down`, **tidak** menghapus direktori/volume, dan **tidak** menulis vhost Nginx — artefak hidup di server A dibiarkan apa adanya (`AgentJobController` melewati `dropStaleDir()`/`materialize()`, hanya `materializeSecrets()` untuk deploy key). Container lama tetap berjalan **di A**; volume & data tidak ikut ke mana pun. Konsekuensi operasional: app hasil claim tetap `running` hanya selama container itu hidup; operasi berikutnya (deploy ulang, stop, SSL) dieksekusi agent A lewat job biasa.
+
+**Dua jalur kegagalan `ClaimService::claimOne()`** — jangan diseragamkan:
+
+| Kejadian | `server_id` | Record | Ringkasan |
+|---|---|---|---|
+| Job `adopt` **gagal** (tidak ada tulis sah di A) | **direvert** ke nilai lama | `failed` dengan pesan (≤500 karakter, tanpa newline) | `failed[{app,name,error}]` |
+| Job `adopt` **sukses**, penarikan `GET /apps/{id}` gagal (timeout/5xx/404, 1 retry) | **dipertahankan** | `status='unknown'`, `stage='claimed'`, `message` = warning "state belum tersalin — jalankan Refresh/Test connection", `error=null` | `claimed[]` + `warning` |
+
+Alasan asimetri: setelah job `adopt` sukses, proyeksi + managed env (+ deploy key) **sudah** tertulis di A; mengembalikan `server_id` ke server lama justru mengarahkan seluruh operasi app ke host yang salah. Kegagalan pull hanya berarti state eksekusi **belum** tercermin di C — best-effort, sama seperti `AgentJobRunner::mergeExecutionState()` (`Remote\AgentJobRunner`), dan **bukan** kegagalan claim.
+
+**Detail state yang disalin.** Hanya `AgentAppProjection::EXECUTION` (`status`, `stage`, `message`, `error`, `containers`, `deploy_history`, `ssl_status`) + `ClaimService::SSL_FIELDS` (state SSL per domain). `host_ports` diisi **hanya bila kosong** dari `containers[].ports` (`hostPortsFromContainers()`) — `host_ports` memang tidak ada di whitelist `AgentJobController::APP_FIELDS`, jadi agent tidak pernah mengirimkannya sebagai metadata; tanpa penurunan ini tab Container app agent tidak punya rencana port host.
+
+**Preflight yang tidak boleh dilonggarkan.** (a) Server harus `kind=agent`, `enabled`, `base_url` sah — `ServerResolver::baseUrl()`. (b) Dukungan op `adopt` dibaca `AgentVersionGate::check()` dari **registry** (`servers.capabilities` = hasil Test connection) ⇒ **fail-closed**: capabilities kosong = "belum diuji" ⇒ ditolak, bukan ditebak dari nomor versi (GOTCHA no. 74). (c) App `origin=folder` (artefak di host dashboard) & `origin=imported` (project eksternal) ditolak; app yang sudah di server lain ditolak. `--dry-run` berhenti sebelum tulis/HTTP apa pun.
+
+**Identitas nama.** Nama app dipakai sebagai segmen nama berkas (`env/<name>.env`, `apps/<name>`) sehingga divalidasi tiga lapis: `AgentAdoption` (id/nama) → `AgentAppProjection::normalizeName()` → `EnvManager::assertAppName()`. Pola `NAME_PATTERN` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) sengaja **lebih longgar** dari slug create app agar app impor/legacy bisa diadopsi; ia menjamin keamanan sebagai satu segmen berkas, bukan gaya penamaan. Nama tak aman ⇒ **400** (`invalid_request`) sebelum disk disentuh (GOTCHA no. 76).
+
+**UI.** Detail app merender `alert-info` (ikon `message`) bila `!busy && status !== 'error' && (status='unknown' || stage='claimed' || stage='restored') && message !== ''`, dengan **judul sadar-stage**: `claimed` ⇒ **Status belum tersalin**, `restored` ⇒ **Status perlu disegarkan**, default ⇒ **Status belum diketahui**; pesan di-`e()`. Daftar app menampilkan badge `unknown` ber-tooltip `message` (§4.6).
+
+**Batasan.** Claim **CLI-only** (belum ada UI). Pemindahan app beserta data tersedia sebagai **fase 4a** lewat `php cli/relocate.php migrate` (§5.48, SPECS §8m.15) — hanya untuk app managed; finalize/UI dan app `origin=folder`/`imported` belum ada. `inventory` juga CLI-only (path host).
+
+**Pengujian**: `tests/AgentAdoptionTest.php` (proyeksi/env/key, observasi `containers`+`host_ports` termasuk dedupe dual-stack, project tidak ada ⇒ `stopped`, Engine mati ⇒ `observed=false` & state lama utuh, idempoten, id/nama tak aman ditolak), `tests/AgentInventoryTest.php` (bentuk respons, eksklusi project Rames, `truncated`, Engine gagal ⇒ 502, tanpa secret), `tests/ClaimServiceTest.php` (preflight, dry-run tanpa tulis/HTTP, revert hanya saat job gagal, jalur `claimed+warning`, `host_ports` tidak menimpa), `tests/CliDeployAdoptTest.php` (subproses worker `adopt`; tanpa `docker compose`; `null` tidak mengosongkan store), `tests/CliRelocateClaimTest.php` (exit 1/2, `inventory` non-agent ⇒ 2), `tests/AgentInventoryTest.php` (route) & `tests/AgentModeTest.php` (`GET /inventory/apps` hanya di mode agent).
+
+## 5.48 Migrasi App antar-Server (Fase 4a)
+
+Fase 1–2 relokasi memindahkan **state dashboard**; fase 3 menyelaraskan **record** app yang sudah berjalan. Fase 4a memindahkan **satu app beserta datanya** ke server lain: record di control plane, volume project, dan berkas bind di dalam direktori app. Container **tidak** disalin — target membuat container baru lewat deploy. Kebutuhan & batasan: SPECS §8m.15 + §7.14; runbook: [DETAILS.md](../../DETAILS.md#memindahkan-app-antar-server-beserta-data).
+
+**Komponen.** `MigrationService` (orkestrasi + preflight + rollback, `cli/relocate.php migrate`) memakai dua `MigrationSide`: `LocalMigrationSide` (`DeployerFactory` + `MigrationVolumes`/`MigrationFiles`) atau `AgentMigrationSide` (job agent lewat `AgentDeployer`). Data dipindahkan lewat **repo restic migrasi ketiga** (`MigrationRepo`, `RESTIC_MIGRATION_REPOSITORY`) — terpisah dari repo volume per-server dan repo state dashboard. Rekaman & lock: `MigrationLog` + `MigrationLock` (`runtime/relocate/migrations/`).
+
+| Artefak / data | Sumber | Target | Catatan |
+|---|---|---|---|
+| Record app (control plane) | `apps` store | `server_id` dipindah, `status=unknown`, `stage=migration`, `containers=[]`, `host_ports` dihapus | field state + `host_ports` asli dipulihkan saat rollback |
+| Volume project | snapshot `kind:volume` (bind `:ro`) | volume **yang sudah dibuat deploy target** (bind `:rw`) | `restoreVolume` `--target / --delete --include /data`; migrate **tidak** membuat volume |
+| Berkas bind di direktori app | snapshot `kind:files` (`<appDir>:/data:ro`, `.git` dikecualikan) | `<appDir>` di target | restore `--target /` + include path yang sama, **tanpa** `--delete` |
+| Container / compose / vhost | — | dibuat **deploy target** | migrasi tidak menyalin container/artefak/Nginx |
+| Data sumber | tetap utuh | — | snapshot read-only; tidak ada `down -v`/`volume rm`; finalize belum ada |
+
+```mermaid
+flowchart TD
+    P[Preflight: origin, server, capability, repo, bentrok, bind luar] -->|gagal| X[Tolak tanpa efek samping<br/>exit 2 atau Migrasi ditolak exit 1]
+    P -->|--dry-run| D[planned: tanpa lock/rekaman]
+    P --> L[Lock per app .lock.appId]
+    L --> S[Stop app sumber]
+    S --> U[Push data ke repo migrasi<br/>volume :ro, berkas :ro]
+    U --> W[Switch server_id<br/>status unknown / stage migration]
+    W --> DP[Deploy target<br/>volume dibuat kosong]
+    DP --> ST[Stop target]
+    ST --> PL[Pull data ke target<br/>restore :rw]
+    PL --> SR[Start target]
+    SR --> SS[Tarik state target]
+    SS --> OK[done]
+    S -.gagal sebelum switch.-> RS[Start sumber<br/>tanpa teardown]
+    DP -.gagal.-> R[Rollback]
+    ST -.gagal.-> R
+    PL -.gagal.-> R
+    SR -.gagal.-> R
+    R --> RB[server_id kembali + state/host_ports pulih<br/>start sumber + teardown target]
+```
+
+**Lock & exit code.** Lock per app `.lock.<appId>` (`flock LOCK_EX|LOCK_NB`); app `status=deploying`/`stage=migration` juga ditolak. **Exit 1** = lock dipegang ("Migrasi ditolak") atau kegagalan migrasi nyata; **exit 2** = konfigurasi kurang/tidak sah (`--app`/`--to` kosong, preflight, setup direktori/berkas lock gagal); **0** = sukses/`--dry-run`. Kegagalan setup lock **bukan** "app sibuk" — jangan diseragamkan.
+
+> **GOTCHA — restore target `/`, bukan `/data`.** Snapshot berkas menyimpan path absolut `/data/<rel>` karena backup memakai bind `<appDir>:/data`. `restore --target /` memulihkannya ke `<appDir>/<rel>`; `--target /data` menghasilkan `<appDir>/data/<rel>` (dobel). Volume memakai bentuk yang sama (`--target / --delete --include /data`).
+
+**Batasan.** Finalize/penghapusan sumber otomatis **belum ada** (teardown sumber manual setelah verifikasi), UI migrasi **belum ada**, app `origin=folder`/`origin=imported` ditolak, dan tidak ada retry otomatis. Source agent memeriksa bind luar saat job `migration_push` berjalan (dry-run hanya warning); opsi `allow_outside_binds` tidak didukung.
+
+**Pengujian**: `tests/MigrationServiceTest.php` (alur sukses, `--no-data`, rollback sebelum/setelah switch + pemulihan `host_ports`, `--keep-target-on-failure`, preflight folder/imported/server sama/repo/capability, busy & lock konkuren, setup lock = konfigurasi, dry-run tanpa efek samping, id unik), `tests/MigrationResticArgvTest.php` (argv volume/berkas tanpa secret, `:ro` saat push & `:rw` saat pull, `--delete --include /data` untuk volume, pull berkas tanpa `--delete` + target `/`, tolak project berjalan & volume tujuan hilang, tag unik, bind luar ditolak), `tests/MigrationAgentJobTest.php` (job push/pull tanpa materialisasi artefak, payload `migration_id`/`include_files` divalidasi), `tests/MigrationEnvWiringTest.php` (compose/.env.example/agent README untuk empat key migrasi).

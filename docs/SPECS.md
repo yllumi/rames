@@ -395,6 +395,18 @@ Jalur **eksplisit** menyegarkan image prebuilt template (tanpa ini `docker compo
 
 **App yatim** (baris server dihapus): seluruh operasi ditolak fail-fast (tanpa fallback lokal), halaman detail tetap terbuka agar tab Hapus App dapat dijangkau. **Pengecualian**: `POST /apps/{id}/delete` tetap menuntaskan pembersihan lokal; teardown remote dilewati dan dilaporkan (harus dibersihkan manual di server itu). Teardown app agent membawa penanda `forget`: worker membuang proyeksi, direktori app, deploy key, dan managed env di server itu.
 
+**Adopsi app lama — op agent `adopt` (relokasi fase 3).** `adopt` adalah op job `POST /jobs` dan anggota `DeployWorkerLauncher::MODES` ⇒ otomatis ikut `AgentJobController::OPS` **dan** `capabilities` (`GET /version`) — tidak ada op "senyap". Karena `adopt` ada di `capabilities`, agen yang menjalankan kode dengan op ini melaporkannya di `GET /version`; agen lama (kode sebelum op ini) tidak melaporkannya — karena itu claim bersifat fail-closed (lihat aturan claim di bawah). **Adopsi bukan deploy.** Worker hanya: (1) menulis proyeksi app di store agent (`AgentAppProjection::upsert()`); (2) menulis managed env app **hanya** bila payload memuat field `env` — nilainya diambil dari **metadata proyeksi**, bukan rekaman job (payload job agent diredaksi `AgentJobStore`, jadi env/deploy key tidak pernah tersimpan di sana); (3) menulis deploy key hanya bila `artifacts.ssh_key` dikirim (jalur controller menuliskannya sebelum spawn; worker agent memanggil dengan `artifacts = []` karena rekaman job tidak memuat secret); lalu (4) **mengamati Engine server itu**: container berlabel `com.docker.compose.project = <nama app>` → `containers[]` (bentuk sama dengan app lokal) + `host_ports` `{service,container,host,protocol?}` dari port yang benar-benar di-publish (entri duplikat publish dual-stack IPv4/IPv6 dibuang; `protocol` hanya ditulis untuk non-`tcp`). Adopsi **tidak** clone repo, **tidak** menjalankan `docker compose up/build/down`, **tidak** menghapus direktori/volume, dan **tidak** menulis vhost Nginx. Project tidak ditemukan (Engine terbaca, tidak ada container ber-label project itu) ⇒ `status='stopped'` + pesan jelas, adopsi tetap **sukses**. Engine tidak terbaca ⇒ `observed=false`: `containers`/`status`/`host_ports` dikembalikan `null` sehingga **state lama di store agent tidak dikosongkan** (detail teknis Engine hanya masuk log lokal agent — tidak pernah path host ke control plane). **Idempoten**: adopsi ulang menimpa metadata & menyegarkan observasi, tidak menggandakan app (proyeksi `upsert` per `app.id`). **Nama app divalidasi tiga lapis**: `AgentAdoption` menormalkan `id`/`name` → `AgentAppProjection::normalizeName()` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`) → `EnvManager::assertAppName()` sebelum membentuk `env/<name>.env`. Pola itu sengaja **lebih longgar** dari slug create app (app impor/legacy boleh berhuruf besar/`.`/`_`) tetapi menjamin nilai selalu aman sebagai **satu segmen nama berkas** (menolak `/`, `\`, NUL, karakter kontrol, spasi, `.`/`..`, >128 karakter). Nama tidak aman ⇒ `InvalidArgumentException` ⇒ **400** (`invalid_request`), bukan 500 dan tanpa menyentuh disk.
+
+**Migrasi data app — op agent `migration_push`/`migration_pull` (relokasi fase 4a).** Keduanya **app-scoped**, anggota `DeployWorkerLauncher::MODES` ⇒ otomatis ikut `AgentJobController::OPS` **dan** `capabilities` (`GET /version`); migrasi memeriksa capability **fail-closed** dari registry (`servers.capabilities`, hasil Test connection) — agen lama/belum diuji ditolak, bukan ditebak. Payload job hanya `migration_id` (16 hex huruf kecil) + `include_files` (boolean); **tanpa dokumen app/env di rekaman job** dan **tanpa kredensial** — agent memakai `RESTIC_MIGRATION_REPOSITORY`/berkas passphrase miliknya sendiri. `migration_push` (server sumber) mem-backup volume project + berkas bind direktori app ke repo migrasi; `migration_pull` (server tujuan) memulihkan snapshot ke volume/berkas yang **sudah dibuat deploy target** — ia **tidak** membuat volume/direktori, **tidak** clone/artefak/container/Nginx, dan menolak bila container project masih berjalan. Tag snapshot: `rames-migration`, `migration:<id>`, `app:<name>`, `kind:volume|files`, `volume:<name>`, sehingga migrasi terisolasi satu sama lain. Detail alur: §8m.15.
+
+**Inventaris project compose server agent (`GET /inventory/apps`).** Route **agent-only** (didaftarkan hanya di mode `agent` dan hanya bila `AGENT_TOKEN` terisi, tertutup `AgentAuthMiddleware`: token + timestamp + nonce + signature) — **tanpa** sesi/CSRF, bukan UI. Respons `{code:0,data:{projects:[{project,working_dir,config_files,containers,state}],truncated}}`; sumbernya `ComposeDiscovery` (satu pemilik aturan penemuan & eksklusi: project tanpa compose dan project Rames sendiri — `rames`, `rames-agent` — tidak pernah muncul). Read-only: tidak memanggil `docker compose`, tidak menulis apa pun, tidak mengembalikan env/secret/token/PEM. Batas **200** project, sisanya ditandai `truncated`; gagal membaca Engine ⇒ **502** `{code:1,error:…,reason:'engine_failed'}` (pesan Engine tidak digemakan karena bisa memuat path host). `working_dir`/`config_files` adalah path **host** — sengaja ikut karena operator memakainya untuk mencocokkan project dengan record app, sehingga endpoint ini **hanya** untuk admin lewat CLI (`php cli/relocate.php inventory --server=<id> [--json]`); bukan untuk UI user.
+
+**Claim app lokal ke server agent (`php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]`).** Preflight **tanpa efek samping**: server ada, `kind=agent`, `enabled`, `base_url` sah; dukungan op `adopt` dibaca dari **registry** (`servers.capabilities`, hasil **Test connection**) — **fail-closed**: agen lama atau agen yang belum pernah Test connection tidak ditebak, claim ditolak dengan pesan "perbarui agen … lalu jalankan Test connection"; app `origin=folder`/`origin=imported` **tidak bisa** di-claim (`skipped` — artefaknya di host dashboard / project eksternal); app yang sudah berada di server lain ⇒ `skipped`. `--dry-run` **nol tulis store dan nol HTTP** (hanya menyusun rencana). Apply per app (atomik per app, app lain tetap diproses): set `server_id` → job `adopt` (dokumen app penuh; artefak **hanya** `ssh_key`) → tarik `GET /apps/{id}` (satu percobaan + satu tarik ulang) → terapkan **hanya state** (`status`/`stage`/`message`/`error`/`containers`/`deploy_history`/`ssl*`) dan `host_ports` **hanya bila belum ada** (diturunkan dari `containers[].ports`, karena `host_ports` tidak termasuk whitelist `APP_FIELDS`). **Dua jenis kegagalan diperlakukan berbeda**: (a) job `adopt` **gagal** ⇒ `server_id` **dikembalikan** ke nilai lama, app masuk `failed`; (b) job `done` tetapi pull state gagal (timeout/5xx/404) ⇒ `server_id` **dipertahankan** (proyeksi + env + key sudah tertulis di server target dan menunjuk server lama justru salah), `status='unknown'`, `stage='claimed'`, `message` berisi warning "state belum tersalin — jalankan Refresh/Test connection", app masuk **`claimed`** (bukan `failed`). Exit code: **1** = opsi/argumen tak dikenal atau kegagalan nyata (termasuk `claim` yang punya app `failed`); **2** = konfigurasi kurang/tidak sah (mis. `--server` wajib kosong, server tak ada/bukan agent/nonaktif, agen belum melaporkan `adopt`); **0** = sukses (termasuk `--dry-run`). App `skipped` **bukan** kegagalan.
+
+**Tampilan hasil claim.** Halaman detail app menampilkan alert info (`alert-info`, ikon `message`) bila `!$isBusy && status !== 'error' && (status='unknown' || stage='claimed' || stage='restored') && message !== ''` — **judul mengikuti `stage`**: `stage='claimed'` ⇒ **Status belum tersalin**, `stage='restored'` ⇒ **Status perlu disegarkan**, selain itu (status `unknown` tanpa stage claimed/restored) ⇒ **Status belum diketahui**. Isi alert = `message` (di-`e()`); saat app busy (`deploying`) atau `status='error'` alert **tidak** dirender (error punya alert sendiri, busy memakai panel progres). Daftar app menampilkan badge `unknown` dengan `message` sebagai tooltip (`title`).
+
+**Batasan fase 3.** Claim **belum punya UI** (CLI-only). `adopt` **tidak memindahkan data**: container lama tetap berjalan di server A; volume, direktori app, dan repo tidak disalin. Pemindahan app beserta data kini tersedia sebagai **fase 4a** lewat `php cli/relocate.php migrate` (§8m.15) — hanya untuk app managed; finalize/UI dan app `origin=folder`/`imported` **belum ada**. Ringkasan & runbook: §8m.14 dan `../DETAILS.md#jadikan-server-lama-a-agent-lalu-claim-app-nya`.
+
 ### 7.15 Halaman `/volumes` & `/apps` Sadar-Server
 
 `/apps` menampilkan kolom Server (badge agent/lokal) + filter `?server=<id>`; pilihan filter hanya dari `ServerAccess::visibleServers()`. Grant server tidak memperluas baris app (tetap `AppAccess::visible()`). `/volumes` menampilkan baris dari setiap server yang boleh dilihat + kolom Server; volume agent dibaca per server sehingga volume yatim ikut tampil; `orphaned` diputuskan control plane dari `apps.json` server itu. Non-admin tidak menghubungi server agent tanpa app terlihat; admin selalu menghubungi semua server agent. Server tak terjangkau ⇒ pesan per server, halaman tetap tampil.
@@ -759,9 +771,340 @@ UI kelola/hapus pin host dan **rotasi kunci provisioning bersama** (ganti pasang
 
 **GOTCHA (mengikat).** **Restart Docker = semua container di server itu restart — termasuk dashboard/agent — dan koneksi ke server terputus sesaat.** Jangan menjalankan aksi ini di tengah deploy; jangan menjanjikan `live-restore` sebagai penawar (ia tidak menolong bila daemon mati/gagal hidup kembali, dan tidak menyelamatkan request yang sedang berjalan). Pool baru hanya berlaku untuk network **BARU**: network lama tetap memakai subnet lamanya sampai app di-Deploy Ulang. Host tanpa `systemd-run` ⇒ aksi perbesar pool **ditolak sebelum menulis apa pun** (pesan menyuruh memperbesar manual di server); aksi prune **tetap jalan** karena tidak butuh restart.
 
+## 8m. Relokasi Dashboard & Backup State
+
+Tujuan **relokasi**: menyimpan salinan **state dashboard** (basis data SQLite, env app, deploy key, domain parkir, branding, `.env`, sertifikat) ke **repo restic terpisah** di object storage, sehingga state tetap dapat dipulihkan bila server dashboard hilang — tanpa bergantung pada volume app (§8h) atau snapshot DB lokal (§8i); lalu **memulihkannya** ke server dashboard baru. Alur teknis: `ARCHITECTURE/05-06-monitoring-update-backup.md` §5.15a (backup) & §5.15b (restore); runbook: `../DETAILS.md#backup-state-dashboard-ke-s3-relokasi` dan `../DETAILS.md#restore-dashboard-ke-server-baru-relokasi`.
+
+### 8m.1 Ruang lingkup & non-goals
+
+- **Fase 1 — backup (sudah ada)**: `cli/relocate.php init|backup|inspect`, bundle state + manifest, retensi restic, status run, timer host harian.
+- **Fase 2 — restore (sudah ada)**: `cli/relocate.php restore` di server tujuan, dijalankan **manual saat container dashboard berhenti** — preflight fail-fast, verifikasi manifest/sha256/`integrity_check`, safety snapshot DB, urutan apply (DB diganti paling akhir), re-identitas server `local`, reset state app. Rincian §8m.13.
+- **Fase 3 — server lama sebagai agent + claim app (sudah ada)**: server lama (A) didaftarkan sebagai server `kind=agent` (Add Server → Test connection), `cli/relocate.php inventory` membaca project compose yang masih berjalan di sana (read-only), lalu `cli/relocate.php claim --server=<id>` memindahkan **record** app lokal ke server itu tanpa men-deploy ulang (op agent `adopt`). Container/volume app **tidak** dipindahkan. Ringkas: §8m.14; perilaku mengikat: §7.14; runbook: `../DETAILS.md#jadikan-server-lama-a-agent-lalu-claim-app-nya`.
+- **Fase 4a — migrasi satu app beserta data (sudah ada, CLI)**: `php cli/relocate.php migrate --app=<id> --to=<server_id|local>` memindahkan **satu** app managed (`origin` bukan `folder`/`imported`) + volume project + berkas bind di dalam direktori app antar-server, lewat **repo restic migrasi ketiga** (`RESTIC_MIGRATION_REPOSITORY`) yang terpisah dari repo volume app (§8h) dan repo state dashboard (§8m). Alur, rollback, lock, tag, dan batasannya ada di **§8m.15**; alur teknis: `ARCHITECTURE/05-09-multiserver-operasional.md` §5.48; runbook: `../DETAILS.md#memindahkan-app-antar-server-beserta-data`.
+- **Belum ada — DILARANG didokumentasikan/dijanjikan sebagai tersedia**: **finalize/penghapusan sumber otomatis** setelah migrasi sukses (teardown sumber tetap manual), **UI migrasi**, migrasi app `origin=folder`/`origin=imported`, verifikasi restore otomatis, dan UI relokasi (claim & inventory masih CLI-only). Restore **tidak** menulis/mengaktifkan vhost Nginx dan **tidak** men-deploy ulang app — itu langkah manual lanjutan (§8m.13).
+- Backup state **bukan** pengganti backup volume app (§8h): volume app (named volume per app) tetap tanggung jawab §8h; backup state hanya menyalin state **dashboard** di server tempat CLI berjalan dan **tidak fan-out** ke server agent.
+
+### 8m.2 Repo terpisah & aturan passphrase
+
+- `RESTIC_STATE_REPOSITORY` **WAJIB berbeda** dari `RESTIC_REPOSITORY` (repo volume app, §8h). Alasannya: state harus dapat dipulihkan walau volume app/server hilang, retensi & umur snapshot berbeda, dan passphrase-nya pun berbeda.
+- Passphrase repo state hanya lewat **berkas**: `RESTIC_STATE_PASSWORD_FILE` (default `database/restic/state-password`, mode 0600, gitignored). Nilainya **tidak pernah** masuk argv/log/manifest. Repo yang memuat kredensial userinfo (`s3:https://user:pass@…`) **ditolak**; kredensial S3 dibaca restic dari environment container dashboard.
+- **WAJIB**: salinan passphrase repo state disimpan **di luar server** (password manager/off-site). Tanpa passphrase itu, snapshot state tidak bisa dibuka — backup menjadi tidak berguna saat server hilang.
+- **Repo migrasi ketiga**: migrasi app antar-server (§8m.15) memakai `RESTIC_MIGRATION_REPOSITORY` + passphrase `RESTIC_MIGRATION_PASSWORD_FILE` (default `database/restic/migration-password`, 0600) — **terpisah** dari kedua repo di atas. Passphrase-nya **wajib sama/dapat diakses setiap server** yang ikut migrasi (dashboard + agent sumber/target), karena snapshot ditulis di satu host dan dibaca di host lain; nilainya **DILARANG** masuk payload job/log.
+- restic dijalankan **di dalam container dashboard** (bukan helper container seperti §8h) karena proses itu sudah melihat seluruh path state; prasyarat image memuat binary `restic` sama seperti §8h.7.
+
+### 8m.3 Isi bundle
+
+Bundle dibangun di direktori staging baru (mode 0700) per run dan dihapus di `finally`:
+
+| Path di bundle | Sumber | Syarat |
+|---|---|---|
+| `db/rames.sqlite` | basis data dashboard, disalin konsisten via `VACUUM INTO` | bila berkas SQLite ada |
+| `data/env/**` | `database/env/` (env app) | **selalu** (berisi secret; tidak ada flag untuk mematikannya) |
+| `data/keys/**` | `database/keys/` (deploy key SSH) | bila ada |
+| `data/parked/**` | `database/parked/` (konten domain parkir) | bila ada |
+| `data/branding/**` | `BRANDING_DIR` (logo brand) | bila ada |
+| `data/restic/password` | passphrase repo volume app (§8h) | bila ada |
+| `data/apps/**` | `apps/` (project app hasil clone) | **opsional**: `--with-apps` atau `STATE_BACKUP_INCLUDE_APPS=true` |
+| `etc/dashboard.env` | `.env` dashboard | opsional (`--no-dotenv` / `STATE_BACKUP_INCLUDE_DOTENV=false`) |
+| `etc/letsencrypt/**` | `LETSENCRYPT_PATH` | opsional (`--no-letsencrypt` / `STATE_BACKUP_INCLUDE_LETSENCRYPT=false`) |
+| `manifest.json` | dibangun `StateBundle` | selalu |
+
+Di dalam tree yang disalin, segmen `.git`, `runtime`, `nginx-status`, `vendor` serta berkas `*.sqlite(-wal|-shm)` **dikecualikan** (state turunan/berat). Karena bundle memuat env app, private key, dan passphrase repo volume, **repo state tetap berenkripsi restic** dan akses ke bucket-nya harus diperlakukan sama sensitifnya dengan server itu sendiri.
+
+### 8m.4 Manifest (tanpa rahasia)
+
+`manifest.json` memuat: `bundle_version` (1), `created_at`, `hostname`, `app_domain`, `git_ref`, `git_commit`, `schema_version` (versi migrasi SQLite), `includes[]`, `counts{apps,users,servers,parked}` (bisa `null` bila DB tidak ada/tak terbaca — disertai `warnings[]`; bila berkas DB tidak ada, berkas **tidak** dibuat hanya untuk menghitung), daftar `servers[{id,kind,name,domain}]`, daftar `apps[{id,name,server_id}]`, `warnings[]`, dan `files[]` (`{path,bytes,sha256}` untuk berkas, `{path,type:"symlink",target}` untuk symlink).
+
+- **DILARANG** memuat token agent, PEM/kunci, password hash, nilai env, atau isi berkas rahasia — manifest hanya metadata. Path di `warnings[]` bersifat **bundle-relative** (mis. `etc/letsencrypt/live/...`), bukan path host.
+- `validateManifest()` dipakai `inspect` **dan** `restore` (fase 2, §8m.13): versi bundle, bentuk field, tipe `counts`, serta penolakan kunci terlarang.
+
+### 8m.5 CLI & exit code
+
+```bash
+php cli/relocate.php backup [--with-apps] [--no-dotenv] [--no-letsencrypt] [--dry-run]
+php cli/relocate.php init
+php cli/relocate.php inspect [--snapshot=<id|latest>]
+php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencrypt] [--dotenv=none|merge] [--dry-run]
+```
+
+`backup`/`init`/`inspect` dijalankan di dalam container dashboard yang hidup, mis. `docker exec rames-webman php cli/relocate.php backup`. **`restore` sebaliknya**: dijalankan di server **tujuan** saat container dashboard **berhenti** (§8m.13).
+
+| Kondisi | Exit | Perilaku |
+|---|---|---|
+| Sukses (`backup`/`init`/`inspect`/`restore`, termasuk `--dry-run` restore) | **0** | — |
+| `backup` dilewati: repo belum dikonfigurasi (`not_configured`), fitur dimatikan (`disabled`), atau run lain masih berjalan (`busy`) | **0** | Mencetak pesan **SKIP** ke stdout; aman untuk timer (bukan kegagalan). Bila dapat ditulis, `status.json` mencatat `last_status=skipped` + `last_skip_reason` (best-effort) |
+| Argumen/opsi tidak dikenal (usage) | **1** | Usage ke stderr |
+| Kegagalan nyata: restic gagal/timeout, snapshot id tak terbaca, manifest snapshot rusak, lock tak bisa dibuat, salin state gagal | **1** | Pesan `Gagal: …` ke stderr; bila run sudah dimulai, `status.json` mencatat `error` |
+| Konfigurasi tidak valid: semua `STATE_BACKUP_KEEP_*` = 0; `init`/`inspect` saat repo state belum dikonfigurasi | **2** | Pesan tanpa menggemakan nilai rahasia |
+
+- Exit code `restore` punya pemetaan sendiri (semua **preflight** = **2**, kegagalan saat menerapkan = **1**, `--dry-run` sukses = **0**) — tabelnya di §8m.13. Pesan preflight memakai prefiks `Konfigurasi tidak valid: …` walau sebabnya bukan kesalahan konfigurasi (mis. worker masih hidup) — itu perilaku CLI saat ini, bukan penanda jenis galat.
+- Exit code **`migrate`** juga punya pemetaan sendiri (**0** sukses/`--dry-run`; **1** lock dipegang/kegagalan nyata; **2** konfigurasi kurang/tidak sah) — rinciannya di §8m.15. Jangan menyamakan "Migrasi ditolak" (sibuk, exit 1) dengan konfigurasi salah (exit 2).
+
+- `init` idempoten (`restic cat config` sukses ⇒ no-op) dan mencetak repo + jumlah snapshot. `init`/`inspect` yang lolos pemeriksaan "terkonfigurasi" tetapi menemukan berkas passphrase tidak ada/tak terbaca berhenti sebagai kegagalan nyata (exit **1**, pesan menyebut `RESTIC_STATE_PASSWORD_FILE`).
+- `inspect` tanpa `--snapshot` mendaftar snapshot (id pendek, waktu, host, tag); dengan `--snapshot=<id|latest>` mencetak ringkasan manifest + daftar berkas (≤20 baris pertama).
+- `--dry-run` **sepenuhnya read-only**: staging di direktori temp, **tanpa** restic, tanpa lock, tanpa menulis `status.json`, dan **tidak** menuntut repo terkonfigurasi. Validasi retensi tetap dijalankan lebih dulu (semua `KEEP_*` = 0 ⇒ exit 2). `--with-apps`/`--no-dotenv`/`--no-letsencrypt` hanya berlaku untuk `backup`.
+
+### 8m.6 Konfigurasi
+
+| Env | Default | Keterangan |
+|---|---|---|
+| `RESTIC_STATE_REPOSITORY` | — | Repo restic **terpisah** untuk state; kosong ⇒ `backup` skip, `init`/`inspect` exit 2 |
+| `RESTIC_STATE_PASSWORD_FILE` | `<proyek>/database/restic/state-password` | Berkas passphrase repo state (0600); salinan wajib di luar server |
+| `STATE_BACKUP_ENABLED` | `true` | `false` ⇒ `backup` skip (timer tetap berjalan) |
+| `STATE_BACKUP_DIR` | `<proyek>/runtime/state-backup` | Direktori staging, `run.lock`, `status.json` (backup), dan `restore-status.json` (restore) |
+| `STATE_BACKUP_KEEP_DAILY` / `_WEEKLY` / `_MONTHLY` | `7` / `4` / `3` | Retensi `restic forget --prune` (tag `rames-state`); minimal satu > 0 |
+| `STATE_BACKUP_TIMEOUT` | `1800` | Timeout satu run restic di container (detik) — lihat GOTCHA §8m.8 |
+| `STATE_BACKUP_INCLUDE_DOTENV` | `true` | Hanya mengatur `.env` dashboard (`etc/dashboard.env`); env app selalu ikut |
+| `STATE_BACKUP_INCLUDE_LETSENCRYPT` | `true` | Ikutkan `LETSENCRYPT_PATH` |
+| `STATE_BACKUP_INCLUDE_APPS` | `false` | Ikutkan isi `apps/` (setara `--with-apps`) |
+| `LETSENCRYPT_PATH` | `/etc/letsencrypt` | Path sertifikat yang disalin ke `etc/letsencrypt/**` |
+
+Retensi: snapshot state diberi tag `rames-state` + `host:<hostname>` + `bundle:v1`; `forget --prune` hanya menyentuh tag `rames-state`. Kegagalan retensi **tidak** membuang snapshot yang baru dibuat — dilaporkan sebagai `retention_error`.
+
+### 8m.7 Status & lock
+
+- `runtime/state-backup/status.json` (via `JsonStore`, tanpa rahasia) menyimpan `last_run_at`, `last_status` (`ok`/`error`/`skipped`), `last_snapshot`, `last_bytes`, `last_duration_ms`, `last_files`, `last_retention_error`, `last_error`, `last_skip_reason`, serta riwayat `runs[]` (**20** run terakhir).
+- `runtime/state-backup/run.lock` dipegang `flock(LOCK_EX|LOCK_NB)`; bila run lain berjalan, run ini **skip `busy`** (bukan error).
+
+### 8m.8 Timer host
+
+- `state-backup.timer` → `state-backup.service` (`Type=oneshot`) → `/usr/local/bin/rames-state-backup.sh` → `docker exec <container> php cli/relocate.php backup`.
+- Jadwal harian **03:15** (`RandomizedDelaySec=300`, `Persistent=true`) — sengaja digeser dari `volume-backup.timer` (02:30, §8h.6) agar dua job restic tidak bertumpuk.
+- Env host `/etc/rames/state-backup.env`: `STATE_BACKUP_HOST_CONTAINER`, `DOCKER`, `STATE_BACKUP_TIMEOUT`. Installer (`install_state_backup_timer()`) **tidak menimpa** berkas ini bila sudah ada — penyesuaian operator dipertahankan saat upgrade. **DILARANG** menyimpan kredensial S3/passphrase di berkas env host ini.
+- Wrapper menolak `docker exec` bila container dashboard tidak berjalan (exit 1, pesan jelas), dan mencatat pesan khusus saat `timeout` memutus run (rc 124).
+
+> **GOTCHA — `STATE_BACKUP_TIMEOUT` punya DUA konteks.** `STATE_BACKUP_TIMEOUT` di `.env` = batas internal CLI/restic di container (default **1800** detik); `STATE_BACKUP_TIMEOUT` di `/etc/rames/state-backup.env` = batas `timeout` wrapper host (default **2100** detik). **Gejala** bila nilai wrapper ≤ nilai CLI: `docker exec` diputus sebelum CLI melaporkan timeout sendiri, log berakhir rc 124, `status.json` tidak diperbarui. **Penangkal**: wrapper selalu **lebih besar** dari nilai CLI; bila menaikkan nilai CLI, naikkan juga `/etc/rames/state-backup.env`.
+
+### 8m.9 Keamanan
+
+- Passphrase hanya via `--password-file`; status/CLI **tidak mencetak** nilai env, passphrase, token, atau isi berkas state.
+- Manifest tanpa rahasia; warning memakai path bundle-relative (tidak membocorkan path host).
+- Staging 0700; berkas yang ditulis eksplisit rahasia memakai 0600 (`etc/dashboard.env`, `data/restic/password`); izin world-accessible dari sumber tidak diwariskan (dipaksa 0640).
+- **DILARANG** menyimpan satu-satunya salinan passphrase repo state hanya di server yang di-backup; **DILARANG** memakai repo volume app (§8h) sebagai `RESTIC_STATE_REPOSITORY`.
+
+### 8m.10 Symlink (khususnya Let's Encrypt)
+
+Symlink **relatif** yang targetnya tetap di dalam root yang disalin dibuat ulang identik (target sama), sehingga layout certbot `live/<domain>/fullchain.pem → ../../archive/<domain>/…` tetap utuh dan dapat dipulihkan. Symlink **absolut** atau yang keluar root **dilewati** dan dicatat sebagai warning (path bundle-relative). Isi symlink tidak pernah diikuti (menghindari loop/escape).
+
+### 8m.11 Keterbatasan yang disengaja
+
+- **Migrasi fase 4a sudah ada sebagai CLI** (§8m.15), tetapi **finalize/UI belum**: penghapusan sumber otomatis, UI migrasi, dan migrasi app `origin=folder`/`origin=imported` tidak tersedia. **Claim** (§8m.14) tetap hanya mendaftarkan app yang **sudah berjalan** ke record server agent — tanpa memindahkan container/volume/artefak. `inspect` hanya membaca, `restore` (§8m.13) hanya memulihkan state di server tempat ia dijalankan.
+- `restore` **tidak** menulis/mengaktifkan vhost Nginx dan **tidak** men-deploy ulang app: host port & container belum ada di server baru, jadi vhost dibuat saat deploy ulang (WAJIB manual, §8m.13).
+- `apps/` hanya ikut bila diminta saat **backup** (`--with-apps`/`STATE_BACKUP_INCLUDE_APPS=true`) dan `.git/` di dalamnya dikecualikan — volume/data app tetap di §8h.
+- State yang disalin adalah state **dashboard lokal**; app di server agent tidak termasuk (backup volume agent tetap §8h.12).
+- Cache runtime (`runtime/**`) tidak ikut (turunan, dapat dibangun ulang); snapshot SQLite adalah VACUUM INTO, bukan salinan WAL mentah.
+- Timer host hanya dipasang installer di server dashboard; agent tidak memasang timer state.
+
+### 8m.12 Kriteria uji
+
+`tests/StateBackupTest.php` (staging + status tanpa rahasia, staging dihapus saat restic gagal, skip `busy`/`not_configured`, dry-run tanpa restic/status, `--with-apps` mengecualikan `.git`/`runtime`, `--no-dotenv` tetap menyalin env app, retensi semua 0 fail-fast, DB tak ada ⇒ `counts` null tanpa membuat berkas), `tests/StateBundleTest.php` (manifest tanpa rahasia + `files[]`, symlink relatif tercatat & escape jadi warning, `counts` null sah, ref git, versi/field rusak ditolak, `assertSafeRelativePath`/`safeJoin`/allowlist restore, sha256), `tests/StateResticArgvTest.php` (argv `--password-file` tanpa rahasia, retensi memetakan `--keep-*` & membuang 0, semua-0 ditolak sebelum spawn, fail-fast konfigurasi, repo ber-userinfo ditolak, parse snapshot id + timeout config, `init` idempoten, validasi ref snapshot/manifest), dan `tests/InstallShStateBackupTimerTest.php` (bash -n skrip host, isi unit service/timer, pemanggilan `install_state_backup_timer()` tepat sekali + env host tidak ditimpa). Kriteria uji **restore** (fase 2) ada di §8m.13.
+
+### 8m.13 Restore (Fase 2)
+
+`StateRestore` memulihkan bundle state dari repo **state** ke server dashboard **baru**, lalu **mengganti basis data dashboard** dengan isi bundle. Kelas: `app/library/Relocate/StateRestore.php`; CLI: `cli/relocate.php restore`; alur teknis: `ARCHITECTURE/05-06-monitoring-update-backup.md` §5.15b; runbook: `../DETAILS.md#restore-dashboard-ke-server-baru-relokasi`.
+
+**Prasyarat menjalankan.** Container dashboard tujuan **berhenti** — proses yang memegang handle DB lama tidak boleh hidup (`runtime/webman.pid` yang menunjuk proses hidup ⇒ restore ditolak dengan pesan `docker compose stop webman`). Contoh aman (satu container sekali pakai, tanpa dependency service lain):
+
+```bash
+docker compose stop webman
+docker compose run --rm --no-deps webman php cli/relocate.php restore --snapshot=latest
+docker compose start webman
+```
+
+**Opsi CLI**
+
+| Opsi | Default | Arti |
+|---|---|---|
+| `--snapshot=<id\|latest>` | `latest` | Id penuh/awalan id snapshot state, atau `latest` (snapshot terbaru) |
+| `--force` | mati | Izinkan menimpa: (a) DB tujuan yang sudah berisi, (b) berkas rahasia tujuan yang isinya berbeda, (c) direktori Let's Encrypt / `apps/` tujuan yang tidak kosong — dengan **safety snapshot** & `.bak` lebih dulu |
+| `--no-letsencrypt` | ikut | Jangan salin `etc/letsencrypt/**` (gate isi direktori tujuan juga dilewati) |
+| `--dotenv=none\|merge` | `merge` | `merge` = tambahkan kunci rahasia yang belum ada; `none` = lewati `etc/dashboard.env` sepenuhnya |
+| `--dry-run` | mati | Berhenti setelah preflight + verifikasi bundle: cetak rencana, **tanpa** menulis berkas maupun status |
+
+Opsi khusus backup (`--with-apps`, `--no-dotenv`) tetap diterima parser global tetapi **tidak berefek** pada `restore`.
+
+**Exit code**
+
+| Kondisi | Exit |
+|---|---|
+| Sukses — termasuk `--dry-run` yang lolos preflight | **0** |
+| Usage: subcommand/opsi tidak dikenal | **1** |
+| Kegagalan saat **menerapkan**: `restic restore` gagal/timeout, bundle ambigu, safety snapshot tidak bisa dibuat (backup DB lain berjalan), salin berkas/symlink gagal, ganti DB gagal | **1** (pesan `Gagal: …`) |
+| **Preflight/konfigurasi** — mode agent, repo/passphrase belum dikonfigurasi, snapshot tidak ditemukan, worker hidup, DB tujuan berisi tanpa `--force`, direktori DB/Let's Encrypt tidak writable, manifest/`bundle_version`/`schema_version`/sha256/`integrity_check` gagal, Let's Encrypt atau `apps/` tujuan tidak kosong tanpa `--force`, nilai `--dotenv` tak dikenal, tujuan berupa symlink | **2** (pesan berprefiks `Konfigurasi tidak valid: …`) |
+
+**Preflight (fail-fast, tanpa efek samping, urut)**
+
+1. **Mode agent ditolak** — restore hanya di kontrol plane (`RAMES_MODE=dashboard`).
+2. **Repo & passphrase state** wajib terkonfigurasi (`RESTIC_STATE_REPOSITORY`, `RESTIC_STATE_PASSWORD_FILE`). Kegagalan pada langkah 1–2 **tidak** menulis `restore-status.json` (direktori status tidak dibuat).
+3. **Snapshot** diresolusi (`latest` atau awalan id → id penuh; repo tanpa snapshot ⇒ tolak).
+4. **Worker dashboard mati** (`runtime/webman.pid` hidup ⇒ tolak; pid kosong/mati diabaikan).
+5. **DB tujuan berisi** (tabel inti `apps_apps`/`auth_users`/`billing_users` punya baris) tanpa `--force` ⇒ tolak.
+6. **Writability** direktori basis data tujuan (+ direktori Let's Encrypt tujuan bila ada & `--letsencrypt`).
+7. **Unduh bundle** ke staging 0700 di direktori temp (`rames-restore-<waktu>-<hex>`, selalu dihapus di `finally`), lalu cari root bundle (lihat di bawah).
+8. **Manifest**: `validateManifest()` (bentuk field, `bundle_version`) + `schema_version` **tidak boleh lebih baru** dari `SchemaMigrations::LATEST` (bila lebih baru: perbarui dashboard lewat self-update lalu ulangi).
+9. **sha256 tiap berkas** dan bentuk symlink (target relatif, tetap di dalam root; path di luar allowlist `db|data|etc` ditolak).
+10. **`PRAGMA integrity_check`** pada `db/rames.sqlite` bundle, dibuka **read-only** (tidak membuat berkas/migrasi).
+11. **Gate Let's Encrypt**: bila bundle memuat `etc/letsencrypt/**` dan `--letsencrypt`, direktori tujuan wajib ada; **tidak kosong tanpa `--force` ⇒ tolak**.
+12. **Gate `data/apps`**: bila bundle memuat `data/apps/**` dan `apps/` tujuan tidak kosong tanpa `--force` ⇒ tolak.
+13. **Rencana `.env`**: tujuan `.env`/`.env.restored` berupa symlink ⇒ tolak.
+
+`--dry-run` berhenti di sini: mencetak snapshot, isi manifest ringkas (`schema_version`, host, domain), jumlah berkas/byte, apakah Let's Encrypt ikut, kunci `.env` yang **akan** ditambahkan, dan direktori safety snapshot yang akan dipakai — **tanpa** safety snapshot, tanpa menulis berkas, dan **tanpa** `restore-status.json`.
+
+**Urutan apply (penting, jangan diubah)**
+
+1. **Safety snapshot DB** (`DbBackup::run('pre-relocate-restore')` → `deploy.db_backup_dir`, default `<direktori SQLite>/backup`) — hanya bila `--force` **dan** berkas DB tujuan sudah ada, dan selalu **sebelum** apa pun ditimpa. Bila backup DB lain sedang berjalan (skip `busy`) ⇒ restore dibatalkan.
+2. **Salin data**: `data/env/**` → `database/env/`, `data/keys/**` → `database/keys/`, `data/parked/**`, `data/branding/**`, `data/restic/password`, `data/apps/**`.
+3. **Merge `.env`** (lihat tabel semantik di bawah).
+4. **Let's Encrypt** (`etc/letsencrypt/**`, termasuk symlink `live/`).
+5. **Ganti basis data atomik — PALING AKHIR**: salin ke berkas temp di direktori yang sama (0600), `SqliteDatabase::reset()`, `rename()`, lalu buang `rames.sqlite-wal`/`-shm` lama.
+6. **Re-identitas server `local`** (butuh DB baru).
+7. **Reset state turunan app** (butuh DB baru).
+8. **Bersihkan cache runtime** yang menunjuk host lama.
+9. **Tulis status** + warning (termasuk peringatan vhost belum ditulis).
+
+Konsekuensi yang disengaja: kegagalan menyalin berkas (langkah 2–4) **tidak** merusak DB lama; DB baru tidak pernah tertinggal bersama data lama.
+
+**Berkas terlindungi (tidak pernah ditimpa tanpa `--force`)**
+
+| Path bundle | Tujuan di server baru | Tanpa `--force` | Dengan `--force` |
+|---|---|---|---|
+| `data/restic/password` | `database/restic/password` (passphrase repo **volume** server tujuan) | target dipertahankan; versi bundle ditulis `password.restored` (0600) + warning | `password.bak` (0600) lalu timpa |
+| `data/env/**` | `database/env/**` | target dipertahankan; `<nama>.restored` (0600) + warning | `<nama>.bak` (0600) lalu timpa |
+| `data/keys/**` | `database/keys/**` | idem | idem |
+
+- Isi **identik** ⇒ **no-op** (tidak ada `.restored`/`.bak`, tanpa warning).
+- Nama `.bak`/`.restored` **tetap** (bukan `.bak.<hex>`) supaya restore berulang tidak menumpuk salinan. `<nama>.bak` menyimpan salinan **pra-restore terakhir** — `--force` berikutnya **menimpanya** (bukan riwayat); jangan mengandalkannya sebagai arsip. Berkas `.restored`/`.bak` **tidak** ikut dipakai runtime — hanya untuk ditinjau operator.
+- **Branding** (`data/branding/**`) **ditimpa** versi bundle; bila isinya berbeda, warning dicatat.
+- Nama berkas passphrase repo volume `password` sengaja **dilindungi**: bila tertimpa passphrase server baru, backup volume yang dibuat server itu tidak akan bisa dibuka lagi (GOTCHA §5.15b).
+
+**Semantik `--dotenv`**
+
+- `merge` (default): hanya kunci rahasia dari `etc/dashboard.env` yang **belum ada** di `.env` tujuan yang ditambahkan. Allowlist persis: `SESSION_SECRET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `RESTIC_REPOSITORY`, `RESTIC_PASSWORD_FILE`, `CLOUDFLARE_CREDS`, ditambah prefiks `DUITKUG_`, `DUITKU_`, `SMTP_`. Kunci lain — termasuk `APP_DOMAIN`, `APP_PORT`, `PORT_RANGE_*`, `RAMES_*`, dan semua kunci path/identitas server baru — **tidak pernah** ditimpa (kunci yang sudah ada juga tidak).
+- Setiap mode `merge` (bila bundle memuat `etc/dashboard.env`) **selalu** menulis `<base>/.env.restored` (0600) berisi hasil merge lengkap untuk ditinjau operator; nilai rahasia tidak pernah dicetak ke stdout/log.
+- `none`: `etc/dashboard.env` dilewati seluruhnya; `.env` tujuan tidak disentuh dan `.env.restored` **tidak** dibuat.
+
+**Re-identitas server `local`** (baris `servers` id `local`)
+
+- `name` ← hostname server baru (`gethostname()`).
+- `domain` ← `APP_DOMAIN` dari `.env` server baru (fallback `deploy.app_domain`).
+- `port_range` ← `PORT_RANGE_START`/`PORT_RANGE_END` (fallback `deploy.port_range`).
+- `id` dan `kind` **tidak** berubah; baris server **agent** (termasuk token/PEM) ikut apa adanya dari DB bundle. Bila snapshot tidak punya baris `local`, baris itu dibuat ulang (`ServerStore::local()`).
+
+**Reset state app** (semua app hasil restore)
+
+- `status=unknown`, `stage=restored`, `message` penanda, `containers=[]`, `host_ports` **dihapus** (dialokasikan ulang saat deploy), status SSL dibersihkan (`ssl_status=unknown`; `ssl_stage`/`ssl_message`/`ssl_error`/`ssl_expires_at` dihapus).
+- `deploy_history` **dipertahankan** + entri baru `action='restore'` dengan `status='info'` (bukan deploy aktif — tidak dianggap versi aktif oleh `resolveActiveSha()`); `sha` hanya konteks riwayat dari `git_commit` bundle.
+- `server_id`, nama, subdomain, dan metadata domain **tidak** berubah.
+
+**Vhost Nginx tidak ditulis.** Restore tidak membuat/mengaktifkan config vhost: `containers`/`host_ports` sengaja kosong sehingga `proxy_pass 127.0.0.1:<port>` akan menunjuk port yang salah. Bila ada app lokal ber-`primary_port > 0`, warning dicatat; **vhost dibuat saat deploy ulang**.
+
+**Cache runtime** yang dibersihkan (best-effort, hanya isinya): `agent-tls`, `agent-jobs`, `terminal`, `adminer-helper`, `adminer-proxy`, `files-transfer`, `sessions`. **TIDAK** disentuh: `runtime/backup`, `runtime/db-backup`, `runtime/state-backup`.
+
+**Bundle root yang diterima** (hasil `restic restore --target <staging>`), **berurutan**:
+
+1. `manifest.json` **tepat di root target** — dipakai langsung, tanpa heuristik.
+2. Kandidat yang cocok **pola turunan `STATE_BACKUP_DIR`** yang dikonfigurasi (path relatif terhadap `base_path` bila di bawahnya): tepat satu ⇒ dipakai; lebih dari satu ⇒ **`Bundle hasil restore ambigu`** (exit **1**).
+3. Fallback **pola umum** `…/staging/<14 digit>(-<hex 4–16>)?/manifest.json`: tepat satu ⇒ dipakai; lebih dari satu ⇒ **ambigu** (exit **1**).
+4. Selain itu ⇒ error "tidak memuat manifest yang sah".
+
+Kandidat di luar kedua pola **tidak pernah** dipilih. Batas yang disengaja: `manifest.json` "decoy" **tunggal** di path umum tetap diterima bila tidak ada kandidat turunan — snapshot tidak memberi info pembeda, jadi menolaknya akan memblokir bundle yang sah. Kedalaman pencarian dibatasi 12 level.
+
+**Status**
+
+- `STATE_BACKUP_DIR/restore-status.json` (default `runtime/state-backup/restore-status.json`, via `JsonStore`, **tanpa rahasia**).
+  - Sukses (`status:'ok'`): `at`, `snapshot`, `bundle_created_at`, `bundle_hostname`, `bundle_app_domain`, `schema_version`, `files`, `bytes`, `counts`, `apps_reset`, `letsencrypt`, `dotenv`, `dotenv_added[]`, `safety_snapshot` (path atau `null`), `server{name,domain,port_range}`, `warnings[]`, `duration_ms`, `error:null`.
+  - Gagal (`status:'error'`): `at`, `snapshot`, `error` (pesan tersanitasi), `safety_snapshot`, `updated_at` — agar restore setengah jadi tidak hilang tanpa jejak.
+- `--dry-run` **tidak** menulis status. Penulisan status bersifat **best-effort/telemetri, bukan bagian transaksi**: bila direktori status tidak writable, restore **tetap berjalan** dan kegagalan itu hanya berarti **tidak ada jejak** status (tidak membatalkan/menggagalkan restore).
+- Hanya **satu** status terakhir yang disimpan: status `error` **menimpa** status sukses sebelumnya (tidak ada riwayat `last_success` terpisah).
+
+**Langkah lanjutan setelah restore (manual, belum otomatis)**
+
+1. `docker compose start webman` (reload Nginx terjadi saat container start), lalu login memakai user dari DB bundle.
+2. **Deploy ulang** tiap app lokal agar container/host port dialokasikan dan vhost Nginx ditulis.
+3. SSL: terbitkan ulang (HTTP-01 setelah DNS mengarah ke server baru) atau pakai sertifikat yang ikut di bundle (`etc/letsencrypt/**`).
+4. Daftarkan server lama (A) sebagai **agent** di registry lalu **claim** app-nya — **sudah ada** (fase 3, §8m.14); container lama tetap berjalan di server A dan **tidak** dipindahkan. Pemindahan app beserta data tersedia terpisah sebagai **fase 4a** (`php cli/relocate.php migrate`, §8m.15) untuk app managed; finalize/UI belum ada.
+
+**Kriteria uji (§8m.13)**
+
+`tests/StateRestoreTest.php`: dry-run membangun rencana tanpa menulis apa pun; DB tujuan berisi ditolak tanpa `--force`; `--force` membuat safety snapshot (`last_reason=pre-relocate-restore`) **sebelum** DB diganti; sha256 tidak cocok & DB bundle rusak membatalkan sebelum DB ditimpa; worker hidup ⇒ tolak; symlink escape/path traversal di manifest ditolak; symlink relatif dibuat ulang identik & restore berulang idempoten; berkas biasa di posisi symlink ditolak sebelum menulis; `--no-letsencrypt` tidak menyentuh direktori sertifikat; mode berkas rahasia 0600; `.env` hanya menambah kunci rahasia yang belum ada & `--dotenv=none` melewati; re-identitas `local` dari config baru; reset app (status/stage/`containers`/`host_ports`/SSL) dengan riwayat+server+domain tetap dan entri `restore` **bukan** deploy aktif; status tanpa rahasia; cache runtime dibersihkan sementara `backup`/`db-backup` aman; snapshot tak dikenal/invalid & `--dotenv` invalid ditolak sebelum spawn; passphrase repo volume tujuan dipertahankan (+`password.restored`) atau di-`.bak` dengan `--force`; kolisi env/keys tidak ditimpa tanpa `--force` dan isi identik = no-op; direktori Let's Encrypt tidak kosong ditolak lalu diganti + warning dengan `--force`; kegagalan salin meninggalkan DB lama utuh + status `error`; decoy manifest diabaikan; kandidat ganda ditolak ambigu; `STATE_BACKUP_DIR` kustom dikenali; kegagalan preflight menulis status `error` kecuali pada `--dry-run`; kegagalan konfigurasi repo tidak membuat direktori status.
+
+### 8m.14 Claim Server Lama & Inventaris App (Fase 3)
+
+Setelah restore (§8m.13), dashboard hidup di server **C** sementara server **A** (dulu dashboard) masih menjalankan container app-nya. Fase 3 menyelaraskan **record** app: A didaftarkan sebagai server `kind=agent`, lalu app lokal di-*claim* ke A — **tanpa** deploy ulang, tanpa memindahkan container/volume/artefak. Perilaku mengikat (op `adopt`, route inventaris, validasi nama tiga lapis, dua jalur kegagalan, exit code, tampilan UI) ada di **§7.14**; bagian ini hanya ringkasan alur + cara memakainya. Alur teknis: `ARCHITECTURE/05-09-multiserver-operasional.md` §5.47; runbook: `../DETAILS.md#jadikan-server-lama-a-agent-lalu-claim-app-nya`.
+
+**Perintah**
+
+```bash
+# read-only: project compose yang masih berjalan di server A (path host; admin/CLI)
+php cli/relocate.php inventory --server=<idA> [--json]
+
+# rencana tanpa tulis/HTTP
+php cli/relocate.php claim --server=<idA> --dry-run
+
+# klaim semua app lokal, atau satu app
+php cli/relocate.php claim --server=<idA> [--app=<idApp>]
+```
+
+**Prasyarat**: server A sudah **Add Server → Test connection** (capabilitas `adopt` dibaca dari **registry**, bukan ditebak) dan app yang di-claim **bukan** `origin=folder`/`origin=imported`.
+
+**Ringkasan keluaran** `claim`: `claimed[]`, `skipped[]`, `failed[]`, `dry_run`. `claimed` berisi `{app,name,server_id,status,containers,message,warning}` — `warning` terisi bila job `adopt` sukses tetapi state belum tersalin (app tetap `claimed`, `status='unknown'`, `stage='claimed'`).
+
+**Kriteria uji (§8m.14)**
+
+`tests/AgentAdoptionTest.php` (proyeksi + managed env dari metadata, deploy key hanya bila dikirim, observasi `containers`/`host_ports` + dedupe dual-stack, project tidak ada ⇒ `stopped`, Engine mati ⇒ `observed=false` & state lama dipertahankan, idempoten, nama tak aman ditolak), `tests/AgentInventoryTest.php` (bentuk respons, eksklusi project Rames, plafon/`truncated`, Engine gagal ⇒ 502, tanpa env/secret), `tests/ClaimServiceTest.php` (preflight server/folder/imported/server lain, dry-run tanpa tulis/HTTP, revert `server_id` hanya saat job gagal, jalur `claimed+warning` tanpa revert, `host_ports` hanya bila kosong, ringkasan tanpa secret), `tests/CliDeployAdoptTest.php` (subproses worker `adopt`: tanpa `docker compose`, state `null` tidak mengosongkan store), `tests/CliRelocateClaimTest.php` (exit code 1/2, `inventory` non-agent ⇒ exit 2, ringkasan CLI), dan `tests/AgentModeTest.php` (route `GET /inventory/apps` terdaftar di mode agent, tidak ada di dashboard).
+
+### 8m.15 Migrasi App antar-Server (Fase 4a)
+
+Memindahkan **satu** app managed beserta datanya ke server lain: record app (control plane), **volume project**, dan **berkas bind di dalam direktori app**. Container **tidak** disalin — target membuat container baru lewat deploy; container/berkas sumber tidak diubah. Alur teknis: `ARCHITECTURE/05-09-multiserver-operasional.md` §5.48; runbook: `../DETAILS.md#memindahkan-app-antar-server-beserta-data`.
+
+**CLI**
+
+```bash
+php cli/relocate.php migrate --app=<id> --to=<server_id|local> \
+  [--no-data] [--dry-run] [--keep-target-on-failure]
+```
+
+- `--to=local` memindahkan app agent → server dashboard; `--to=<server_id>` sebaliknya/antar-agent.
+- `--no-data` melewati push/pull data; app sumber **tetap dihentikan** agar tidak berjalan ganda, dan rollback men-start-nya kembali.
+- `--dry-run` berhenti setelah preflight: **tanpa** lock, **tanpa** rekaman, **tanpa** efek samping; status ringkasan `planned`.
+- `--keep-target-on-failure` membiarkan target ter-deploy saat rollback (default: target di-teardown).
+
+**Repo migrasi (ketiga).** `RESTIC_MIGRATION_REPOSITORY` + `RESTIC_MIGRATION_PASSWORD_FILE` (default `database/restic/migration-password`, 0600, gitignored), `MIGRATION_TIMEOUT` (default `3600` detik), `MIGRATION_IMAGE` (kosong ⇒ `VOLUME_BACKUP_IMAGE` ⇒ image container dashboard). Repo **terpisah** dari `RESTIC_REPOSITORY` (volume per-server) dan `RESTIC_STATE_REPOSITORY` (state dashboard). Passphrase **wajib sama/dapat diakses setiap server** yang ikut migrasi (dashboard + agent sumber/target) dan disimpan di luar server; ia **DILARANG** masuk payload job/log/manifest — hanya `--password-file`. Kredensial S3 tidak pernah disalin: server yang menjalankan restic memakai environment/berkasnya sendiri. Repo harus sudah di-`init` (tidak ada subcommand `init` khusus migrasi).
+
+**Op agent & payload.** `migration_push` (server sumber) dan `migration_pull` (server tujuan) adalah anggota `DeployWorkerLauncher::MODES` ⇒ otomatis masuk `AgentJobController::OPS` dan `capabilities` (`GET /version`). Payload job sempit: `{migration_id: <16 hex>, include_files: bool}`; **tanpa dokumen app/env** dan **tanpa kredensial**. Job migrasi tidak clone repo, tidak menulis artefak app (compose/direktori), dan tidak menyentuh container/Nginx — proyeksi metadata app di store agent tetap diperbarui controller seperti op lain. Di agent, env migrasi diletakkan di **wilayah preserved** `secrets/agent.env` (setelah `# rames-installer:preserved`) lalu container **di-recreate** — `restart` tidak cukup karena `env_file` dibaca saat create.
+
+**Tag snapshot.** Setiap snapshot membawa `rames-migration`, `migration:<id>`, `app:<name>`, `kind:volume|files`, dan `volume:<name>` (khusus volume). `migration:<id>` mengisolasi snapshot antar-migrasi; pull mencari snapshot berdasarkan tag itu, bukan hanya nama app.
+
+**Alur `MigrationService::migrate`** (semua langkah dicatat `MigrationLog`):
+
+1. **Preflight fail-fast** (tanpa efek samping): app ada; `origin` managed (`folder`/`imported` ditolak); sumber ≠ target; server sumber/target dikenal & `enabled`; capability `migration_push` (sumber agent) / `migration_pull` (target agent) **fail-closed** dari registry; repo migrasi terkonfigurasi di control plane; target tidak bentrok nama/domain/host port/prefix container; bila data ikut, bind sumber lokal di luar direktori app ditolak. `--dry-run` berhenti di sini.
+2. Catat rekaman `running`, ambil **lock per app**, snapshot state sumber untuk rollback.
+3. **Stop** app di sumber.
+4. **Push** data dari sumber (volume `:ro`, berkas `<appDir>:/data:ro`) ke repo migrasi.
+5. **Switch** `server_id` (atomik): `status=unknown`, `stage=migration`, `containers=[]`, `error=null`, `host_ports` dihapus.
+6. **Deploy** di target — volume project dibuat **kosong**; artefak/compose dibuat di server target.
+7. Bila data: **stop target → pull** (restore volume `:rw`, berkas) **→ start target**.
+8. Tarik state eksekusi target, tandai rekaman + ringkasan `done`.
+
+**Rollback.** Kegagalan **sebelum** switch: app sumber di-start kembali, tanpa teardown (tidak ada perubahan record). Kegagalan **setelah** switch: `server_id` dikembalikan, field state sumber + **`host_ports` kustom** dipulihkan dari snapshot internal, app sumber di-start, state ditarik ulang bila sumber agent, lalu target di-teardown kecuali `--keep-target-on-failure`. Record tetap `status=error` dengan `rolled_back=true` (tidak ada status `rolled_back` terpisah); CLI mencetak "gagal & di-rollback". Snapshot/data sumber **tidak pernah** dihapus — rollback hanya membaca repo.
+
+**Lock & exit code.** Lock per app: `runtime/relocate/migrations/.lock.<appId>` (`flock` `LOCK_EX|LOCK_NB`, non-blocking). App `status=deploying` atau `stage=migration` ditolak sebagai sibuk. Pemetaan CLI: **0** = sukses/`--dry-run`; **1** = lock dipegang proses lain (pesan "Migrasi ditolak") atau kegagalan migrasi nyata; **2** = konfigurasi kurang/tidak sah (`--app`/`--to` kosong, preflight `InvalidArgumentException`, direktori/berkas lock tidak bisa disiapkan — masalah I/O/konfigurasi, bukan "app sibuk").
+
+**Kebenaran path — WAJIB `--target /`.** Bind direktori app di helper adalah `<appDir>:/data`, sehingga snapshot berkas berisi path absolut `/data/<rel>`. Restore **wajib** `--target /` agar hasilnya kembali ke `<appDir>/<rel>`. `--target /data` menghasilkan `<appDir>/data/<rel>` (dobel) dan **DILARANG**. Volume memakai `restoreVolume` (`--target / --delete --include /data`); berkas memakai `restorePaths` (`--target /`, include path yang sama, **tanpa** `--delete`) supaya path lain di direktori app tidak tersentuh. `.git` dikecualikan dari backup.
+
+**Penolakan preflight (tanpa efek samping).** `origin=folder`/`imported`; sumber = target; server tak dikenal/nonaktif/`base_url` cacat; capability tidak dilaporkan (perbarui agen lalu Test connection); repo migrasi belum dikonfigurasi; nama app/domain/custom domain/host port/prefix container bentrok di target; bind absolut/`~`/variabel tak dikenal di luar direktori app — daftar path disebutkan, kecuali migrasi dijalankan `--no-data`. Opsi `allow_outside_binds` **tidak didukung** (ditolak eksplisit); data di luar direktori app harus dipindahkan manual atau gunakan `--no-data`. Sumber agent memeriksa bind luar saat job `migration_push` berjalan (dry-run hanya memberi warning).
+
+**Status & rekaman.** `runtime/relocate/migrations/<id>.json` (via `JsonStore`, atomik + `flock`) memuat `migration_id`, `status` (`running|done|error`), `app_id`, `name`, `from`, `to`, `include_data`, `keep_target_on_failure`, `created_at`, `steps[]`, `snapshots{volumes,files}`, `warnings[]`, `error`, `rolled_back`, `finished_at`; `<id>.log` mencatat satu baris per langkah (`[waktu] [stage] pesan`). **Tanpa secret**: tidak ada passphrase/token/nilai env/isi snapshot.
+
+**Belum ada.** Finalize/penghapusan sumber otomatis (teardown sumber manual), UI migrasi, migrasi app `origin=folder`/`imported`, dan retry otomatis. Jangan menjanjikan salah satunya.
+
+**Kriteria uji (§8m.15)**
+
+`tests/MigrationServiceTest.php` (alur sukses stop→push→switch→deploy→pull→state; `--no-data`; rollback sebelum switch dan setelah switch + `server_id`/state/`host_ports` pulih; `--keep-target-on-failure`; folder/imported & server sama ditolak tanpa efek samping; repo belum dikonfigurasi & target tanpa capability ditolak; app `deploying`/`stage=migration` sibuk; lock konkuren, kegagalan setup/open lock = `InvalidArgumentException` bukan busy, lock dilepas saat sukses/gagal; dry-run tanpa lock/tulis; id unik), `tests/MigrationResticArgvTest.php` (push volume `:ro` + tag lengkap tanpa secret argv, tolak project berjalan sebelum restic, pull volume `--delete --include /data` hanya ke volume yang sudah ada, rencana berkas menolak bind luar/variabel tak dikenal, push berkas hanya path dalam + exclude `.git`, pull berkas tanpa `--delete` dan target `/` menghasilkan path app-relatif, tag unik & bentuk id divalidasi), `tests/MigrationAgentJobTest.php` (job push/pull diterima tanpa materialisasi artefak, `migration_id` salah/hilang ⇒ 400 tanpa job/spawn, `include_files` non-boolean ⇒ 400), `tests/MigrationEnvWiringTest.php` (empat key compose/.env.example, repo migrasi tidak dialiaskan ke repo volume/state, passphrase tidak dicontohkan bernilai, agent README menyebut wilayah operator + recreate).
+
 ## 9. Environment Variables (`.env`)
 
-Daftar lengkap, default, dan komentar ada di **`../DETAILS.md#konfigurasi-env`**; jangan menduplikasi tabel di sini. Yang mengikat: **namespace terpisah dan DILARANG dicampur** — `VOLUME_BACKUP_*`/`RESTIC_*`/`AWS_*` (volume app) vs `DB_BACKUP_*`/`RAMES_DB_*` (SQLite dashboard) vs `BACKUP_*` (usang). **Rahasia tidak pernah di repo/log/UI**: `AGENT_TOKEN`, `BILLING_DUITKU_API_KEY`, kredensial S3, passphrase restic; token/PEM agent tidak ditampilkan ulang. Agent membaca env-nya sendiri (`secrets/agent.env`, 0600); control plane tidak mengirim kredensial lewat payload. `ADMIN_EMAIL` wajib di **setiap** server yang menerbitkan sertifikat. `APP_DOMAIN`/`PORT_RANGE_*` adalah sumber kebenaran server `local`; `servers.domain`/`port_range` untuk server agent. Perubahan env butuh **recreate** container (bukan restart) karena dibaca saat start. `RAMES_MODE=dashboard|agent`; tanpa `AGENT_TOKEN` di mode agent, route agent tidak didaftarkan (fail-closed).
+Daftar lengkap, default, dan komentar ada di **`../DETAILS.md#konfigurasi-env`**; jangan menduplikasi tabel di sini. Yang mengikat: **namespace terpisah dan DILARANG dicampur** — `VOLUME_BACKUP_*`/`RESTIC_*`/`AWS_*` (volume app) vs `DB_BACKUP_*`/`RAMES_DB_*` (SQLite dashboard) vs `RESTIC_STATE_*`/`STATE_BACKUP_*` (backup **state dashboard**/relokasi, §8m — `RESTIC_STATE_PASSWORD_FILE` berbeda dari `RESTIC_PASSWORD_FILE`) vs `RESTIC_MIGRATION_*`/`MIGRATION_*` (migrasi app antar-server fase 4a, §8m.15 — repo/passphrase **ketiga**) vs `BACKUP_*` (usang). **Rahasia tidak pernah di repo/log/UI**: `AGENT_TOKEN`, `BILLING_DUITKU_API_KEY`, kredensial S3, passphrase restic; token/PEM agent tidak ditampilkan ulang. Agent membaca env-nya sendiri (`secrets/agent.env`, 0600); control plane tidak mengirim kredensial lewat payload. `ADMIN_EMAIL` wajib di **setiap** server yang menerbitkan sertifikat. `APP_DOMAIN`/`PORT_RANGE_*` adalah sumber kebenaran server `local`; `servers.domain`/`port_range` untuk server agent. Perubahan env butuh **recreate** container (bukan restart) karena dibaca saat start. `RAMES_MODE=dashboard|agent`; tanpa `AGENT_TOKEN` di mode agent, route agent tidak didaftarkan (fail-closed).
 
 ## 10. Struktur Direktori
 
@@ -790,6 +1133,7 @@ Struktur rinci ada di `./ARCHITECTURE.md` dan `../DETAILS.md#struktur-direktori-
 Sisa pekerjaan **aktual** (yang sudah selesai tidak dicantumkan):
 
 - **Gateway Docker generik `/docker/*`** di agent — saat ini operasi per-resource memakai route khusus.
+- **Finalize migrasi app antar-server (relokasi fase 4a)** — pemindahan app + data **sudah ada** lewat `php cli/relocate.php migrate` (§8m.15); yang belum: penghapusan/teardown **sumber** otomatis setelah verifikasi, UI migrasi, migrasi app `origin=folder`/`origin=imported`, dan retry otomatis. `claim` (§8m.14) tetap hanya menyelaraskan **record** app yang sudah berjalan.
 - **Purge volume server agent** — belum ada op/job; `purge_orphans` lokal-only, baris agent `can_purge=false`.
 - **Field volume agent** (driver/mountpoint/dibuat) — kontrak `GET /backups/volumes` masih `{name, project, app_id, orphaned}`; ukuran volume dibaca lewat endpoint terpisah `GET /system/volume-usage`.
 - **Higienitas pesan galat worker** — `apps.error`/log deploy, `log_tail` template pull, dan log billing `AppStopper` masih bisa memuat galat agent mentah.

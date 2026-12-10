@@ -221,3 +221,92 @@ flowchart TD
 > **WAJIB — jangan prune riwayat saat peta counts kosong (`[]`).** Gejala: seluruh riwayat hilang dari tab **Arsip** setelah refresh/run padahal snapshot masih ada di S3. Sebab: repo restic yang terjangkau tetapi kosong / salah bucket mengembalikan peta counts `[]`, yang **tak dapat dibedakan** dari "seluruh snapshot habis"; mem-prune berdasarkan itu akan menghapus semua entri. Penangkal: `BackupRegistry::syncCounts()` memperlakukan peta kosong `[]` sebagai **"tidak diketahui" ⇒ mutasi tidak dijalankan sama sekali** (bukan hanya jangan prune); peta `null` bahkan **tidak** dipanggilkan (dilewati lebih dulu oleh `VolumeBackupService::syncRegistryCounts()`). Prune hanya sah bila peta non-kosong. Konsekuensi yang disengaja: repo benar-benar kosong → entri tertinggal `snapshots: 0` tanpa tombol Restore (lebih aman daripada kehilangan riwayat); pembersihan manual lewat `remove()`. `BackupRegistry::syncCounts([])` karenanya **no-op**.
 
 > **WAJIB — seluruh endpoint arsip admin-only (404), bukan 403.** `GET /api/backups/archive/snapshots`, `POST /backups/archive/restore`, dan `GET /backups/archive/sql` memberi **404** ke non-admin (satu pintu `is_admin()`; keberadaan endpoint tidak bocor), dan `data.archived` pada `GET /api/backups/status`/`POST /backups/refresh` bernilai `[]` untuk non-admin (`archivedRows(..., false)`). **DILARANG** menaruh cek otorisasi hanya di view/tombol — server tetap menolak.
+
+## 5.15a Backup State Dashboard ke S3 (relokasi)
+
+Fase 1 **relokasi dashboard** (SPECS §8m): menyalin **state dashboard** — SQLite `rames.sqlite`, `database/env|keys|parked`, branding, passphrase repo volume, `.env` dashboard, Let's Encrypt, opsional `apps/` — ke **repo restic terpisah** dari repo volume (§5.15). Tidak ada UI: seluruh operasi lewat CLI di dalam container, dipicu timer host. **Pemulihan (fase 2) ada di §5.15b**; **fase 3 (server lama sebagai agent + claim app) ada di §5.47**; **fase 4a (migrasi app + data antar-server) ada di §5.48** — memakai repo migrasi **ketiga** yang terpisah dari repo state ini.
+
+```mermaid
+flowchart TD
+    T["state-backup.timer 03:15 (+300 dtk)"] --> W["host/relocate-backup.sh<br/>cek container running → timeout 2100 dtk"]
+    W --> D["docker exec rames-webman<br/>php cli/relocate.php backup"]
+    D --> SB[StateBackup::run]
+    SB -->|"enabled=false / repo kosong / lock busy"| SKIP["SKIP → exit 0<br/>status.json: skipped"]
+    SB --> STG["staging 0700 (runtime/state-backup/staging)<br/>VACUUM INTO db/rames.sqlite<br/>env/keys/parked/branding/restic password<br/>etc/dashboard.env + letsencrypt (opsional)<br/>data/apps (--with-apps)"]
+    STG --> MAN["StateBundle::buildManifest<br/>manifest.json TANPA rahasia<br/>(symlink relatif dipertahankan)"]
+    MAN --> SR[StateRestic: restic backup --json<br/>--password-file · tag rames-state]
+    SR --> S3[("S3 — repo state (terenkripsi)")]
+    SR --> RET["restic forget --prune --tag rames-state<br/>--keep-daily/weekly/monthly"]
+    RET --> STAT["runtime/state-backup/status.json<br/>(20 run terakhir)"]
+    MAN -. dry-run .-> DRY["tanpa restic/status<br/>staging di /tmp"]
+    INS["php cli/relocate.php inspect [--snapshot=]"] --> SR2["restic snapshots / dump manifest"]
+    INIT["php cli/relocate.php init"] --> SR3["restic init (idempoten)"]
+```
+
+**Kontrak CLI** (`cli/relocate.php`): `backup [--with-apps] [--no-dotenv] [--no-letsencrypt] [--dry-run]`, `init`, `inspect [--snapshot=<id|latest>]`. Exit **0** sukses **dan** saat SKIP (repo belum dikonfigurasi/dimatikan/lock busy — aman untuk timer); **1** kegagalan nyata/usage; **2** konfigurasi tidak valid (semua `STATE_BACKUP_KEEP_*` = 0, atau `init`/`inspect` tanpa repo). `--dry-run` sepenuhnya read-only: staging di direktori temp, tanpa restic, tanpa lock, tanpa menulis status — tetapi tetap memvalidasi retensi lebih dulu.
+
+**Poin kunci**
+
+1. **Repo & passphrase terpisah**: `RESTIC_STATE_REPOSITORY` ≠ `RESTIC_REPOSITORY` (§5.15) dan ≠ `RESTIC_MIGRATION_REPOSITORY` (fase 4a, §5.48). Passphrase hanya lewat `--password-file` (`RESTIC_STATE_PASSWORD_FILE`, default `database/restic/state-password`); repo ber-userinfo ditolak. **Satu-satunya salinan passphrase wajib disimpan di luar server** — tanpa itu snapshot tidak dapat dibuka saat server hilang.
+2. **restic berjalan di container dashboard**, bukan helper container (berbeda dari §5.15): proses ini sudah melihat seluruh path state. Kredensial S3 dibaca dari environment container; tidak ada kredensial di argv/log.
+3. **Bundle dibangun dari staging**, bukan langsung dari path hidup: SQLite disalin konsisten (`VACUUM INTO`), staging dihapus di `finally` (kegagalan tidak meninggalkan berkas setengah jadi). Segmen `.git`/`runtime`/`nginx-status`/`vendor` + `*.sqlite(-wal|-shm)` dikecualikan.
+4. **Manifest tanpa rahasia**: `bundle_version`, timestamp, hostname, `app_domain`, git ref/commit, `schema_version`, `includes[]`, `counts` (bisa `null` bila DB tak terbaca — DB tidak dibuat hanya untuk menghitung), daftar server/app tanpa token/PEM, `files[]` (sha256/symlink), `warnings[]` berisi path **bundle-relative**.
+5. **Retensi**: `forget --prune --tag rames-state --keep-daily|weekly|monthly` (default 7/4/3). Semua 0 **ditolak sebelum snapshot** (tanpa `--keep-*` restic menghapus semua). Kegagalan retensi tidak membuang snapshot baru — dicatat `retention_error`.
+6. **Status & lock**: `runtime/state-backup/status.json` (via `JsonStore`, tanpa rahasia, riwayat 20 run) + `run.lock` `flock` non-blocking; run kedua **skip `busy`**, bukan error.
+7. **Timer host**: `state-backup.timer` harian **03:15** (`RandomizedDelaySec=300`, `Persistent=true`) → `/usr/local/bin/rames-state-backup.sh` → `docker exec … php cli/relocate.php backup`. Wrapper memeriksa container berjalan dan membatasi dengan `timeout` (default 2100 dtk). Env host `/etc/rames/state-backup.env` **tidak ditimpa** installer bila sudah ada (§4.7); **DILARANG** menyimpan kredensial di berkas itu.
+
+> **GOTCHA — `STATE_BACKUP_TIMEOUT` dua konteks.** `.env` = batas internal CLI/restic di container (default **1800** dtk); `/etc/rames/state-backup.env` = batas `timeout` wrapper host (default **2100** dtk). **Gejala** bila wrapper ≤ nilai CLI: `docker exec` diputus sebelum CLI sempat melaporkan timeout sendiri, log berakhir rc 124, `status.json` tidak diperbarui. **Penangkal**: wrapper **selalu** lebih besar; naikkan keduanya bersamaan.
+
+> **GOTCHA — symlink certbot wajib dipertahankan sebagai symlink relatif.** Layout `/etc/letsencrypt/live/<domain>/fullchain.pem → ../../archive/<domain>/…` hanya berguna bila target identik. `copyTree()` membuat ulang symlink relatif yang tetap di dalam root sumber dan **menyalin target apa adanya**; symlink absolut/keluar root **dilewati** + warning (`manifest.warnings`, path bundle-relative). Jangan mengubahnya menjadi salinan berkas: rantai `live/ → archive/` adalah kontrak certbot untuk renewal.
+
+> **WAJIB — `--dry-run` adalah alat diagnosa, bukan jalur produksi.** Ia tidak memanggil restic dan tidak menulis `status.json`, sehingga keberhasilan dry-run **tidak** membuktikan kredensial S3/passphrase benar (repo bahkan boleh belum dikonfigurasi). Untuk membuktikan jalur nyata, jalankan `init` lalu `backup` sungguhan.
+
+> **DILARANG — menganggap backup state sebagai backup volume app.** Bundle tidak pernah memuat named volume app; volume tetap di §5.15/SPECS §8h. `apps/` bersifat opsional (`--with-apps`, `.git/` dikecualikan) dan app di server agent tidak termasuk state dashboard (backup volume agent tetap §5.32).
+
+## 5.15b Restore State Dashboard (relokasi ke server baru)
+
+Fase 2 relokasi (SPECS §8m.13): `app\library\Relocate\StateRestore` mengambil snapshot dari **repo state** yang sama (§5.15a) lalu **mengganti basis data dashboard** server tujuan dengan isi bundle, menyalin env/keys/parked/branding/passphrase/opsional `apps/`, dan merapikan state turunan. Dijalankan **manual** dari CLI ketika container dashboard **berhenti** — bukan timer, bukan UI, bukan endpoint HTTP. Pasangan backup: §5.15a.
+
+```mermaid
+flowchart TD
+    A["docker compose stop webman<br/>worker mati (pid file hidup ⇒ tolak)"] --> B["docker compose run --rm --no-deps webman<br/>php cli/relocate.php restore --snapshot=latest"]
+    B --> P1["Preflight murah<br/>mode agent? repo+passphrase? snapshot ada?<br/>DB tujuan berisi tanpa --force? writable?"]
+    P1 -->|gagal| STERR["restore-status.json status=error<br/>(snapshot · error · safety_snapshot, tanpa rahasia)<br/>kecuali mode agent / repo belum dikonfigurasi"]
+    P1 --> D1["restic restore → staging 0700 di /tmp<br/>locate bundle root · manifest · schema_version ≤ kode"]
+    D1 --> D2["sha256 tiap berkas · bentuk symlink<br/>PRAGMA integrity_check (read-only)"]
+    D2 --> G["gate Let's Encrypt & data/apps (non-kosong ⇒ butuh --force)<br/>rencana .env (allowlist)"]
+    G -.->|"--dry-run"| DRY["cetak rencana · TANPA tulis berkas/status"]
+    G --> S1["1. safety snapshot DB (DbBackup, reason pre-relocate-restore)<br/>hanya bila --force && DB ada"]
+    S1 --> S2["2. salin env/keys/parked/branding/passphrase/apps<br/>3. merge .env · 4. Let's Encrypt"]
+    S2 --> S3["5. swap DB atomik PALING AKHIR<br/>temp → rename · buang -wal/-shm lama"]
+    S3 --> S4["6. re-identitas server local<br/>7. reset state app · 8. bersihkan cache runtime"]
+    S4 --> S5["9. restore-status.json status=ok + warnings<br/>vhost Nginx TIDAK ditulis"]
+    S1 -.->|"gagal/busy"| STERR
+    S2 -.->|"gagal"| STERR
+```
+
+**Kontrak CLI** (`cli/relocate.php restore`): `--snapshot=<id|latest>` (default `latest`), `--force`, `--no-letsencrypt`, `--dotenv=none|merge` (default `merge`), `--dry-run`. Exit **0** sukses (termasuk dry-run), **1** usage **atau** kegagalan saat menerapkan (restic gagal, bundle ambigu, safety snapshot `busy`, salin/ganti DB gagal), **2** preflight/konfigurasi (mode agent, repo/passphrase, snapshot tak ada, worker hidup, DB/LE/`apps` tujuan tidak kosong tanpa `--force`, manifest/sha256/integrity, `schema_version` lebih baru, `--dotenv` invalid). Pesan preflight berprefiks `Konfigurasi tidak valid: …` walau bukan soal konfigurasi.
+
+**Urutan preflight → apply**
+
+1. **Murah, sebelum unduh**: mode agent ditolak; repo+passphrase state wajib terkonfigurasi (kegagalan dua langkah ini **tidak** membuat `restore-status.json`); snapshot diresolusi lewat `StateRestic::snapshots()`; worker dashboard wajib mati (`runtime/webman.pid`); DB tujuan berisi (`apps_apps`/`auth_users`/`billing_users` > 0 baris) tanpa `--force` ditolak; direktori DB (+ Let's Encrypt bila ada) wajib writable.
+2. **Setelah unduh**: root bundle dicari dengan urutan preferensi root target → turunan `STATE_BACKUP_DIR` → pola umum staging (kandidat ganda ⇒ "ambigu"; lihat GOTCHA di bawah), manifest divalidasi, `schema_version` ≤ `SchemaMigrations::LATEST`, sha256 tiap berkas + target symlink diverifikasi, `PRAGMA integrity_check` read-only pada `db/rames.sqlite`, lalu gate isi Let's Encrypt/`apps/` dan rencana `.env`.
+3. **Apply**: safety snapshot DB → salin data → merge `.env` → Let's Encrypt → **swap DB atomik terakhir** → re-identitas `local` → reset state app → bersihkan cache runtime → tulis status. Staging dihapus di `finally`; kegagalan apa pun (kecuali dry-run) menulis `status:'error'`. Status bersifat **best-effort/telemetri**: bila direktori status tidak writable, restore tetap berjalan tanpa jejak status, dan hanya **satu** status terakhir disimpan (`error` menimpa sukses sebelumnya).
+
+**Berkas terlindungi** — `data/restic/password` (passphrase repo **volume** server tujuan), `data/env/**` (`database/env/*.env`), `data/keys/**`. Isi berbeda: tanpa `--force` target **dipertahankan** dan versi bundle ditulis `<nama>.restored` (0600) + warning; dengan `--force` target lama di-`<nama>.bak` (0600, nama tetap) lebih dulu — `.bak` = salinan **pra-restore terakhir**, ditimpa pada `--force` berikutnya (bukan riwayat). Isi identik ⇒ no-op. Branding **ditimpa** dengan warning.
+
+**`.env`** — default `merge`: hanya kunci rahasia yang **belum ada** dari allowlist (`SESSION_SECRET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `RESTIC_REPOSITORY`, `RESTIC_PASSWORD_FILE`, `CLOUDFLARE_CREDS`, prefiks `DUITKUG_`/`DUITKU_`/`SMTP_`) yang ditambahkan; `APP_DOMAIN`, `APP_PORT`, `PORT_RANGE_*`, `RAMES_*`, dan kunci path tidak pernah ditimpa. Hasil merge selalu ditulis ke `<base>/.env.restored` (0600) untuk ditinjau; `--dotenv=none` melewati tanpa membuat berkas itu.
+
+**Re-identitas & reset** — baris server `local`: `name` ← hostname baru, `domain` ← `APP_DOMAIN`, `port_range` ← `PORT_RANGE_*` (`id`/`kind` tetap; baris agent dari DB apa adanya). Setiap app hasil restore: `status=unknown`, `stage=restored`, `containers=[]`, `host_ports` dihapus, status SSL dibersihkan, `deploy_history` + entri `action='restore'` `status='info'` (bukan deploy aktif); `server_id`/nama/subdomain tetap. Cache runtime yang menunjuk host lama dibersihkan (`agent-tls`, `agent-jobs`, `terminal`, `adminer-helper`, `adminer-proxy`, `files-transfer`, `sessions`); `runtime/backup|db-backup|state-backup` aman.
+
+> **GOTCHA — passphrase repo volume server tujuan tidak boleh tertimpa.** `database/restic/password` di server baru adalah passphrase repo **volume** untuk backup yang dibuat **di server itu**; menimpanya dengan passphrase server lama akan membuat backup volume server baru tidak dapat dibuka (dan sebaliknya passphrase lama tidak membuka repo baru). Karena itu berkas ini masuk daftar terlindungi: tanpa `--force` target menang dan bundle hanya ditulis sebagai `password.restored`; dengan `--force` aslinya di-`password.bak`. **Penangkal**: tinjau `.restored`/`.bak` sebelum memutuskan, dan **DILARANG** menghapus `password.bak` sampai passphrase yang dipakai repo volume terverifikasi.
+
+> **GOTCHA — DB diganti PALING AKHIR, bukan paling awal.** Bila urutan dibalik, kegagalan menyalin env/keys/Let's Encrypt akan meninggalkan **DB baru dengan berkas lama** — dashboard tampak pulih padahal secret belum cocok. `StateRestore` menyalin DB ke berkas temp di direktori yang sama, memanggil `SqliteDatabase::reset()` **sebelum** `rename()` (agar checkpoint WAL tidak menulis ke path lama), lalu membuang `rames.sqlite-wal`/`-shm` sisa inode lama. **DILARANG** mengganti DB dengan `cp` langsung ke berkas aktif.
+
+> **GOTCHA — vhost Nginx tidak ditulis saat restore.** `containers`/`host_ports` sengaja dikosongkan karena host port per server belum dialokasikan; menulis vhost sekarang berarti `proxy_pass 127.0.0.1:<port>` menunjuk port yang salah/gagal. Vhost baru dibuat **saat deploy ulang** app. Restore yang sukses **tidak** berarti app langsung online — lihat langkah lanjutan (SPECS §8m.13).
+
+> **WAJIB — worker dashboard harus mati; jalankan lewat container sekali pakai.** Restore menolak bila `runtime/webman.pid` menunjuk proses hidup (proses itu memegang handle SQLite lama). Pola aman: `docker compose stop webman` → `docker compose run --rm --no-deps webman php cli/relocate.php restore --snapshot=latest` → `docker compose start webman`. Jangan menjalankan restore dari dashboard yang sedang melayani request; jangan menjadikannya timer.
+
+> **GOTCHA — `STATE_BACKUP_DIR` kustom mengubah bentuk path bundle.** `restic restore` mempertahankan path absolut snapshot di bawah target, sehingga `manifest.json` bisa berada di `…/<state_backup_dir relatif>/staging/<timestamp>/` — bukan hanya `runtime/state-backup/...`. `StateRestore::locateBundleRoot()` memilih dengan urutan: (1) `manifest.json` di root target; (2) kandidat yang cocok **turunan `state_backup_dir`** (tepat satu ⇒ dipakai, >1 ⇒ `Bundle hasil restore ambigu`); (3) fallback **pola umum** `*/staging/<14 digit>(-hex)?/manifest.json` (tepat satu ⇒ dipakai, >1 ⇒ ambigu); (4) selain itu ⇒ error. Kandidat di luar pola tidak pernah dipilih; **batas disengaja**: decoy tunggal di path umum tetap diterima bila tidak ada kandidat turunan (snapshot tidak memberi info pembeda).
+
+> **DILARANG — menganggap restore = migrasi server.** `restore` hanya memulihkan state di server tempat ia berjalan; ia tidak memindahkan container/volume app, tidak men-deploy ulang, dan tidak menerbitkan sertifikat. Pendaftaran server lama sebagai agent + **claim** app-nya adalah langkah terpisah yang **sudah tersedia** lewat CLI (§5.47, SPECS §8m.14) — dan claim pun **tidak** memindahkan data: container lama tetap berjalan di server lama. Pemindahan app beserta data adalah operasi lain lagi (`php cli/relocate.php migrate`, §5.48/SPECS §8m.15) yang memakai repo migrasi ketiga, bukan `restore`.

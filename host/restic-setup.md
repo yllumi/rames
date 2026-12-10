@@ -1,14 +1,18 @@
 # Panduan Setup Backup Volume ke S3 (restic)
 
 Halaman ini memandu menyiapkan backup volume Docker ke object storage S3 memakai
-**restic** (inkremental + dedup + terenkripsi). Fitur ini **terpisah** dari backup
-data dashboard (`database/*.json`) — jangan mencampur konfigurasinya.
+**restic** (inkremental + dedup + terenkripsi). Fitur ini **terpisah** dari snapshot
+basis data dashboard (SQLite, SPECS §8i) dan dari **backup state dashboard** yang
+memakai repo restic kedua (bagian 9 di bawah, SPECS §8m) — jangan mencampur
+konfigurasinya.
 
 > **Penting — ada DUA rahasia berbeda (jangan tertukar):**
 > 1. **Kredensial S3** (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) — di `.env`.
 > 2. **Passphrase restic** — kunci enkripsi isi repo, disimpan di **file**
 >    `database/restic/password`. **Bila passphrase ini hilang, semua backup tidak
 >    bisa dipulihkan.**
+>
+> Repo **state dashboard** (bagian 9) memakai passphrase **ketiga** yang terpisah.
 
 ---
 
@@ -106,6 +110,37 @@ systemctl list-timers | grep volume-backup
 - **Default OFF** untuk volume yang **belum pernah** ter-backup (opt-in); volume
   yang sudah punya snapshot otomatis diaktifkan.
 - Hanya **admin** yang bisa mengubah kolom ini.
+
+---
+
+## 9. Repo state dashboard (terpisah)
+
+Selain repo volume di atas, Rames punya **repo restic kedua** untuk *state dashboard*
+(fase 1 relokasi): SQLite `rames.sqlite`, env app, deploy key, branding, `.env`,
+sertifikat, dan opsional `apps/`. Repo ini **wajib berbeda** dari
+`RESTIC_REPOSITORY` — atur lewat `RESTIC_STATE_REPOSITORY` +
+`RESTIC_STATE_PASSWORD_FILE` (passphrase **berbeda**, salinannya simpan **di luar
+server**). Backup state berjalan **di dalam container dashboard** (bukan helper),
+dipicu timer host `state-backup.timer` harian **03:15**, dan **tidak** memuat named
+volume app.
+
+```bash
+docker exec rames-webman php cli/relocate.php init          # sekali, idempoten
+docker exec rames-webman php cli/relocate.php inspect       # daftar snapshot state
+```
+
+Spesifikasi lengkap: `docs/SPECS.md` §8m (restore: §8m.13). Langkah instalasi &
+perubahan timeout wrapper host: `DETAILS.md` bagian **Backup state dashboard ke S3
+(relokasi)**; prosedur pemulihan: `DETAILS.md` bagian **Restore dashboard ke server
+baru (relokasi)**.
+
+**Restore dijalankan di server TUJUAN dan memakai passphrase repo STATE** (berkas yang
+dirujuk `RESTIC_STATE_PASSWORD_FILE` — **bukan** `database/restic/password` milik repo
+volume, dan berkas itu justru dilindungi dari penimpaan saat restore). Urutannya:
+`docker compose stop webman` → `docker compose run --rm --no-deps webman php
+cli/relocate.php restore --snapshot=latest` → `docker compose start webman`. Restore
+tidak menulis vhost Nginx; app harus di-deploy ulang. Claim server lama sebagai agent &
+migrate otomatis **belum ada** (fase 3+).
 
 ---
 
