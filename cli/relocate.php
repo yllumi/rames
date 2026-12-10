@@ -12,6 +12,7 @@ declare(strict_types=1);
  *   php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencrypt] [--dotenv=none|merge] [--dry-run]
  *   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
  *   php cli/relocate.php inventory --server=<id> [--json]
+ *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
  *   php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
  *
  * Backup dijalankan oleh timer host yang memanggil skrip ini DI DALAM container
@@ -34,6 +35,17 @@ declare(strict_types=1);
  * di-teardown kecuali `--keep-target-on-failure`). `--no-data` melewati
  * push/pull data (stop sumber tetap dilakukan agar tidak dobel).
  *
+ * Setelah restore state turunan app sengaja kosong (`status=unknown`,
+ * `containers=[]`, `host_ports` dihapus) sehingga dashboard menampilkan semua
+ * app Unknown. `reconcile` menyegarkannya **tanpa** job deploy/stop/start:
+ * proyeksi app ditarik dari agen (server agent) atau container project dibaca
+ * dari Engine (server lokal), lalu hanya field state (status/stage/message/
+ * error/containers/deploy_history/SSL) yang ditulis; `host_ports` diisi dari
+ * port yang di-publish hanya bila kosong. Read-only terhadap container, tanpa
+ * compose, idempoten, dan `--dry-run` hanya menghitung rencana. App yang sedang
+ * sibuk (`status=deploying` / `stage=migration`) **dilewati** (`skipped`,
+ * `reason=busy`) — penanda sibuk tidak pernah dihapus oleh reconcile.
+ *
  * Override aman untuk uji: `RAMES_DB_FILE`, `RAMES_DB_BACKUP_DIR`,
  * `STATE_BACKUP_DIR`, `RESTIC_STATE_REPOSITORY`, `RESTIC_STATE_PASSWORD_FILE`.
  * Tidak ada rahasia yang dicetak (passphrase hanya lewat berkas; token/PEM agent
@@ -53,6 +65,7 @@ use app\library\Deploy\ServerResolver;
 use app\library\Relocate\ClaimService;
 use app\library\Relocate\MigrationBusyException;
 use app\library\Relocate\MigrationService;
+use app\library\Relocate\ReconcileService;
 use app\library\Relocate\StateBackup;
 use app\library\Relocate\StateRestore;
 use app\library\Relocate\StateRestic;
@@ -83,15 +96,17 @@ Usage:
   php cli/relocate.php restore [--snapshot=<id|latest>] [--force] [--no-letsencrypt] [--dotenv=none|merge] [--dry-run]
   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
   php cli/relocate.php inventory --server=<id> [--json]
+  php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
   php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
 
 Exit: 1 = opsi/argumen tidak dikenal atau kegagalan; 2 = konfigurasi kurang
-      (mis. --server wajib, repo state belum dikonfigurasi).
+      (mis. --server wajib, repo state belum dikonfigurasi, reconcile tanpa
+      --server/--app/--all, server tak dikenal).
 
 TXT;
 
 $mode = (string) ($argv[1] ?? '');
-if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'migrate'], true)) {
+if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate'], true)) {
     $err($usage);
     exit(1);
 }
@@ -103,6 +118,7 @@ $noDotenv = in_array('--no-dotenv', $options, true);
 $noLetsencrypt = in_array('--no-letsencrypt', $options, true);
 $force = in_array('--force', $options, true);
 $json = in_array('--json', $options, true);
+$all = in_array('--all', $options, true);
 $noData = in_array('--no-data', $options, true);
 $keepTargetOnFailure = in_array('--keep-target-on-failure', $options, true);
 $dotenv = 'merge';
@@ -122,7 +138,7 @@ foreach ($options as $option) {
     } elseif (str_starts_with($option, '--to=')) {
         $migrateTo = trim(substr($option, strlen('--to=')));
     } elseif (str_starts_with($option, '--')) {
-        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure'], true)) {
+        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure', '--all'], true)) {
             $err('Opsi tidak dikenal: ' . $option);
             $err($usage);
             exit(1);
@@ -468,6 +484,77 @@ switch ($mode) {
         }
         if (!empty($inventory['truncated'])) {
             $err('catatan    : daftar project dipotong (batas agen) — lihat inspector Docker di server itu.');
+        }
+        break;
+
+    case 'reconcile':
+        if ($serverId === '' && $claimedAppId === '' && !$all) {
+            $err('Konfigurasi tidak valid: salah satu `--server=<id|local>`, `--app=<id>`, atau `--all` wajib untuk reconcile.');
+            $err($usage);
+            exit(2);
+        }
+
+        $reconcileSummary = null;
+        $runGuarded(static function () use ($serverId, $claimedAppId, $all, $dryRun, &$reconcileSummary): void {
+            $reconcile = new ReconcileService();
+            $reconcileSummary = $reconcile->reconcile([
+                'server_id' => $serverId,
+                'app_id' => $claimedAppId,
+                'all' => $all,
+                'dry_run' => $dryRun,
+            ]);
+        });
+
+        /** @var array<string,mixed> $summary */
+        $summary = is_array($reconcileSummary) ? $reconcileSummary : [];
+        $target = $serverId !== '' ? 'server ' . $serverId : ($claimedAppId !== '' ? 'app ' . $claimedAppId : 'semua server');
+        $out('sasaran    : ' . $target . (!empty($summary['dry_run']) ? ' (dry-run)' : ''));
+        $out('reconciled : ' . (int) ($summary['reconciled'] ?? 0));
+        $out('unchanged  : ' . (int) ($summary['unchanged'] ?? 0));
+        $out('skipped    : ' . count((array) ($summary['skipped'] ?? [])));
+
+        foreach ((array) ($summary['results'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            if (!empty($row['skipped'])) {
+                $out(sprintf(
+                    '%-10s : %s [%s] — %s',
+                    'skipped',
+                    (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                    (string) ($row['server_id'] ?? ''),
+                    (string) ($row['reason'] ?? 'busy')
+                ));
+                continue;
+            }
+            $out(sprintf(
+                '%-10s : %s [%s] — %s',
+                !empty($row['changed']) ? 'reconciled' : 'unchanged',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['server_id'] ?? ''),
+                (string) ($row['status'] ?? '') !== '' ? (string) $row['status'] : '-'
+            ));
+        }
+
+        foreach ((array) ($summary['warnings'] ?? []) as $warning) {
+            if (is_string($warning) && $warning !== '') {
+                $err('warning    : ' . $warning);
+            }
+        }
+        foreach ((array) ($summary['failed'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $err(sprintf(
+                'failed     : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['error'] ?? '')
+            ));
+        }
+
+        // Kegagalan per app adalah kegagalan perintah (app lain tetap diproses).
+        if (($summary['failed'] ?? []) !== []) {
+            exit(1);
         }
         break;
 
