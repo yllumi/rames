@@ -445,4 +445,97 @@ final class BackupRegistry
 
         return ['moved' => $moved, 'skipped' => $skipped];
     }
+
+    /**
+     * Pindahkan riwayat volume dari scope **local** ke scope server **agent**
+     * (fitur `agentify`: app lokal dipindahkan ke server agent pada
+     * host/daemon yang sama).
+     *
+     * Kebalikan {@see self::remapToLocal()}: kunci sumber `{volume}` (local)
+     * dipindahkan ke `{serverId}::{volume}`. Filter aman (semua wajib):
+     *  - kunci sumber masih scope local;
+     *  - nama volume ada di `$volumes` (milik app yang dibuktikan se-daemon);
+     *  - bila entri memuat `app_id`/`app_name`, nilainya harus cocok dengan app
+     *    yang dipindahkan.
+     * Kunci tujuan yang sudah ada **tidak ditimpa** (`skipped`,
+     * `reason=target_exists`).
+     *
+     * Satu `SqliteStore::update` (atomik); entri server/app lain tidak disentuh.
+     *
+     * @param string            $serverId id server agent tujuan
+     * @param array<int,string> $volumes  nama volume milik app
+     * @param string            $appId    id app yang dipindahkan ('' = tanpa filter app_id)
+     * @param string            $appName  nama app ('' = tanpa filter app_name)
+     * @return array{moved:array<int,string>,skipped:array<int,array{volume:string,reason:string}>}
+     */
+    public function remapToServer(string $serverId, array $volumes, string $appId = '', string $appName = ''): array
+    {
+        $serverId = trim($serverId);
+        $wanted = [];
+        $skipped = [];
+        foreach ($volumes as $volume) {
+            $name = trim((string) $volume);
+            if ($name === '' || $serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+                continue;
+            }
+            try {
+                VolumeStateGuard::assertVolumeName($name);
+            } catch (\Throwable) {
+                $skipped[] = ['volume' => $name, 'reason' => 'invalid_volume_name'];
+                continue;
+            }
+            $wanted[$name] = true;
+        }
+        if ($wanted === []) {
+            return ['moved' => [], 'skipped' => $skipped];
+        }
+
+        $appId = trim($appId);
+        $appName = trim($appName);
+
+        $moved = [];
+        $this->store->update(function (array &$data) use ($serverId, $wanted, $appId, $appName, &$moved, &$skipped): void {
+            if (!isset($data['version'])) {
+                $data['version'] = 1;
+            }
+            $registry = is_array($data['registry'] ?? null) ? $data['registry'] : [];
+
+            foreach ($registry as $key => $entry) {
+                $key = (string) $key;
+                if (!is_array($entry) || self::serverOfKey($key) !== ServerStore::LOCAL_ID) {
+                    continue;
+                }
+                $name = self::volumeOfKey($key);
+                if (!isset($wanted[$name])) {
+                    continue;
+                }
+
+                $entryAppId = is_scalar($entry['app_id'] ?? null) ? trim((string) $entry['app_id']) : '';
+                if ($appId !== '' && $entryAppId !== '' && $entryAppId !== $appId) {
+                    $skipped[] = ['volume' => $name, 'reason' => 'app_mismatch'];
+                    continue;
+                }
+                $entryAppName = is_scalar($entry['app_name'] ?? null) ? trim((string) $entry['app_name']) : '';
+                if ($appName !== '' && $entryAppName !== '' && $entryAppName !== $appName) {
+                    $skipped[] = ['volume' => $name, 'reason' => 'app_mismatch'];
+                    continue;
+                }
+
+                $targetKey = self::scopeKey($serverId, $name);
+                if (array_key_exists($targetKey, $registry)) {
+                    $skipped[] = ['volume' => $name, 'reason' => 'target_exists'];
+                    continue;
+                }
+
+                $entry['server_id'] = $serverId;
+                $registry[$targetKey] = $entry;
+                unset($registry[$key]);
+                $moved[] = $name;
+            }
+
+            $data['registry'] = $registry;
+        });
+
+        return ['moved' => $moved, 'skipped' => $skipped];
+    }
 }

@@ -104,6 +104,32 @@ class CliRelocateClaimTest extends TestCase
         $this->assertStringContainsString('--server', $result['stderr']);
     }
 
+    public function testAgentifyWithoutAppExitsWithConfigurationCodeTwo(): void
+    {
+        $result = $this->runCli(['agentify']);
+
+        $this->assertSame(2, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('--app', $result['stderr']);
+    }
+
+    /** App tak dikenal = preflight gagal (konfigurasi) ⇒ exit 2, tanpa efek samping. */
+    public function testAgentifyWithUnknownAppExitsTwo(): void
+    {
+        $result = $this->runCli(['agentify', '--app=tidak-ada', '--dry-run']);
+
+        $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('App tidak ditemukan', $result['stderr']);
+        $this->assertSame('', trim($result['stdout']), 'preflight gagal tidak boleh mencetak rencana');
+    }
+
+    public function testUsageMentionsAgentifyCommand(): void
+    {
+        $result = $this->runCli([]);
+
+        $this->assertSame(1, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('agentify --app=<id>', $result['stderr']);
+    }
+
     public function testUsageMentionsLocalizeCommand(): void
     {
         $result = $this->runCli([]);
@@ -128,7 +154,7 @@ class CliRelocateClaimTest extends TestCase
     }
 
     public const LOCALIZE_DISABLED = 'localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; '
-        . 'gunakan server agent (agentify menyusul)';
+        . 'gunakan php cli/relocate.php agentify --app=<id> (host/daemon sama) atau migrate ke server agent lain';
 
     public function testLocalizeIsDisabledEvenWithoutServer(): void
     {
@@ -151,7 +177,7 @@ class CliRelocateClaimTest extends TestCase
         $result = $this->runCli(['localize', '--server=local']);
 
         $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
-        $this->assertStringContainsString('gunakan server agent', $result['stderr']);
+        $this->assertStringContainsString('agentify', $result['stderr']);
     }
 
     public function testLocalizeWithFailedAppIsDisabledWithExitTwo(): void
@@ -159,7 +185,7 @@ class CliRelocateClaimTest extends TestCase
         $result = $this->runCli(['localize', '--server=' . $this->serverId, '--app=tidak-ada']);
 
         $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
-        $this->assertStringContainsString('agentify menyusul', $result['stderr']);
+        $this->assertStringContainsString('relocate.php agentify', $result['stderr']);
     }
 
     public function testLocalizeDryRunIsDisabledWithExitTwo(): void

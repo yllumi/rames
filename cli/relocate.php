@@ -15,6 +15,8 @@ declare(strict_types=1);
  *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
  *   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure]
  *     (target `--to=local` ditolak — exit 2; dashboard bukan target deploy)
+ *   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
+ *     (server agent diturunkan dari bukti host/daemon sama; `--server` = validasi silang)
  *   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
  *
  * Backup dijalankan oleh timer host yang memanggil skrip ini DI DALAM container
@@ -37,6 +39,22 @@ declare(strict_types=1);
  * setelah switch di-rollback (server_id kembali, sumber di-start, target
  * di-teardown kecuali `--keep-target-on-failure`). `--no-data` melewati
  * push/pull data (stop sumber tetap dilakukan agar tidak dobel).
+ *
+ * `agentify` (Fase 5b — kebalikan `localize`): memindahkan app **legacy scope
+ * local** ke server `kind=agent` pada **host/daemon yang sama**. Server target
+ * diturunkan dari bukti same-host: nama container project lokal == state app,
+ * dan daftar volume project lokal == volume yang dilaporkan agent
+ * (`GET /volumes?project=`). `--server=<id>` opsional sebagai validasi silang
+ * yang wajib cocok. Alur: stop lokal → `migration_push` direktori penuh
+ * (`include_app_dir=true`, `include_volumes=false`) → pindah `server_id` ke
+ * agent → hapus container lokal via Engine (tanpa volume/network) →
+ * `migration_pull` di agent (`include_app_dir=true`) → alokasi host port dari
+ * rentang agent + deploy via `AgentDeployer` → verifikasi `running` +
+ * penyesuaian `host_ports` → remap backup `{volume}` → `{serverId}::{volume}`.
+ * Kegagalan setelah switch di-rollback (server_id kembali local, container
+ * agent dibersihkan tanpa volume, deploy+start lokal, state lokal ditarik).
+ * Named volume **tidak pernah** dihapus/dipindah. `--dry-run` hanya mencetak
+ * rencana (tanpa tulis/hapus).
  *
  * `localize` (konsolidasi app server agent ke scope `local` pada **host/daemon
  * yang sama**): tanpa memindahkan named volume — hanya berkas bind
@@ -76,6 +94,7 @@ declare(strict_types=1);
 
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\ServerResolver;
+use app\library\Relocate\AgentifyService;
 use app\library\Relocate\ClaimService;
 use app\library\Relocate\MigrationBusyException;
 use app\library\Relocate\MigrationService;
@@ -113,17 +132,20 @@ Usage:
   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure]
       (target `--to=local` ditolak — exit 2)
+  php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
+      (server agent diturunkan dari bukti host/daemon sama; `--server` wajib cocok bila diisi)
   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
 
 Exit: 1 = opsi/argumen tidak dikenal atau kegagalan; 2 = konfigurasi kurang
       (mis. --server wajib, repo state belum dikonfigurasi, reconcile tanpa
       --server/--app/--all, target migrate `local` / `localize` tidak
-      didukung, server tak dikenal).
+      didukung, agentify pada app non-legacy / app tidak ada / bukti
+      host-daemon tidak cocok, server tak dikenal).
 
 TXT;
 
 $mode = (string) ($argv[1] ?? '');
-if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate', 'localize'], true)) {
+if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate', 'agentify', 'localize'], true)) {
     $err($usage);
     exit(1);
 }
@@ -644,10 +666,101 @@ switch ($mode) {
         }
         break;
 
+    case 'agentify':
+        if ($claimedAppId === '') {
+            $err('Konfigurasi tidak valid: `--app=<id>` wajib untuk agentify.');
+            $err($usage);
+            exit(2);
+        }
+
+        $agentifySummary = null;
+        $runGuarded(static function () use ($out, $claimedAppId, $serverId, $dryRun, &$agentifySummary): void {
+            $service = new AgentifyService(
+                logger: static function (string $stage, string $message) use ($out): void {
+                    $out('[' . $stage . '] ' . $message);
+                }
+            );
+
+            $agentifySummary = $service->agentify([
+                'app_id' => $claimedAppId,
+                'server_id' => $serverId,
+                'dry_run' => $dryRun,
+            ]);
+        });
+
+        /** @var array<string,mixed> $summary */
+        $summary = is_array($agentifySummary) ? $agentifySummary : [];
+        $out('agentify   : app ' . $claimedAppId . (!empty($summary['dry_run']) ? ' (dry-run)' : ''));
+
+        foreach ((array) ($summary['agentified'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $out(sprintf(
+                'agentified : %s [%s] — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['server_id'] ?? '-'),
+                (string) ($row['status'] ?? '-')
+            ));
+            $ports = is_array($row['ports'] ?? null) ? $row['ports'] : [];
+            if ($ports !== []) {
+                $out('port       : ' . implode(', ', array_map(
+                    static fn (array $port): string => (string) ($port['host'] ?? '?') . '→'
+                        . (string) ($port['container'] ?? '?')
+                        . (isset($port['protocol']) ? '/' . (string) $port['protocol'] : ''),
+                    array_filter($ports, static fn (mixed $port): bool => is_array($port))
+                )));
+            }
+            $volumes = is_array($row['volumes'] ?? null) ? $row['volumes'] : [];
+            if ($volumes !== []) {
+                $out('volume     : ' . implode(', ', array_map('strval', $volumes)) . ' (tidak dipindah/dihapus)');
+            }
+            if ((string) ($row['warning'] ?? '') !== '') {
+                $err('warning    : ' . (string) $row['warning']);
+            }
+        }
+
+        foreach ((array) ($summary['skipped'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $out(sprintf(
+                'skipped    : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['reason'] ?? 'busy')
+            ));
+        }
+
+        foreach ((array) ($summary['warnings'] ?? []) as $warning) {
+            if (is_string($warning) && $warning !== '') {
+                $err('warning    : ' . $warning);
+            }
+        }
+
+        foreach ((array) ($summary['failed'] ?? []) as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $err(sprintf(
+                'failed     : %s — %s',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
+                (string) ($row['error'] ?? 'agentify gagal')
+            ));
+            if (!empty($row['rolled_back'])) {
+                $err('rollback   : ya — app dikembalikan ke scope local (container agent dibersihkan tanpa volume).');
+            }
+        }
+
+        // Kegagalan per app adalah kegagalan perintah (skipped bukan kegagalan).
+        if (($summary['failed'] ?? []) !== []) {
+            exit(1);
+        }
+        break;
+
     case 'localize':
         // Dinonaktifkan: dashboard tidak lagi menjadi target deploy (arahan
         // resmi = server agent; `agentify` menyusul di misi terpisah).
-        $err('localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; gunakan server agent (agentify menyusul)');
+        $err('localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; gunakan php cli/relocate.php agentify --app=<id> (host/daemon sama) atau migrate ke server agent lain');
         exit(2);
 }
 
