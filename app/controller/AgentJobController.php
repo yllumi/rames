@@ -1344,7 +1344,7 @@ class AgentJobController
      */
     private function publicJob(array $job): array
     {
-        return [
+        $out = [
             'id' => (string) ($job['id'] ?? ''),
             'op' => (string) ($job['op'] ?? ''),
             'app_id' => (string) ($job['app_id'] ?? ''),
@@ -1356,6 +1356,20 @@ class AgentJobController
             'started_at' => (string) ($job['started_at'] ?? ''),
             'finished_at' => (string) ($job['finished_at'] ?? ''),
         ];
+
+        // Hasil mesin op migrasi (snapshot volume/berkas) WAJIB diteruskan:
+        // control plane (`AgentJobRunner::dataJob()` → `AgentMigrationOps`)
+        // membacanya dari respons ini. Tanpa `result`, `localize`/`migrate`
+        // selalu melihat "tidak ada snapshot" walau worker sukses.
+        //
+        // Hanya op migrasi dan hanya bila berupa array — bentuk respons op
+        // lain tidak berubah. Isi `result` ditulis worker dan hanya memuat
+        // status/paths relatif/id snapshot/nama volume (tanpa `payload`).
+        if (in_array($out['op'], self::MIGRATION_OPS, true) && is_array($job['result'] ?? null)) {
+            $out['result'] = $job['result'];
+        }
+
+        return $out;
     }
 
     /** Respons galat seragam (`code:1`) — pesan tetap, tanpa isi payload. */

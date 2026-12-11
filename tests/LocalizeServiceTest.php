@@ -691,6 +691,54 @@ class LocalizeServiceTest extends TestCase
         $this->assertSame([], $this->localSide->calls);
     }
 
+    /**
+     * Regresi produksi: respons `GET /jobs/{id}` agent lama tidak memuat
+     * `result` (worker tetap sukses & membuat snapshot), sehingga `files`
+     * kosong. Pesan tidak boleh menyalahkan "snapshot kosong" — yang hilang
+     * adalah laporan hasil dari agent. Tetap fail-fast (jangan deploy direktori
+     * kosong).
+     */
+    public function testPushWithoutReportedResultFailsWithAgentVersionMessage(): void
+    {
+        $this->agentApp();
+        $this->queueProof(['demo-web-1'], ['demo_data']);
+        $this->agentSide->pushFiles = [];
+
+        $summary = $this->service()->localize(['server_id' => self::SERVER_ID]);
+
+        $this->assertSame([], $summary['localized']);
+        $this->assertCount(1, $summary['failed']);
+        $this->assertFalse((bool) $summary['failed'][0]['rolled_back'], 'belum switch ⇒ bukan rollback');
+        $error = (string) $summary['failed'][0]['error'];
+        $this->assertStringContainsString('agent tidak melaporkan hasil migrasi', $error);
+        $this->assertStringContainsString('versi lama', $error);
+        $this->assertStringContainsString(self::SERVER_ID, $error);
+        $this->assertStringNotContainsString('snapshot kosong', $error);
+
+        $this->assertSame(['stop', 'push', 'start'], $this->agentSide->stages());
+        $this->assertSame([], $this->localSide->calls, 'tidak lanjut ke switch/pull/deploy');
+    }
+
+    public function testPullWithoutReportedResultRollsBackBeforePortAllocation(): void
+    {
+        $this->agentApp();
+        $this->queueProof(['demo-web-1'], ['demo_data']);
+        $this->localSide->pullFiles = [];
+
+        $summary = $this->service()->localize(['server_id' => self::SERVER_ID]);
+
+        $this->assertSame([], $summary['localized']);
+        $this->assertCount(1, $summary['failed']);
+        $this->assertTrue((bool) $summary['failed'][0]['rolled_back']);
+        $error = (string) $summary['failed'][0]['error'];
+        $this->assertStringContainsString('memulihkan berkas app di server lokal', $error);
+        $this->assertStringContainsString('agent tidak melaporkan hasil migrasi', $error);
+        $this->assertStringContainsString(self::SERVER_ID, $error);
+
+        // Berhenti tepat setelah pull: port & deploy lokal tidak dijalankan.
+        $this->assertSame(['pull'], $this->localSide->stages());
+    }
+
     public function testPullSkippedByOldAgentFailsAndRollsBackBeforePortAllocation(): void
     {
         $this->agentApp();

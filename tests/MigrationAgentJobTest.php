@@ -243,6 +243,76 @@ class MigrationAgentJobTest extends TestCase
     }
 
     /**
+     * Regresi produksi: worker menulis hasil mesin ke rekaman job
+     * (`result.volumes`/`result.files`), tetapi respons `GET /jobs/{id}` dulu
+     * tidak memuatnya ⇒ `localize` melihat snapshot kosong. Hasil wajib
+     * diteruskan untuk op migrasi.
+     */
+    public function testShowExposesMachineResultForMigrationOps(): void
+    {
+        foreach (['migration_push', 'migration_pull'] as $op) {
+            [$status, $body] = $this->create([
+                'op' => $op,
+                'app' => $this->appPayload(),
+                'migration_id' => self::MIGRATION_ID,
+                'include_files' => true,
+            ]);
+            $this->assertSame(200, $status);
+            $jobId = (string) $body['job_id'];
+
+            $this->jobs->update($jobId, static function (array &$record): void {
+                $record['status'] = 'done';
+                $record['message'] = 'volume: 1, files: ok';
+                $record['result'] = [
+                    'volumes' => [['volume' => 'demo_data', 'snapshot' => '0d02f8cdd61a38b6']],
+                    'files' => ['status' => 'ok', 'paths' => [''], 'snapshot' => 'a7372dca'],
+                ];
+            });
+
+            [$showStatus, $shown] = $this->show($jobId);
+
+            $this->assertSame(200, $showStatus);
+            $this->assertSame($op, $shown['job']['op']);
+            $this->assertSame('ok', $shown['job']['result']['files']['status']);
+            $this->assertSame('a7372dca', $shown['job']['result']['files']['snapshot']);
+            $this->assertSame('demo_data', $shown['job']['result']['volumes'][0]['volume']);
+            $this->assertArrayNotHasKey('payload', $shown['job'], 'payload (diredaksi pun) tidak boleh ikut respons job');
+        }
+    }
+
+    public function testShowOmitsResultForNonMigrationOps(): void
+    {
+        $record = $this->jobs->create('deploy', self::APP_ID);
+        $jobId = (string) $record['id'];
+        $this->jobs->update($jobId, static function (array &$job): void {
+            $job['status'] = 'done';
+            $job['result'] = ['files' => ['status' => 'ok', 'snapshot' => 'a7372dca']];
+        });
+
+        [$status, $shown] = $this->show($jobId);
+
+        $this->assertSame(200, $status);
+        $this->assertSame('deploy', $shown['job']['op']);
+        $this->assertArrayNotHasKey('result', $shown['job'], 'bentuk respons op non-migrasi tidak berubah');
+    }
+
+    public function testShowOmitsResultForMigrationJobWithoutMachineResult(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_push',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_files' => true,
+        ]);
+        $this->assertSame(200, $status);
+
+        [$showStatus, $shown] = $this->show((string) $body['job_id']);
+
+        $this->assertSame(200, $showStatus);
+        $this->assertArrayNotHasKey('result', $shown['job'], 'rekaman lama tanpa result tetap tanpa kunci result');
+    }
+
+    /**
      * @param array<string,mixed> $payload
      * @return array{0:int,1:array<string,mixed>}
      */
@@ -255,14 +325,33 @@ class MigrationAgentJobTest extends TestCase
         return [$response->getStatusCode(), is_array($decoded) ? $decoded : []];
     }
 
+    /**
+     * @return array{0:int,1:array<string,mixed>}
+     */
+    private function show(string $jobId): array
+    {
+        $response = $this->controller->show($this->rawRequest('GET /jobs/' . $jobId), $jobId);
+        $raw = $response->rawBody();
+        $decoded = $raw === '' ? [] : json_decode($raw, true);
+
+        return [$response->getStatusCode(), is_array($decoded) ? $decoded : []];
+    }
+
     private function request(string $body): Request
     {
+        return $this->rawRequest('POST /jobs', $body);
+    }
+
+    private function rawRequest(string $line, string $body = ''): Request
+    {
         $lines = [
-            'POST /jobs HTTP/1.1',
+            $line . ' HTTP/1.1',
             'Host: agent.example.test',
             'Content-Type: application/json',
-            'Content-Length: ' . strlen($body),
         ];
+        if ($body !== '') {
+            $lines[] = 'Content-Length: ' . strlen($body);
+        }
 
         return new Request(implode("\r\n", $lines) . "\r\n\r\n" . $body);
     }

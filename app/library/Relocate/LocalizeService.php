@@ -1774,6 +1774,23 @@ final class LocalizeService
      */
     private function assertFilesTransferred(array $files, string $direction, string $serverId): void
     {
+        $verb = $direction === 'push'
+            ? 'mengirim berkas app ke repo migrasi'
+            : 'memulihkan berkas app di server lokal';
+
+        // Hasil data job kosong = agent tidak mengembalikan `result` sama sekali
+        // (respons job agent lama tidak memuat hasil mesin). Jangan salah
+        // menyimpulkan "snapshot kosong": worker bisa saja sudah membuat
+        // snapshot — yang hilang adalah laporannya. Tetap fatal: deploy
+        // direktori kosong tidak boleh lolos.
+        if ($files === []) {
+            throw new RuntimeException(
+                'Gagal ' . $verb . ' (agent tidak melaporkan hasil migrasi) — agent ' . $serverId
+                . ' kemungkinan masih versi lama (belum mengembalikan hasil job migrasi). '
+                . 'Perbarui kode agent di server itu lalu ulangi localize.'
+            );
+        }
+
         $status = is_string($files['status'] ?? null) ? strtolower($files['status']) : '';
         $snapshot = $files['snapshot'] ?? null;
         $hasSnapshot = is_string($snapshot) && $snapshot !== '';
@@ -1787,10 +1804,6 @@ final class LocalizeService
         $detail = $statusSafe !== '' && $statusSafe !== 'ok'
             ? 'status: ' . $statusSafe
             : 'snapshot kosong';
-
-        $verb = $direction === 'push'
-            ? 'mengirim berkas app ke repo migrasi'
-            : 'memulihkan berkas app di server lokal';
 
         throw new RuntimeException(
             'Gagal ' . $verb . ' (' . $detail . ') — agent ' . $serverId
