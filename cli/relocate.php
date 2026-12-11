@@ -667,6 +667,7 @@ switch ($mode) {
         $summary = is_array($localizeSummary) ? $localizeSummary : [];
         $out('server     : ' . $serverId . ' → local' . (!empty($summary['dry_run']) ? ' (dry-run)' : ''));
         $out('localized  : ' . count((array) ($summary['localized'] ?? [])));
+        $printedWarnings = [];
         foreach ((array) ($summary['localized'] ?? []) as $row) {
             if (!is_array($row)) {
                 continue;
@@ -686,6 +687,7 @@ switch ($mode) {
                 $ports !== [] ? ' port: ' . implode(', ', $ports) : ''
             ));
             if ((string) ($row['warning'] ?? '') !== '') {
+                $printedWarnings[(string) $row['warning']] = true;
                 $err('warning    : ' . (string) $row['warning']);
             }
             if (!empty($summary['dry_run'])) {
@@ -715,7 +717,7 @@ switch ($mode) {
         }
 
         foreach ((array) ($summary['warnings'] ?? []) as $warning) {
-            if (is_string($warning) && $warning !== '') {
+            if (is_string($warning) && $warning !== '' && !isset($printedWarnings[$warning])) {
                 $err('warning    : ' . $warning);
             }
         }
