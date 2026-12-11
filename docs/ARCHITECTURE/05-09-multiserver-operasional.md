@@ -457,11 +457,11 @@ flowchart TD
 
 ## 5.49 Konsolidasi Agent → Local (DINONAKTIFKAN — referensi historis)
 
-> **DINONAKTIFKAN (Fase 5a).** `cli/relocate.php localize` **selalu exit 2** (*"localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; gunakan server agent (agentify menyusul)"*) — tidak ada app/store/HTTP yang disentuh. Kebijakan produk menetapkan dashboard = control plane, app hanya di agent, `local` = legacy read-only (§5.50 / SPECS §7.14a). Arah resmi memindahkan app legacy `local` → agent adalah **`agentify`**, yang **belum ada** (SPECS §12). Bagian ini mempertahankan penjelasan `LocalizeService` sebagai referensi implementasi/tes — **bukan** prosedur operasional.
+> **DINONAKTIFKAN (Fase 5a).** `cli/relocate.php localize` **selalu exit 2** (*"localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; gunakan server agent (agentify menyusul)"*) — tidak ada app/store/HTTP yang disentuh. Kebijakan produk menetapkan dashboard = control plane, app hanya di agent, `local` = legacy read-only (§5.50 / SPECS §7.14a). Arah resmi memindahkan app legacy `local` → agent adalah **`agentify`** (§5.51 / SPECS §8m.18). Bagian ini mempertahankan penjelasan `LocalizeService` sebagai referensi implementasi/tes — **bukan** prosedur operasional.
 
 Konsolidasi menjadikan app milik server `kind=agent` yang berjalan di **Docker daemon yang sama** dengan dashboard sebagai app `local` (setara app baru dashboard). Berbeda dari §5.48, **named volume tidak dipindahkan**: nama project compose (`<nama app>`) tidak berubah, sehingga volume `com.docker.compose.project=<nama app>` yang sudah ada dipakai ulang deploy lokal; yang dikirim lewat repo migrasi adalah **seluruh direktori app** (app mode compose: `.git` dikecualikan; app berbasis repo Git: `.git` **ikut**), bukan hanya daftar bind — root app agent (`<apps_path agent>/<name>`) ≠ root app lokal (`<apps_path dashboard>/<name>`) meski host/daemon sama, dan container dashboard hanya me-mount `${PWD}`. Downtime terjadwal (stop → deploy lokal), volume **tidak pernah** dihapus. Kebutuhan & batasan: SPECS §8m.17; runbook: [DETAILS.md](../../DETAILS.md#konsolidasi-app-dari-agent-ke-local-host-yang-sama).
 
-> **Konsekuensi.** App yang terlanjur berada di scope `local` tidak dapat dipindahkan lewat `localize` lagi; sampai `agentify` tersedia, app legacy hanya dapat dibaca/stop/start/backup/delete (§5.50).
+> **Konsekuensi.** App yang terlanjur berada di scope `local` tidak dapat dipindahkan lewat `localize` lagi; jalurnya adalah `agentify` (§5.51) — dan itu hanya sah bila agent berada di host/daemon yang sama. App legacy yang host-nya berbeda tetap tidak punya jalur otomatis (hanya baca/stop/start/backup/delete, §5.50).
 
 **Komponen.** `LocalizeService` (orkestrasi + preflight + bukti same-host + rollback, `cli/relocate.php localize`) memakai dua `MigrationSide` yang sama dengan §5.48 — `AgentMigrationSide` untuk stop/push/start/deploy agent dan `LocalMigrationSide` (`DeployerFactory` + `MigrationFiles`) untuk pull/deploy lokal — dengan `includeVolumes=false` sehingga `MigrationVolumes` **tidak pernah** dipanggil, dan `includeAppDir=true` sehingga `MigrationFiles` memakai mode **seluruh direktori app** (satu target `/data`; `.git` dikecualikan hanya untuk app mode compose, **ikut** untuk app repo Git) pada push **dan** pull. Lock: `MigrationLock` (direktori yang sama dengan migrasi). Rekaman: `runtime/relocate/localize/<runId>.{json,log}` (§4.5). Remap backup: `BackupSelection::remapToLocal()` + `BackupRegistry::remapToLocal()` (§4.3).
 
@@ -524,3 +524,72 @@ flowchart TD
 **Batasan.** UI localize & finalize belum ada (pembersihan proyeksi/artefak agent setelah app menjadi `local` manual); `origin=folder`/`imported` ditolak; bind di luar direktori app menggagalkan push (sebelum switch, app agent di-start kembali) — juga pada mode direktori penuh; **tidak ada gate kapabilitas/versi `include_app_dir`** — agen lama yang mengabaikannya menjalankan mode bind-only; `LocalizeService::assertFilesTransferred()` lalu **fail-fast setelah push** (`skipped`/snapshot kosong ⇒ pesan "agent kemungkinan masih versi lama", app agent di-start kembali, tanpa switch) atau setelah pull (⇒ rollback), bukan snapshot seluruh direktori app; agen lama tanpa dukungan `include_volumes` tetap ikut snapshot volume (hanya snapshot berlebih) dan **belum ada gate versi** untuk itu. Ukuran snapshot = isi direktori app (`node_modules`/`.next`/`vendor` ikut; `.git` tidak) — perhitungkan waktu/ruang repo migrasi.
 
 **Pengujian**: `tests/LocalizeServiceTest.php` (bukti same-host menolak nama container/volume berbeda tanpa efek samping & tanpa rekaman, galat Engine = konektivitas bukan mismatch, alur sukses mempertahankan metadata + memakai volume lama + urutan langkah + port lokal, app `build: .` tanpa `volumes:` memakai mode seluruh direktori app pada push & pull sehingga base compose ada setelah pull, push `skipped`/snapshot kosong ⇒ fail-fast setelah push (start agent, tanpa switch) dan pull `skipped` ⇒ fail-fast + rollback sebelum alokasi port, `syncHostPorts` + warning vhost + UDP, fallback port dari state agent, gagal push sebelum switch, gagal deploy setelah switch ⇒ rollback agent, remap backup tanpa menimpa target/app lain, guard sibuk & origin, lock konkuren & setup lock = konfigurasi, dry-run nol tulis/hapus), `tests/LocalizeWorkerIncludeVolumesTest.php` (subproses worker: `include_volumes=false` tidak memanggil `MigrationVolumes`, default true, `include_files=false`, `RAMES_RUNTIME_PATH`), `tests/CliRelocateClaimTest.php` (usage memuat `localize`, exit 2/1/0), `tests/MigrationAgentJobTest.php` (validasi payload `include_volumes`/`include_app_dir`, non-boolean ⇒ 400), `tests/MigrationResticArgvTest.php` (argv mode direktori penuh: satu target `/data`, app compose `.git` dikecualikan sedangkan app repo Git tanpa `--exclude` — `.git` ikut (`testFilesWholeAppDirectoryModeKeepsGitForRepoApp`), pull tanpa `--delete`, direktori hilang ⇒ galat).
+
+## 5.51 Agentify app legacy `local` → server agent pada host/daemon yang sama (Fase 5b)
+
+Kebijakan penempatan (§5.50) menetapkan dashboard = control plane dan app hanya hidup di server `kind=agent`; `localize` (§5.49) yang memindahkan app ke arah sebaliknya **dinonaktifkan**. Fase 5b menutup sisa terakhirnya: app **legacy scope `local`** yang berjalan di **host/daemon yang sama** dengan sebuah agent dipindahkan ke server agent itu **beserta direktori app**, tanpa memindahkan atau menghapus named volume. Kebutuhan/exit code/batasan: SPECS §8m.18; runbook: [DETAILS.md](../../DETAILS.md#memindahkan-app-legacy-lokal-ke-server-agent-agentify).
+
+**Komponen.** `AgentifyService` (orkestrasi + preflight + bukti same-host + rollback, `cli/relocate.php agentify`) memakai dua `MigrationSide` yang sama dengan §5.48/§5.49 — `LocalMigrationSide` untuk stop/deploy/start lokal dan `AgentMigrationSide` untuk `migration_pull`/deploy agent — dengan `includeVolumes=false, includeAppDir=true` sehingga `MigrationVolumes` **tidak pernah** dipanggil dan `MigrationFiles` memakai mode **seluruh direktori app** (app compose: `.git` dikecualikan; app repo Git: `.git` ikut). Helper arah-netral `RelocationSupport` (§4.3) mengumpulkan snapshot/apply state, guard sibuk, pembacaan state Engine, pembersihan container project, alokasi host port, perakitan `compose_files` gaya agent, dan penyelarasan `host_ports`. Lock: `MigrationLock` **direktori yang sama** dengan migrasi (`.lock.<appId>`) supaya `migrate`/`localize`/`agentify` tidak pernah berjalan bersamaan pada satu app. Rekaman: `runtime/relocate/agentify/<runId>.{json,log}` (tanpa secret). Remap backup: `BackupSelection::remapToServer()` + `BackupRegistry::remapToServer()`.
+
+**Bukti same-host (gerbang WAJIB, sebelum efek samping — juga pada `--dry-run`).**
+
+| Bukti | Engine lokal (host dashboard) | Server agent | Tidak terbukti |
+|---|---|---|---|
+| Nama container project | `DockerClient::listContainersForProject(<nama app>)` (`Names[0]`) | `containers[].container_name` di state app | exit **2** (bukan mismatch host); tanpa container ⇒ exit **2**, sarankan `reconcile` |
+| Nama volume project | `DockerClient::listVolumesForProject(<nama app>)` | `AgentDeployer::getProjectVolumes()` (`GET /volumes?project=`) | daftar berbeda ⇒ exit **2** |
+
+Tanpa `--server`, kandidat dicari dari bukti itu: 0 kandidat ⇒ exit 2, >1 kandidat ⇒ wajib `--server=<id>`. Galat **konektivitas** (Engine/agent tak terbaca) dilempar sebagai galat tersendiri dengan sumbernya (agent disanitasi) ⇒ exit **1** — **DILARANG** disamarkan menjadi "bukan host/daemon yang sama".
+
+```mermaid
+flowchart TD
+    P["Preflight: app legacy (PlacementPolicy::isLegacyLocal), origin managed,<br/>tidak sibuk, repo migrasi terkonfigurasi,<br/>capability migration_pull + op di worker"] --> T["Bukti same-host (read-only):<br/>container Engine lokal == containers[].container_name<br/>volume project lokal == GET /volumes?project="]
+    T -->|mismatch / tanpa container| X["exit 2 — tanpa efek samping"]
+    T -->|Engine/agent tak terbaca| C["exit 1 — galat konektivitas"]
+    T -->|"dry-run"| D["planned: container, volume, rencana port<br/>(tanpa lock/rekaman/tulis)"]
+    T --> L["Lock per app .lock.appId"]
+    L --> S["Stop app lokal"]
+    S --> U["migration_push direktori penuh<br/>include_app_dir=true, include_volumes=false"]
+    U --> W["Switch server_id → agent<br/>status unknown / stage agentifying<br/>containers kosong, host_ports dihapus"]
+    W --> R["Hapus container project lokal (Engine)<br/>force, removeVolumes=false"]
+    R --> PO["Alokasi host port rentang agent<br/>compose_files + host_ports (override dibuat agent)"]
+    PO --> PR["migration_pull direktori penuh di agent<br/>assertFilesTransferred() fail-fast"]
+    PR --> DP["Deploy agent — vhost/SSL ditulis di host agent"]
+    DP --> V["Verifikasi running + syncHostPorts<br/>(warning bila host port berubah)"]
+    V --> BK["Remap backup {volume} → {serverId}::{volume}"]
+    BK --> OK["done"]
+    S -.gagal sebelum switch.-> RS["Start lokal kembali<br/>record utuh, rolled_back=false"]
+    U -.gagal sebelum switch.-> RS
+    W -.gagal.-> RB["Rollback"]
+    R -.gagal.-> RB
+    PO -.gagal.-> RB
+    PR -.gagal.-> RB
+    DP -.gagal.-> RB
+    V -.gagal.-> RB
+    RB --> RBD["server_id=local + state/host_ports/compose_files pulih<br/>stage=agentifying_rollback<br/>container agent teardown preserve_volumes<br/>deploy+start lokal, state lokal ditarik"]
+```
+
+| Langkah | Yang berubah | Catatan |
+|---|---|---|
+| Stop lokal | container app lokal berhenti | awal downtime; gagal stop/push ⇒ start lokal kembali, **tanpa** switch |
+| Push direktori penuh | snapshot `migration:<id>` `kind:files` = seluruh direktori app | `include_app_dir=true, include_volumes=false`; `.git` app repo ikut, app compose dikecualikan; `skipped`/snapshot kosong ⇒ `assertFilesTransferred()` fail-fast |
+| Switch | satu `AppStore::update`: `server_id` agent, `status=unknown`, `stage=agentifying`, `containers=[]`, `host_ports` dihapus | metadata (`container_prefix`, `primary_*`, domain, SSL, `limits`, `env`, `repo_url`) **dipertahankan** |
+| Hapus container lokal | container project lokal dihapus dari Engine | `force=true`, `removeVolumes=false`, **tanpa** hapus network; named volume tetap dipakai project agent |
+| Port + compose_files | `compose_files` gaya agent (`base → reset/ports → names → limits → override lain → env`), `host_ports` dari rentang server agent | rencana dihitung ulang **di dalam lock** dari dokumen app **sebelum** switch; override port dibangkitkan `AgentArtifactPackager` di agent |
+| Pull di agent | direktori app agent terisi (`--target /`, tanpa `--delete`) | `assertFilesTransferred()` fail-fast bila agen lama mengabaikan `include_app_dir` ⇒ **rollback** |
+| Deploy agent | container + vhost agent dibuat | vhost memakai host port **baru** dari rentang server agent |
+| Verifikasi | `status=running` wajib; `syncHostPorts()` menyelaraskan metadata dengan port terpublish | toleran protokol (UDP dipertahankan); host berbeda ⇒ metadata mengikuti kenyataan + **warning** vhost mungkin perlu ditulis ulang/reload |
+| Remap backup | kunci `{volume}` → `{serverId}::{volume}` | target yang sudah ada **tidak ditimpa**; `app_mismatch` dihormati; kegagalan = warning, bukan rollback |
+
+**Rollback.** Sebelum switch: app lokal di-start kembali, record utuh (`rolled_back=false`). Setelah switch: `server_id=local`, field state + `host_ports` + `compose_files` lama dipulihkan, `stage=agentifying_rollback`, container agent dibersihkan **tanpa volume**, app di-deploy + di-start lokal, lalu state lokal ditarik (fallback: dibaca dari Engine). Bila state belum tersalin ⇒ `status=unknown` + warning; app **tidak** dibiarkan mati. Direktori app lokal **tidak** dihapus.
+
+> **DILARANG — menghapus volume project saat `agentify` maupun rollback.** **Gejala**: setelah agentify (atau setelah rollback yang "merapikan" container), app agent/lokal kehilangan seluruh data (database, unggahan). **Sebab**: named volume project **bukan** objek migrasi — ia satu-satunya salinan data app dan dipakai ulang project compose dengan nama yang sama di daemon yang sama; snapshot `agentify` hanya memuat **berkas direktori app**. Pembersihan container agent saat rollback memakai `AgentDeployer::teardown()` dengan daftar volume project sebagai `preserve_volumes` (bukan `-v`); bila daftar volume tak terbaca, teardown **sengaja tidak dijalankan** (lebih aman meninggalkan container daripada menebak). **Penangkal**: **DILARANG** menjalankan `docker compose down -v`/`docker volume rm` pada project app kapan pun selama/setelah agentify; bersihkan container secara manual **tanpa** `-v`. Detail: [`09-gotcha-multiserver.md`](./09-gotcha-multiserver.md) #94.
+
+> **GOTCHA — agen lama tanpa `include_app_dir`: pull `skipped` terjadi SETELAH switch ⇒ rollback penuh.** **Gejala**: app legacy hilang dari host lokal (container dihapus), lalu agentify selesai `failed` dengan pesan "agent kemungkinan masih versi lama (belum mendukung include_app_dir)" dan app kembali berjalan di `local`. **Sebab**: `AgentVersionGate` hanya memeriksa op `migration_pull` ada di capability registry; field `include_app_dir` **tidak** punya gate, jadi agen lama menerima payload sah lalu menjalankan mode bind-only (app tanpa `volumes:` ⇒ `skipped`/snapshot kosong). **Penangkal**: perbarui kode agent + **Test connection** sebelum agentify; uji satu app lebih dulu; jangan menormalkan `skipped` sebagai hasil wajar. Detail: #96.
+
+> **GOTCHA — app repo Git membawa `.git`; ukuran snapshot = seluruh direktori app.** **Gejala**: push/pull agentify memakan waktu jauh lebih lama dari perkiraan dan repo migrasi membengkak; downtime memanjang. **Sebab**: mode direktori penuh memuat semua isi direktori app — app repo Git **termasuk riwayat `.git`**, plus `node_modules`/`.next`/`vendor` bila ada (hanya app mode compose yang `.git`-nya dikecualikan). **Penangkal**: perhitungkan ruang/waktu sebelum menjalankan; **DILARANG** membuang `.git` demi menghemat (deploy/rebuild agent menolak direktori tanpa remote `.git`, #91). Detail: #95.
+
+> **WAJIB — verifikasi SSL & vhost di agent secara manual.** Sertifikat **tidak** dipindahkan oleh agentify. Pada host yang sama berkas certbot host biasanya sudah ada dan vhost ditulis agent, tetapi vhost memakai host port **baru** (rentang server agent ≠ rentang `local`). Uji `curl` per domain + reload Nginx agent setelah verifikasi; lihat warning `host_ports disesuaikan …` di rekaman run.
+
+**Batasan.** UI agentify & finalize/pembersihan artefak lokal belum ada (CLI-only). `origin=folder`/`imported` ditolak; bind di luar direktori app ditolak **di preflight** (`MigrationFiles::assertMovable()`), termasuk pada `--dry-run`. **Preflight ketersediaan direktori app agent (`POST /apps/check`) tidak dipanggil** — direktori stale di root app agent baru terdeteksi saat pull/deploy (⇒ rollback). Alokasi host port antar-app hanya dijaga **lock per app**: dua agentify app berbeda yang berjalan bersamaan dapat menghitung port dari snapshot `apps` yang sama, jadi jalankan **berurutan**. Belum ada gate kapabilitas `include_app_dir`/`include_volumes` (SPECS §12).
+
+**Pengujian**: `tests/AgentifyServiceTest.php` (alur sukses: direktori penuh tanpa volume, urutan langkah, port dari rentang agent, metadata dipertahankan; bind luar ditolak sebelum stop; app non-legacy ditolak tanpa I/O; bukti same-host menolak volume berbeda & galat konektivitas dibedakan; deploy gagal ⇒ rollback + container agent tanpa volume; pull `skipped` ⇒ fail-fast + rollback; `syncHostPorts` + warning; `--dry-run` nol tulis/hapus; sibuk/lock konkuren ⇒ `skipped`; setup lock ⇒ konfigurasi; remap backup tidak menimpa target), `tests/CliRelocateClaimTest.php` (usage `agentify`, tanpa `--app` ⇒ exit 2, app tak dikenal ⇒ exit 2).
