@@ -397,7 +397,7 @@ class MigrationResticArgvTest extends TestCase
         ]));
 
         $files = new MigrationFiles($this->tmp . '/apps', $this->repo, $this->guard, $this->runner);
-        $result = $files->push(['id' => 'a1', 'name' => 'demo', 'compose_files' => ['docker-compose.yml']], self::ID);
+        $result = $files->push(['id' => 'a1', 'name' => 'demo', 'source' => 'git', 'compose_files' => ['docker-compose.yml']], self::ID);
 
         $this->assertSame('ok', $result['status']);
         $this->assertSame('1a2b3c4d5e6f7890', $result['snapshot']);
@@ -503,8 +503,8 @@ class MigrationResticArgvTest extends TestCase
 
     /**
      * `localize`: mode seluruh direktori app mem-backup `/data` (satu target),
-     * bukan daftar bind — `.git` tetap dikecualikan. Pull tetap `--target /`
-     * dengan `--include /data` dan tanpa `--delete`.
+     * bukan daftar bind — untuk app **mode compose** `.git` tetap dikecualikan.
+     * Pull tetap `--target /` dengan `--include /data` dan tanpa `--delete`.
      */
     public function testFilesPushAndPullWholeAppDirectoryMode(): void
     {
@@ -518,7 +518,7 @@ class MigrationResticArgvTest extends TestCase
         ];
 
         $files = new MigrationFiles($this->tmp . '/apps', $this->repo, $this->guard, $this->runner);
-        $app = ['id' => 'a1', 'name' => 'demo', 'compose_files' => ['docker-compose.yml']];
+        $app = ['id' => 'a1', 'name' => 'demo', 'source' => 'compose', 'compose_files' => ['docker-compose.yml']];
 
         $pushed = $files->push($app, self::ID, true);
         $this->assertSame('ok', $pushed['status']);
@@ -528,7 +528,8 @@ class MigrationResticArgvTest extends TestCase
         $this->assertContains($dir . ':/data:ro', $backup);
         $this->assertContains('/data', $backup);
         $this->assertNotContains('/data/data', $backup, 'bukan daftar bind');
-        $this->assertContains('.git', $backup, '.git tetap dikecualikan');
+        $this->assertContains('.git', $backup, 'app compose: .git tetap dikecualikan');
+        $this->assertContains('--exclude', $backup);
 
         // Berkas lokal hilang (target belum punya compose) — pull mode penuh
         // tetap memulihkan seluruh isi snapshot ke `<appDir>/...`.
@@ -537,6 +538,55 @@ class MigrationResticArgvTest extends TestCase
         $this->assertSame('ok', $pulled['status']);
         $this->assertSame([''], $pulled['paths']);
         $this->assertSame('services: {}', (string) file_get_contents($dir . '/docker-compose.yml'));
+
+        $restore = $this->runner->callContaining('restore');
+        $this->assertNotContains('--delete', $restore);
+        $this->assertContains('--include', $restore);
+        $this->assertContains('/data', $restore);
+        $this->assertContains($dir . ':/data:rw', $restore);
+        $targetIndex = array_search('--target', $restore, true);
+        $this->assertIsInt($targetIndex, 'argv restore wajib memuat --target');
+        $this->assertSame('/', $restore[$targetIndex + 1], 'target tetap / (jangan diubah)');
+    }
+
+    /**
+     * App berbasis repo Git + mode direktori penuh: `.git` **wajib ikut** agar
+     * direktori tujuan tetap clone sah dengan remote — `AgentArtifactMaterializer`
+     * menolak artefak tanpa remote `.git` dan `LocalDeployer::rebuild()` butuh
+     * `git pull`. Pull tetap `--target /`, `--include /data`, tanpa `--delete`.
+     */
+    public function testFilesWholeAppDirectoryModeKeepsGitForRepoApp(): void
+    {
+        $dir = $this->appDir();
+        mkdir($dir . '/.git', 0777, true);
+        file_put_contents($dir . '/.git/config', "[remote \"origin\"]\n\turl = git@example.test:demo.git\n");
+        file_put_contents($dir . '/docker-compose.yml', "services:\n  web:\n    build: .\n    image: demo:local\n");
+        $this->runner->snapshotsJson = json_encode([
+            ['id' => '1a2b3c4d5e6f7890', 'tags' => ['migration:' . self::ID, 'kind:files']],
+        ]);
+
+        $files = new MigrationFiles($this->tmp . '/apps', $this->repo, $this->guard, $this->runner);
+        $app = [
+            'id' => 'a1',
+            'name' => 'demo',
+            'source' => 'git',
+            'repo_url' => 'git@example.test:demo.git',
+            'compose_files' => ['docker-compose.yml'],
+        ];
+
+        $pushed = $files->push($app, self::ID, true);
+        $this->assertSame('ok', $pushed['status']);
+        $this->assertSame([''], $pushed['paths']);
+
+        $backup = $this->runner->callContaining('backup');
+        $this->assertContains($dir . ':/data:ro', $backup);
+        $this->assertContains('/data', $backup);
+        $this->assertNotContains('--exclude', $backup, 'app repo: .git tidak boleh dikecualikan');
+        $this->assertNotContains('.git', $backup, 'app repo: tujuan butuh remote .git untuk git pull/revParse');
+
+        $pulled = $files->pull($app, self::ID, true);
+        $this->assertSame('ok', $pulled['status']);
+        $this->assertSame([''], $pulled['paths']);
 
         $restore = $this->runner->callContaining('restore');
         $this->assertNotContains('--delete', $restore);

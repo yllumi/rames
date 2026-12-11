@@ -25,8 +25,9 @@ use Symfony\Component\Yaml\Yaml;
  *
  *  - `push()` di server sumber: backup `/data/<rel>` (bind
  *    `<appDir>:/data:ro`) dengan tag `kind:files` + `migration:<id>` +
- *    `app:<name>`. `.git/` tidak ikut (path enumerasi tidak menyertakannya;
- *    bila bind menunjuk direktori app itu sendiri, `--exclude .git` dipakai).
+ *    `app:<name>`. Pada mode bind, `.git/` dikecualikan (path enumerasi tidak
+ *    menyertakannya; bila bind menunjuk direktori app itu sendiri,
+ *    `--exclude .git` dipakai) karena target `migrate` hanya data bind.
  *  - `pull()` di server tujuan: restore snapshot `kind:files` dengan
  *    `--target / --include /data/<rel>` (**tanpa** `--delete`) sehingga
  *    hanya path yang sama yang tersentuh. Target **wajib `/`**: restic
@@ -41,7 +42,20 @@ use Symfony\Component\Yaml\Yaml;
  * dashboard), jadi tidak bisa menyalin langsung dari direktori agent. Satu-
  * satunya jalur adalah snapshot restic lewat agent. Karena itu rencana berkas
  * mode ini adalah **seluruh direktori app** — satu path relatif `''`
- * (container path `/data`) — bukan daftar bind. `.git` tetap dikecualikan.
+ * (container path `/data`) — bukan daftar bind.
+ *
+ * Aturan `.git` pada mode direktori penuh **berbeda per jenis app**
+ * ({@see ComposeSource::isCompose()}):
+ *  - **App mode compose** (tanpa repo Git): `.git` tetap dikecualikan — tidak
+ *    ada riwayat Git yang perlu ikut.
+ *  - **App berbasis repo Git**: `.git` **ikut** di-snapshot (tanpa
+ *    `--exclude .git`). Direktori tujuan yang berisi berkas tanpa `.git`
+ *    ditolak `AgentArtifactMaterializer::ensureRepoClone()` sebagai "bukan
+ *    clone git (tanpa remote)", dan `LocalDeployer::rebuild()` memanggil
+ *    `git pull` yang butuh remote — jadi riwayat/remote wajib pindah.
+ *    Biayanya snapshot membesar (riwayat `.git`), tetapi tanpa itu app tidak
+ *    bisa di-rebuild/rollback di tujuan.
+ *
  * Path di luar direktori app (`plan()['outside']`) tetap ditolak fail-fast.
  * Mode ini **tidak** boleh menghasilkan `status: skipped`: direktori app yang
  * tidak ada adalah galat (bukan alasan melewati berkas). Default `false`
@@ -161,9 +175,14 @@ final class MigrationFiles
      * Backup berkas direktori app ke repo migrasi.
      *
      * `$includeAppDir = true` mem-backup **seluruh direktori app** (satu target
-     * `/data`, `.git` dikecualikan) alih-alih hanya bind yang dideklarasikan
-     * compose. Direktori app yang tidak ada adalah galat — mode ini tidak pernah
-     * `skipped`.
+     * `/data`) alih-alih hanya bind yang dideklarasikan compose. Direktori app
+     * yang tidak ada adalah galat — mode ini tidak pernah `skipped`.
+     *
+     * `.git` dikecualikan pada mode default (`migrate`, hanya data bind) dan
+     * pada mode direktori penuh untuk app mode compose. Untuk app berbasis repo
+     * Git pada mode direktori penuh, `.git` **tidak** dikecualikan agar remote
+     * dan riwayat ikut pindah (`AgentArtifactMaterializer::ensureRepoClone()`
+     * menolak direktori non-git; `LocalDeployer::rebuild()` butuh `git pull`).
      *
      * @param array<string,mixed> $app
      * @param bool                $includeAppDir true = snapshot seluruh direktori app (kebutuhan `localize`)
@@ -202,12 +221,13 @@ final class MigrationFiles
 
         $targets = self::containerPaths($paths);
         $tags = MigrationRepo::tags($migrationId, MigrationRepo::KIND_FILES, $project);
+        $excludes = self::backupExcludes($app, $includeAppDir);
 
         $snapshot = $repo->withSpec(
             [$dir . ':/data:ro'],
             false,
-            function (array $spec) use ($targets, $tags): string {
-                $out = (new ResticRunner($this->process(), $spec))->backup($targets, $tags, '', ['.git']);
+            function (array $spec) use ($targets, $tags, $excludes): string {
+                $out = (new ResticRunner($this->process(), $spec))->backup($targets, $tags, '', $excludes);
                 $parsed = ResticRunner::parseSnapshotId($out['stdout'] . "\n" . $out['stderr']);
                 if ($parsed === null) {
                     throw new RuntimeException('restic backup berkas app tidak mengembalikan id snapshot.');
@@ -335,6 +355,29 @@ final class MigrationFiles
         }
 
         return $ids;
+    }
+
+    /**
+     * Path yang dikecualikan dari `restic backup`.
+     *
+     * Mode default (`migrate`) **selalu** mengecualikan `.git`: yang dipindahkan
+     * hanya data bind, bukan riwayat repo. Mode direktori penuh (`localize`)
+     * mengecualikan `.git` **hanya** untuk app mode compose
+     * ({@see ComposeSource::isCompose()}); app berbasis repo Git wajib membawa
+     * `.git` agar tujuan tetap clone sah dengan remote — `AgentArtifactMaterializer`
+     * menolak direktori artefak tanpa remote dan `LocalDeployer::rebuild()`
+     * membutuhkan `git pull`.
+     *
+     * @param array<string,mixed> $app
+     * @return array<int,string>
+     */
+    private static function backupExcludes(array $app, bool $includeAppDir): array
+    {
+        if ($includeAppDir && !ComposeSource::isCompose($app)) {
+            return [];
+        }
+
+        return ['.git'];
     }
 
     /**

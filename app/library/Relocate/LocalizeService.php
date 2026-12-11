@@ -67,8 +67,11 @@ use RuntimeException;
  * direktori agent tidak mungkin. Snapshot restic lewat agent adalah satu-satunya
  * jalur. Karena source compose app bisa tidak punya `volumes:` sama sekali
  * (mis. build context Next.js `build: .`), daftar bind saja tidak cukup: push
- * dan pull memakai mode direktori penuh (`.git` tetap dikecualikan). Named volume
- * tetap tidak disalin (`include_volumes=false`).
+ * dan pull memakai mode direktori penuh. `.git` **hanya** dikecualikan untuk app
+ * mode compose (`ComposeSource::isCompose()`); app berbasis repo Git ikut
+ * membawa `.git` agar direktori tujuan tetap sah sebagai clone
+ * (`AgentArtifactMaterializer::ensureRepoClone()`) dan bisa `git pull`/rollback.
+ * Named volume tetap tidak disalin (`include_volumes=false`).
  *
  * Alur apply per app (sequential; downtime terjadwal):
  *
