@@ -57,6 +57,15 @@ class ContainerController extends AppArtifactControllerBase
             return redirect('/apps/' . $id);
         }
 
+        // Dashboard = control plane: app legacy scope `local` read-only —
+        // menulis override network + recreate container (`applyEnv`) dilarang
+        // SEBELUM efek samping apa pun.
+        if (($placement = $this->placementBlocked($app, 'apply_env')) !== null) {
+            flash_set('error', $placement);
+
+            return redirect('/apps/' . $id);
+        }
+
         $dir = $this->appArtifactDirOrFail($app, 'Jaringan eksternal');
         if ($dir === null) {
             return redirect('/apps/' . $id);
@@ -197,6 +206,15 @@ class ContainerController extends AppArtifactControllerBase
             return redirect('/apps/' . $id);
         }
 
+        // Dashboard = control plane: app legacy scope `local` read-only —
+        // override nama container + recreate (`applyEnv`) dilarang SEBELUM
+        // efek samping apa pun.
+        if (($placement = $this->placementBlocked($app, 'apply_env')) !== null) {
+            flash_set('error', $placement);
+
+            return redirect('/apps/' . $id);
+        }
+
         $dir = $this->appArtifactDirOrFail($app, 'Nama container');
         if ($dir === null) {
             return redirect('/apps/' . $id);
@@ -312,6 +330,11 @@ class ContainerController extends AppArtifactControllerBase
         } catch (RuntimeException $e) {
             flash_set('error', $e->getMessage());
 
+            return redirect('/apps/' . $id);
+        }
+
+        if (($placement = $this->placementBlocked($app, 'apply_limits')) !== null) {
+            flash_set('error', $placement);
             return redirect('/apps/' . $id);
         }
 
@@ -538,6 +561,11 @@ class ContainerController extends AppArtifactControllerBase
         } catch (RuntimeException $e) {
             flash_set('error', $e->getMessage());
 
+            return redirect('/apps/' . $id);
+        }
+
+        if (($placement = $this->placementBlocked($app, 'apply_ports')) !== null) {
+            flash_set('error', $placement);
             return redirect('/apps/' . $id);
         }
 

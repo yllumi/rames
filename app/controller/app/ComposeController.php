@@ -30,15 +30,15 @@ class ComposeController extends AppArtifactControllerBase
      * tab "Compose" di detail app.
      *
      * Dua jalur, dipilih dari **server pemilik app**:
-     *  - server **lokal** (perilaku lama, tidak berubah): validasi → rencana host
-     *    port → tulis file compose + berkas pendukung di `apps/<name>` → tulis
-     *    ulang override port (2 lapis) → persist + spawn worker `apply`.
      *  - server **agent**: stdout compose disimpan sebagai metadata app
      *    (`compose_content`) + rencana host port (`host_ports`), lalu worker
      *    `apply` mengirimnya ke agent lewat `artifacts.compose`/`artifacts.files`
      *    (`AgentArtifactPackager` → `AgentArtifactMaterializer`). Host ini
      *    **tidak** menulis direktori/berkas artefak app agent; nama file utama
      *    tetap mengikuti aturan repo ({@see ComposeSource::resolveMainFile()}).
+     *  - server **lokal** (app legacy): **ditolak** oleh
+     *    {@see \app\library\Deploy\PlacementPolicy} — dashboard tidak lagi
+     *    men-deploy/meng-apply app lokal.
      * @param DeployWorkerLauncher|null $launcher seam uji: peluncur worker palsu
      *                                            (null = bawaan); jalur produksi tidak
      *                                            pernah mengisinya
@@ -62,6 +62,11 @@ class ComposeController extends AppArtifactControllerBase
         }
         if (($app['status'] ?? '') === 'deploying') {
             flash_set('error', 'App sedang diproses (deploy/rebuild/rollback). Tunggu sampai selesai dulu.');
+            return redirect('/apps/' . $id);
+        }
+
+        if (($placement = $this->placementBlocked($app, 'apply')) !== null) {
+            flash_set('error', $placement);
             return redirect('/apps/' . $id);
         }
 

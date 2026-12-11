@@ -264,12 +264,13 @@ class SslControllerServerTest extends TestCase
     }
 
     /**
-     * Regresi eksplisit: app di server lokal berperilaku persis seperti sebelum
-     * multi-server — domain dari `APP_DOMAIN`, worker dijalankan, status pending.
+     * Dashboard = control plane: app legacy scope `local` **read-only** —
+     * permintaan SSL ditolak dengan pesan kebijakan, sebelum efek samping
+     * (tanpa job antrean, tanpa perubahan status).
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testEnableForLocalAppKeepsLegacyBehaviour(): void
+    public function testEnableForLocalLegacyAppIsRejectedByPlacementPolicy(): void
     {
         $this->installStubs(self::ADMIN);
         $app = (new AppStore())->create([
@@ -281,9 +282,14 @@ class SslControllerServerTest extends TestCase
         $response = $this->controller(true)->enable($this->post(), $app['id']);
 
         $this->assertSame(302, $response->getStatusCode());
-        $this->assertIsArray($this->queue()->findActive('app:' . $app['id'] . ':local-app.example.org:ssl'));
-        $this->assertSame('pending', (new AppStore())->find($app['id'])['ssl_status']);
-        $this->assertSame('success', $GLOBALS['RAMES_FLASH'][0]['type'] ?? '');
+        $this->assertSame('/domains', $response->getHeader('Location'));
+        $this->assertSame(0, $this->queue()->queueSize(), 'tidak boleh ada job SSL untuk app legacy lokal');
+        $this->assertArrayNotHasKey('ssl_status', (new AppStore())->find($app['id']), 'status tidak tersentuh');
+
+        $message = (string) ($GLOBALS['RAMES_FLASH'][0]['message'] ?? '');
+        $this->assertSame('error', $GLOBALS['RAMES_FLASH'][0]['type'] ?? '');
+        $this->assertStringContainsString('server lokal (legacy)', $message);
+        $this->assertStringContainsString('Pindahkan app ke server agent', $message);
     }
 
     #[RunInSeparateProcess]
@@ -291,10 +297,13 @@ class SslControllerServerTest extends TestCase
     public function testEnableEnqueueFailureMarksTheSlotFailed(): void
     {
         $this->installStubs(self::ADMIN);
+        // App di server agent (jalur tulis legacy lokal sudah ditolak kebijakan).
+        $this->agent(self::AGENT_ID, ['domain' => 'example.org']);
         $app = (new AppStore())->create([
             'name' => 'local-app',
+            'server_id' => self::AGENT_ID,
             'status' => 'running',
-            'containers' => [['host_port' => 30001, 'internal_port' => 80]],
+            'containers' => [['host_port' => 31001, 'internal_port' => 80]],
         ]);
 
         $this->controller(false)->enable($this->post(), $app['id']);
@@ -409,12 +418,28 @@ class SslControllerServerTest extends TestCase
         SqliteDatabase::reset();
         ServerResolver::forgetMemo();
 
+        // App di server agent supaya gate kebijakan (legacy lokal read-only)
+        // tidak menutupi validasi kepemilikan domain yang diuji di sini.
+        $servers = new ServerStore($dbFile);
+        $servers->create([
+            'id' => self::AGENT_ID,
+            'name' => 'vps-domain',
+            'kind' => 'agent',
+            'enabled' => true,
+            'domain' => 'example.org',
+            'base_url' => 'https://agent.invalid.test:8443',
+            'token' => 'tok-uji',
+            'tls_cert_pem' => self::selfSignedPem(),
+            'status' => 'online',
+        ]);
+
         $appId = 'app-cli-ssl-2';
         (new AppStore($dbFile))->create([
             'id' => $appId,
             'name' => 'cli-app',
+            'server_id' => self::AGENT_ID,
             'status' => 'running',
-            'containers' => [['host_port' => 30001, 'internal_port' => 80]],
+            'containers' => [['host_port' => 31001, 'internal_port' => 80]],
         ]);
         SqliteDatabase::reset();
         ServerResolver::forgetMemo();

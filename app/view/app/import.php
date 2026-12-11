@@ -35,7 +35,10 @@ $__stateClasses = [
   <strong>App impor tidak di-deploy atau di-rebuild oleh Rames.</strong>
   Berkas compose dan environment tetap dikelola dari terminal di direktori proyek
   (Rames tidak menjalankan <code>docker compose</code> untuk app ini). Rames menyediakan
-  detail status, log, terminal, file manager, database, domain/SSL, serta stop/start.
+  detail status, log, terminal, file manager, database, serta stop/start.
+  <strong>Anggap app impor sebagai mode pemantauan (read-only):</strong> deploy, rebuild, compose, env, limits,
+  network, nama container, dan perubahan domain/SSL (subdomain, custom domain, domain tambahan, rute proxy,
+  batas unggah) dikelola di luar Rames — UI hanya menampilkan statusnya.
   Container yang dibuat dengan <code>docker run</code> tanpa label compose tidak terdeteksi.
 </div>
 

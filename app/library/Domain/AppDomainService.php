@@ -7,6 +7,7 @@ use app\library\Agent\AgentClient;
 use app\library\Deploy\AppNginxReloader;
 use app\library\Deploy\AppSslRevoker;
 use app\library\Deploy\DeployerFactory;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Docker\AppPorts;
 use app\library\Nginx\NginxReloader;
 use app\library\SSL\SslErrorSummary;
@@ -36,6 +37,11 @@ use RuntimeException;
  *
  * Tanpa state lintas-request (Webman persistent): seluruh dependensi masuk
  * lewat konstruktor dan tidak ada cache properti yang diisi per operasi.
+ *
+ * **Kebijakan penempatan**: operasi tulis (utama, alias, target proxy) untuk
+ * app legacy scope `local` ditolak di sini lewat `PlacementPolicy::assertLegacyReadOnly()`
+ * setelah validasi (tanpa efek samping). `status()` tetap boleh dibaca siapa pun
+ * yang lolos otorisasi pemanggil.
  */
 final class AppDomainService
 {
@@ -113,6 +119,11 @@ final class AppDomainService
 
         $this->assertDomainUnique($store, $appId, $domain);
 
+        // Dashboard = control plane: app legacy scope `local` read-only —
+        // validasi di atas tidak berefek samping, tetapi penulisan vhost/reload/
+        // revoke + perubahan store DILARANG (ditolak sebelum efek samping apa pun).
+        PlacementPolicy::assertLegacyReadOnly($app, 'nginx_write');
+
         // Custom domain lama (bila ada sertifikat) di-revoke sebelum diganti —
         // di server pemilik app (agent ⇒ job `ssl_revoke` di sana).
         $revokeError = null;
@@ -156,6 +167,10 @@ final class AppDomainService
         if ($customDomain === '') {
             return $this->unchanged($app, '');
         }
+
+        // App legacy lokal read-only (lihat `setPrimary()`): hapus domain =
+        // revoke sertifikat + tulis ulang vhost ⇒ ditolak sebelum efek samping.
+        PlacementPolicy::assertLegacyReadOnly($app, 'nginx_write');
 
         $revokeError = null;
         try {
@@ -204,6 +219,9 @@ final class AppDomainService
         AppDomains::assertAliasTargetPort($app, $targetPort);
         $this->assertDomainUnique($store, $appId, $domain);
 
+        // App legacy lokal read-only: alias baru memicu tulis vhost + reload.
+        PlacementPolicy::assertLegacyReadOnly($app, 'nginx_write');
+
         $store->update($appId, static function (array &$s) use ($domain, $targetPort): void {
             $list = is_array($s['custom_domains'] ?? null) ? $s['custom_domains'] : [];
             $list[] = [
@@ -245,6 +263,9 @@ final class AppDomainService
         $targetPort = AppDomains::parseAliasTargetPort($rawTargetPort);
         AppDomains::assertAliasTargetPort($app, $targetPort);
 
+        // App legacy lokal read-only: target proxy berubah ⇒ vhost ditulis ulang.
+        PlacementPolicy::assertLegacyReadOnly($app, 'nginx_write');
+
         $store->update($appId, static function (array &$s) use ($domain, $targetPort): void {
             $list = is_array($s['custom_domains'] ?? null) ? $s['custom_domains'] : [];
             foreach ($list as $index => $entry) {
@@ -279,6 +300,9 @@ final class AppDomainService
         if ($domain === '' || !AppDomains::hasAlias($app, $domain)) {
             return ['found' => false] + $this->unchanged($app, $domain);
         }
+
+        // App legacy lokal read-only: hapus alias = revoke + tulis ulang vhost.
+        PlacementPolicy::assertLegacyReadOnly($app, 'nginx_write');
 
         $revokeError = null;
         try {

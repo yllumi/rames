@@ -2,6 +2,8 @@
   <div class="tab-pane fade" id="tab-network" role="tabpanel" aria-labelledby="tab-network-btn">
     <?php
     $extNetworks = is_array($app['external_networks'] ?? null) ? $app['external_networks'] : [];
+    // App legacy lokal: ubah network = apply ulang container → form dinonaktifkan.
+    $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
     ?>
     <section class="card mb-4">
       <div class="card-header d-flex justify-content-between align-items-center gap-2 flex-wrap">
@@ -33,7 +35,13 @@
             </div>
           <?php endif; ?>
         <?php else: ?>
-        <form method="post" action="/apps/<?= e($app['id']) ?>/network">
+        <?php if ($isLegacyLocal): ?>
+        <div class="alert alert-warning py-2 small" role="alert">
+          App legacy lokal — pilihan network hanya dapat dilihat. Menyimpan berarti menciptakan ulang
+          container, jadi dinonaktifkan. <strong>Pindahkan app ke server agent</strong> untuk mengubah network.
+        </div>
+        <?php endif; ?>
+        <form method="post" action="/apps/<?= e($app['id']) ?>/network"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
           <?= csrf_field() ?>
           <?php if (empty($availableNetworks)): ?>
             <div class="alert alert-info py-2 small mb-3">
@@ -45,15 +53,17 @@
               <?php foreach ($availableNetworks as $n): ?>
                 <div class="form-check">
                   <input class="form-check-input" type="checkbox" name="external_networks[]" value="<?= e($n) ?>" id="ext-<?= e($n) ?>"
-                         <?= in_array($n, $extNetworks, true) ? 'checked' : '' ?>>
+                         <?= in_array($n, $extNetworks, true) ? 'checked' : '' ?><?= $isLegacyLocal ? ' disabled' : '' ?>>
                   <label class="form-check-label small mono" for="ext-<?= e($n) ?>"><?= e($n) ?></label>
                 </div>
               <?php endforeach; ?>
             </div>
           <?php endif; ?>
           <div class="d-flex flex-wrap gap-2 align-items-center">
-            <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy ? 'disabled' : '' ?>>Simpan &amp; Terapkan</button>
-            <?php if ($isBusy): ?>
+            <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?><?= $isLegacyLocal ? ' aria-disabled="true" title="App legacy lokal: apply network tidak tersedia — pindahkan app ke server agent"' : '' ?>>Simpan &amp; Terapkan</button>
+            <?php if ($isLegacyLocal): ?>
+              <span class="text-muted small">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</span>
+            <?php elseif ($isBusy): ?>
               <span class="text-muted small">Dinonaktifkan sementara app sedang diproses.</span>
             <?php endif; ?>
           </div>

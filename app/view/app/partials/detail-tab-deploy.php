@@ -1,3 +1,4 @@
+<?php $isLegacyLocal = (bool) ($isLegacyLocal ?? false); ?>
   <!-- ============ Tab: Deployment ============ -->
   <div class="tab-pane fade" id="tab-deploy" role="tabpanel" aria-labelledby="tab-deploy-btn">
     <section class="card mb-4">
@@ -32,8 +33,11 @@
         $hBadge = in_array($hStatus, ['success', 'restored'], true) ? 'running' : ($hStatus === 'error' ? 'error' : 'stopped');
         $hMsg = (string) ($h['message'] ?? '');
         $hMsgShort = strlen($hMsg) > 80 ? substr($hMsg, 0, 80) . '…' : $hMsg;
-        $isRollbackTarget = !$isCompose && in_array($hStatus, ['success', 'restored'], true) && ($h['sha'] ?? '') !== $activeSha && !$isBusy
+        $isRollbackCandidate = !$isCompose && in_array($hStatus, ['success', 'restored'], true) && ($h['sha'] ?? '') !== $activeSha && !$isBusy
             && $canOperate;
+        // App legacy lokal: rollback = deploy ulang → dinonaktifkan di UI
+        // (PlacementPolicy tetap penolak utama).
+        $isRollbackTarget = $isRollbackCandidate && !$isLegacyLocal;
       ?>
       <tr>
         <td><code><?= $hShort !== '' ? e($hShort) : '&mdash;' ?></code><?= $hShort !== '' && ($h['sha'] ?? '') === $activeSha ? ' <span class="text-muted small">(aktif)</span>' : '' ?></td>
@@ -53,6 +57,9 @@
               <input type="hidden" name="ref" value="<?= e((string) ($h['sha'] ?? '')) ?>">
               <button class="btn btn-outline-warning btn-sm"><?= svg_icon('rotate-left') ?> Rollback</button>
             </form>
+          <?php elseif ($isRollbackCandidate && $isLegacyLocal): ?>
+            <button type="button" class="btn btn-outline-warning btn-sm" disabled aria-disabled="true"
+                    title="App legacy lokal: rollback tidak tersedia — pindahkan app ke server agent"><?= svg_icon('rotate-left') ?> Rollback</button>
           <?php else: ?>
             <span class="text-muted small">-</span>
           <?php endif; ?>

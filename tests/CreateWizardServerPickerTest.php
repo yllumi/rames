@@ -209,9 +209,11 @@ final class CreateWizardServerPickerTest extends TestCase
         self::assertStringContainsString('name="_token"', $inner, 'csrf_field() wajib tetap ada di form ' . $action);
         self::assertStringContainsString('method="post"', $inner, 'method form tidak boleh berubah');
 
-        // Opsi: value=id, selected hanya untuk server terpilih, disabled untuk nonaktif.
-        self::assertSame(3, preg_match_all('/<option\b/', $inner), 'tiga server ⇒ tiga opsi');
-        self::assertStringContainsString('<option value="local" selected>', $inner, 'server lokal harus terpilih (default)');
+        // Opsi: hanya server `kind=agent` (dashboard = control plane). Server lokal
+        // tidak pernah ditawarkan sebagai target create; `disabled` untuk agent nonaktif.
+        self::assertSame(2, preg_match_all('/<option\b/', $inner), 'dua server agent ⇒ dua opsi');
+        self::assertStringNotContainsString('<option value="local"', $inner, 'server lokal tidak boleh menjadi target create');
+        self::assertDoesNotMatchRegularExpression('/<option value="srv-jkt"[^>]*\bselected\b/', $inner, 'default tanpa pilihan eksplisit ⇒ tanpa atribut selected');
         self::assertMatchesRegularExpression(
             '/<option value="srv-jkt">[^<]*VPS Jakarta[^<]*agent[^<]*jkt\.contoh\.id/',
             $inner,
@@ -317,11 +319,20 @@ final class CreateWizardServerPickerTest extends TestCase
             $html = $this->renderView($view, $context + $vars);
 
             self::assertSame(0, $this->countServerSelects($html), $view . ': non-admin tidak boleh mendapat select server');
-            self::assertStringContainsString('Server Ini', $html, $view . ': catatan read-only server lokal tetap ada');
             foreach (['VPS Jakarta', 'jkt.contoh.id', 'srv-jkt', 'VPS Surabaya'] as $secret) {
                 self::assertStringNotContainsString($secret, $html, $view . ': nama/domain/id server lain tidak boleh dirender');
             }
             self::assertStringNotContainsString('server_id=', $html, $view . ': tautan non-admin tidak boleh membawa server_id');
+            if ($view === 'app/confirm.php') {
+                // Langkah konfirmasi tetap menampilkan ringkasan lanjutan (server
+                // yang sudah dipilih di langkah sebelumnya).
+                self::assertStringContainsString('Server Ini', $html, $view . ': ringkasan server terpilih tetap ada');
+            } else {
+                // Target create wajib agent; tanpa agent yang bisa dipilih form
+                // menampilkan notice + tombol submit nonaktif.
+                self::assertStringContainsString('Belum ada server agent', $html, $view . ': notice agent wajib ada');
+                self::assertMatchesRegularExpression('/<button[^>]*\bdisabled\b[^>]*>(?:Lanjut ke Konfirmasi|Analisis Repo|\s*<span[^>]*>.*?<\/span>\s*Deploy)/s', $html, $view . ': submit create wajib nonaktif tanpa agent');
+            }
         }
     }
 
@@ -355,11 +366,33 @@ final class CreateWizardServerPickerTest extends TestCase
     #[PreserveGlobalState(false)]
     public function testSingleServerAdminGetsReadOnlyNote(): void
     {
+        // Hanya server lokal di registry ⇒ tidak ada target agent yang sah:
+        // notice + submit nonaktif (bukan lagi catatan "dibuat di server lokal").
         $context = ['servers' => [$this->localOption()], 'selectedServerId' => 'local', 'canSelectServer' => true];
         $html = $this->renderView('app/create.php', $context + ['mode' => 'git']);
 
-        self::assertSame(0, $this->countServerSelects($html), 'satu server ⇒ tidak ada select');
-        self::assertStringContainsString('App akan dibuat di server <strong>Server Ini</strong>', $html);
+        self::assertSame(0, $this->countServerSelects($html), 'tanpa agent ⇒ tidak ada select');
+        self::assertStringContainsString('Belum ada server agent', $html);
+        self::assertStringContainsString('href="/servers"', $html, 'admin diarahkan menambah server agent');
+        self::assertStringContainsString('disabled aria-disabled="true" title="Belum ada server agent', $html, 'tombol submit nonaktif');
+        self::assertStringNotContainsString('App akan dibuat di server <strong>lokal</strong>', $html);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testSingleAgentServerIsSubmittedViaHiddenField(): void
+    {
+        // Tepat satu agent ⇒ tanpa selektor, tetapi form tetap mengirim target
+        // agent lewat hidden `server_id` (kalau tidak, POST ditolak server).
+        $context = ['servers' => [$this->localOption(), $this->agentOption()], 'selectedServerId' => 'local', 'canSelectServer' => true];
+
+        foreach ([['app/create.php', '/apps/create', ['mode' => 'git']], ['app/template.php', '/apps/create/template/wordpress', $this->templateVars()]] as [$view, $action, $vars]) {
+            $html = $this->renderView($view, $context + $vars);
+            self::assertSame(0, $this->countServerSelects($html), $view . ': satu agent ⇒ tanpa select');
+            self::assertStringContainsString('App akan dibuat di server <strong>VPS Jakarta</strong>', $html, $view . ': ringkasan agent efektif');
+            self::assertMatchesRegularExpression('/<input type="hidden" name="server_id" value="srv-jkt">/', $html, $view . ': hidden server_id agent wajib ada');
+            self::assertStringNotContainsString('Belum ada server agent', $html, $view . ': agent tersedia ⇒ tanpa notice');
+        }
     }
 
     // ==================================================================
@@ -662,8 +695,8 @@ final class CreateWizardServerPickerTest extends TestCase
             $report[] = $this->mutate(
                 $mirror,
                 'app/create.php',
-                "<?= csrf_field() ?>\n      <?php if (\$wizardShowServerSelect): ?>\n      <div class=\"mb-3\">\n        <label class=\"form-label\" for=\"compose-server-id\">",
-                "<?= csrf_field() ?>\n      </form>\n      <?php if (\$wizardShowServerSelect): ?>\n      <div class=\"mb-3\">\n        <label class=\"form-label\" for=\"compose-server-id\">",
+                "<?= csrf_field() ?>\n      <?php if (\$wizardHasAgentServer): ?>\n      <?php if (\$wizardShowServerSelect): ?>\n      <div class=\"mb-3\">\n        <label class=\"form-label\" for=\"compose-server-id\">",
+                "<?= csrf_field() ?>\n      <?php if (\$wizardHasAgentServer): ?>\n      </form>\n      <?php if (\$wizardShowServerSelect): ?>\n      <div class=\"mb-3\">\n        <label class=\"form-label\" for=\"compose-server-id\">",
                 function (string $html): void {
                     $context = $this->adminMultiServerContext();
                     $this->assertServerPickerInsideForm($html, '/apps/create/compose');
@@ -675,12 +708,12 @@ final class CreateWizardServerPickerTest extends TestCase
             $report[] = $this->mutate(
                 $mirror,
                 'app/create.php',
-                '$wizardShowServerSelect = $wizardCanSelectServer && count($wizardServers) > 1;',
-                '$wizardShowServerSelect = count($wizardServers) > 1;',
+                '$wizardShowServerSelect = $wizardCanSelectServer && count($wizardAgentIds) > 1;',
+                '$wizardShowServerSelect = count($wizardAgentIds) > 1;',
                 function (string $html): void {
                     self::assertSame(0, $this->countServerSelects($html), 'non-admin tidak boleh mendapat select server');
                 },
-                ['servers' => [$this->localOption(), $this->agentOption()], 'selectedServerId' => 'local', 'canSelectServer' => false, 'mode' => 'git']
+                ['servers' => [$this->localOption(), $this->agentOption(), $this->disabledAgentOption()], 'selectedServerId' => 'local', 'canSelectServer' => false, 'mode' => 'git']
             );
 
             // M4: tautan navigasi kehilangan server_id.
@@ -727,7 +760,13 @@ final class CreateWizardServerPickerTest extends TestCase
                     self::assertStringNotContainsString('onmouseover="alert', $html, 'kutip pada id tidak boleh memutus atribut');
                 },
                 [
-                    'servers' => [$this->localOption(), ['id' => 'srv" onmouseover="alert(1)', 'name' => 'X', 'kind' => 'agent', 'domain' => '', 'enabled' => true, 'status' => 'online']],
+                    // Dua agent ⇒ selektor dirender (satu agent jatuh ke hidden input,
+                    // jadi opsi tidak pernah tampil dan mutan escape tak teruji).
+                    'servers' => [
+                        $this->localOption(),
+                        ['id' => 'srv" onmouseover="alert(1)', 'name' => 'X', 'kind' => 'agent', 'domain' => '', 'enabled' => true, 'status' => 'online'],
+                        $this->disabledAgentOption(),
+                    ],
                     'selectedServerId' => 'local',
                     'canSelectServer' => true,
                     'mode' => 'git',

@@ -36,18 +36,18 @@ final class FolderCreateSessionRequest extends Request
  * Alur wizard create mode **Folder project** (`POST /apps/create/folder`) &
  * endpoint browse `GET /api/local-projects`.
  *
- * Kontrak yang dikunci (plan folder-project):
- *  (i)   admin + folder valid ⇒ `pending_app` benar (origin folder, compose_dir =
- *        folder user, compose_files base + override user) dan **folder tidak
- *        bertambah isinya** (analisis read-only, tanpa `.rames/`);
+ * Kontrak yang dikunci (kebijakan dashboard = control plane):
+ *  (i)   admin + folder valid pun **ditolak** `folderPreview` SEBELUM analisis/
+ *        IO: redirect `/apps/create` + flash kebijakan, tanpa `pending_app`,
+ *        tanpa record app, tanpa `.rames/`, folder tidak berubah;
  *  (ii)  non-admin ⇒ `AppAccessDenied` (404), untuk browse maupun preview;
- *  (iii) `server_id` non-lokal ditolak eksplisit (folder hanya server lokal) —
- *        form dirender ulang dengan pesan, `pending_app` tidak disimpan;
+ *  (iii) `server_id` apa pun (termasuk server agent) tidak mengubah penolakan —
+ *        tidak ada `pending_app`/record yang ditulis;
  *  (iv)  `GET /api/local-projects` memakai allowlist (path luar root ⇒ `code=1`)
  *        dan payload `path` non-skalar tidak merusak endpoint;
  *  (v)   `createForm()`: non-admin `?mode=folder` ⇒ 404; admin tanpa allowlist ⇒
- *        redirect `/apps/create` + flash error; admin dengan allowlist ⇒ tab
- *        folder + form `POST /apps/create/folder` dirender.
+ *        redirect `/apps/create` + flash error; admin dengan allowlist ⇒ wizard
+ *        dirender tanpa tab/form folder (URL lama jatuh ke wizard Git).
  *
  * Semua data & konfigurasi temp (`sys_get_temp_dir()`); Docker, sesi runtime,
  * dan `database/` nyata tidak disentuh.
@@ -192,12 +192,12 @@ final class FolderCreateFlowTest extends TestCase
     }
 
     // ==================================================================
-    // (i) Pratinjau admin — read-only, pending_app benar
+    // (i) Endpoint folder legacy — ditolak sebelum analisis/IO
     // ==================================================================
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testAdminPreviewStoresPendingAppWithoutTouchingTheFolder(): void
+    public function testFolderPreviewIsRejectedBeforeAnyAnalysis(): void
     {
         $this->installStubs(self::ADMIN);
         $this->useConfig(['local_project_roots' => [$this->projectsRoot()]]);
@@ -212,25 +212,19 @@ final class FolderCreateFlowTest extends TestCase
         $response = (new CreateController())->folderPreview($request);
 
         self::assertSame(302, $response->getStatusCode());
-        self::assertSame('/apps/create/confirm', $response->getHeader('Location'));
+        self::assertSame('/apps/create', $response->getHeader('Location'), 'kembali ke wizard, bukan konfirmasi');
+        self::assertNull($request->session()->get('pending_app'), 'penolakan awal: pending_app tidak ditulis');
 
-        $pending = $request->session()->get('pending_app');
-        self::assertIsArray($pending);
-        self::assertSame('demo', $pending['name']);
-        self::assertSame('compose', $pending['source']);
-        self::assertSame('folder', $pending['origin'], 'penanda app folder wajib ada');
-        self::assertSame($dir, $pending['local_path']);
-        self::assertSame($dir, $pending['compose_dir']);
-        self::assertSame('docker-compose.yml', $pending['compose_file']);
-        self::assertSame(['docker-compose.yml', 'docker-compose.override.yml'], $pending['compose_files']);
-        self::assertSame('local', $pending['server_id']);
-        self::assertSame('demo', $pending['subdomain']);
-        self::assertSame('web', $pending['primary_service']);
-        self::assertSame(80, $pending['primary_port']);
+        self::assertSame($before, $this->folderSnapshot($dir), 'tidak ada analisis/IO: folder tidak berubah');
+        self::assertDirectoryDoesNotExist($dir . '/.rames', 'endpoint ditolak sebelum menyentuh folder');
+        self::assertSame([], (new AppStore())->all(), 'tidak ada record app yang ditulis');
 
-        self::assertSame($before, $this->folderSnapshot($dir), 'analisis read-only: folder tidak bertambah isinya');
-        self::assertDirectoryDoesNotExist($dir . '/.rames', 'preview DILARANG membuat .rames/');
-        self::assertSame([], (new AppStore())->all(), 'preview belum membuat record app');
+        $flash = $GLOBALS['RAMES_FLASH'];
+        self::assertCount(1, $flash);
+        self::assertSame('error', $flash[0]['type']);
+        self::assertStringContainsString('tidak lagi didukung', $flash[0]['message']);
+        self::assertStringContainsString('server agent', $flash[0]['message']);
+        self::assertStringContainsString('control plane', $flash[0]['message']);
     }
 
     // ==================================================================
@@ -264,16 +258,15 @@ final class FolderCreateFlowTest extends TestCase
     }
 
     // ==================================================================
-    // (iii) server_id non-lokal ditolak
+    // (iii) server_id apa pun tidak mengubah penolakan kebijakan
     // ==================================================================
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testAgentServerIdIsRejectedAndNothingIsStored(): void
+    public function testFolderPreviewRejectsWithAgentServerIdAndWritesNothing(): void
     {
         $this->installStubs(self::ADMIN);
         $this->useConfig(['local_project_roots' => [$this->projectsRoot()]]);
-        $this->useViewConfig();
         $dir = $this->makeProject('demo-agent');
 
         $request = $this->postForm('/apps/create/folder', [
@@ -282,12 +275,13 @@ final class FolderCreateFlowTest extends TestCase
             'server_id' => 'vps-jakarta',
         ]);
         $response = (new CreateController())->folderPreview($request);
-        $html = (string) $response->rawBody();
 
-        self::assertSame(200, $response->getStatusCode(), 'form dirender ulang dengan pesan');
-        self::assertStringContainsString('hanya bisa dipakai di server lokal', $html);
+        self::assertSame(302, $response->getStatusCode());
+        self::assertSame('/apps/create', $response->getHeader('Location'));
         self::assertNull($request->session()->get('pending_app'), 'pending wajib tidak disimpan saat ditolak');
         self::assertSame([], (new AppStore())->all());
+        self::assertSame('error', $GLOBALS['RAMES_FLASH'][0]['type'] ?? '');
+        self::assertStringContainsString('tidak lagi didukung', $GLOBALS['RAMES_FLASH'][0]['message'] ?? '');
     }
 
     // ==================================================================
@@ -366,8 +360,12 @@ final class FolderCreateFlowTest extends TestCase
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testCreateFormRendersFolderTabAndFormWhenEnabled(): void
+    public function testCreateFormDoesNotOfferFolderMode(): void
     {
+        // Kebijakan baru (dashboard = control plane): mode "Folder project"
+        // mendaftarkan project di server LOKAL, sedangkan app baru wajib di
+        // server agent — tab & form folder tidak boleh ditawarkan lagi. URL
+        // `?mode=folder` lama jatuh ke wizard Git (server tetap penolak utama).
         $this->installStubs(self::ADMIN);
         $this->useConfig(['local_project_roots' => [$this->projectsRoot()]]);
         $this->useViewConfig();
@@ -376,10 +374,11 @@ final class FolderCreateFlowTest extends TestCase
         $html = (string) $response->rawBody();
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertStringContainsString('href="/apps/create?mode=folder"', $html, 'tab Folder project dirender');
-        self::assertStringContainsString('action="/apps/create/folder"', $html);
-        self::assertStringContainsString('name="folder"', $html);
-        self::assertStringContainsString('name="_token"', $html, 'form folder wajib CSRF');
+        self::assertStringNotContainsString('href="/apps/create?mode=folder"', $html, 'tab Folder project tidak boleh dirender');
+        self::assertStringNotContainsString('action="/apps/create/folder"', $html, 'form folder tidak boleh dirender');
+        self::assertStringNotContainsString('name="folder"', $html);
+        self::assertStringContainsString('action="/apps/create"', $html, 'URL lama jatuh ke wizard Git');
+        self::assertStringContainsString('name="_token"', $html, 'wizard Git tetap memakai CSRF');
     }
 
     // ==================================================================

@@ -285,6 +285,23 @@ class MigrationServiceTest extends TestCase
         $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'srv-a']);
     }
 
+    public function testTargetLocalIsRejectedBeforeAnySideEffect(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        try {
+            $this->service()->migrate(['app_id' => self::APP_ID, 'to' => 'local']);
+            $this->fail('target local harus ditolak (dashboard bukan target deploy)');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('Target migrasi "local" tidak didukung', $e->getMessage());
+            $this->assertStringContainsString('server agent', $e->getMessage());
+        }
+
+        self::assertSame([], $this->sides['srv-a']->calls);
+        self::assertSame('srv-a', AppStore::serverIdOf($this->apps->find(self::APP_ID) ?? []));
+    }
+
     public function testMissingMigrationRepositoryFailsFast(): void
     {
         $this->servers_();

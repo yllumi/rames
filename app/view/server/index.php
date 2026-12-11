@@ -73,6 +73,8 @@ $breadcrumbs = [
     Server yang dikendalikan dashboard ini. <strong>Server lokal</strong> adalah dashboard ini sendiri
     (dikelola dari <span class="mono">.env</span>/config), sedangkan <strong>server agent</strong> dihubungi
     lewat HTTPS dengan <strong>pinning sertifikat</strong> (URL + token + PEM).
+    <br><span class="small">App hanya di-deploy di <strong>server agent</strong> — server lokal (dashboard)
+    adalah <em>control plane</em> dan tidak dipakai untuk deploy app.</span>
     Hanya admin yang bisa mengelola daftar ini.
     <br><span class="small">Versi agen &amp; kompatibilitasnya dengan dashboard ini tampil di kolom
     <strong>Versi &amp; kompatibilitas</strong>; agen yang tertinggal bisa diperbarui dari baris server itu
@@ -268,6 +270,7 @@ $breadcrumbs = [
           <td class="small">
             <?php if ($__isLocal): ?>
               <span class="text-muted">dashboard ini (server lokal) — tidak lewat jaringan</span>
+              <span class="text-muted d-block">control plane — tidak dipakai untuk deploy app (wajib server agent)</span>
             <?php elseif ($__baseUrl !== ''): ?>
               <span class="mono"><?= e($__baseUrl) ?></span>
             <?php else: ?>

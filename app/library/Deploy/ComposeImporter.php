@@ -13,6 +13,11 @@ use RuntimeException;
 /**
  * Impor project `docker compose` yang **sudah berjalan** menjadi App Rames.
  *
+ * **Kebijakan impor**: app hasil impor adalah **pemantauan** project compose
+ * yang sudah berjalan di host dashboard, **bukan** target deploy. Record
+ * tetap scope `local` dan read-only — deploy/rebuild/apply/domain/SSL ditolak
+ * {@see ImportedApp::assertManageable()} + {@see PlacementPolicy}.
+ *
  * Keputusan produk yang dikunci:
  *  - informasi direktori asli (`working_dir` label Engine) hanya METADATA —
  *    Rames tidak memindahkan/menyalin berkas project;

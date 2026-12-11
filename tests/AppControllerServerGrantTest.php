@@ -130,8 +130,17 @@ class AppControllerServerGrantTest extends TestCase
     public function testGrantHolderCanCreateOnAllowedServer(): void
     {
         $this->assertSame('srv-a', $this->resolve(self::GRANT_A, 'srv-a')['id']);
-        $this->assertSame('local', $this->resolve(self::GRANT_A, 'local')['id']);
-        $this->assertSame('local', $this->resolve(self::GRANT_A, '')['id'], 'id kosong = lokal');
+
+        // Dashboard bukan target deploy: `local`/kosong ditolak walau user
+        // berhak memilih server.
+        foreach (['local', ''] as $requested) {
+            try {
+                $this->resolve(self::GRANT_A, $requested);
+                $this->fail('target create lokal/kosong harus ditolak');
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('pilih server agent', $e->getMessage());
+            }
+        }
     }
 
     public function testGrantHolderIsRejectedOutsideAllowlistWithGenericMessage(): void
@@ -173,16 +182,21 @@ class AppControllerServerGrantTest extends TestCase
     // serverFormContext / serverFilterOptions
     // ------------------------------------------------------------------
 
-    public function testFormContextListsLocalPlusAllowlistAndClampsSelection(): void
+    public function testFormContextListsOnlyAgentAllowlistAndClampsSelection(): void
     {
         $ctx = $this->invoke('serverFormContext', [self::GRANT_A, 'srv-a', new ServerResolver()]);
         $this->assertTrue($ctx['canSelectServer']);
-        $this->assertSame(['local', 'srv-a'], array_column($ctx['servers'], 'id'));
+        // Dashboard = control plane: server lokal tidak pernah ditawarkan.
+        $this->assertSame(['srv-a'], array_column($ctx['servers'], 'id'));
         $this->assertSame('srv-a', $ctx['selectedServerId']);
 
-        // Id di luar allowlist tidak boleh "menang" — jatuh ke lokal.
-        $ctx = $this->invoke('serverFormContext', [self::GRANT_A, 'srv-b', new ServerResolver()]);
-        $this->assertSame('local', $ctx['selectedServerId']);
+        // Id di luar allowlist (termasuk `local`) tidak boleh "menang" —
+        // jatuh ke agent pertama yang boleh dipilih, bukan ke server lokal.
+        foreach (['srv-b', 'local'] as $requested) {
+            $ctx = $this->invoke('serverFormContext', [self::GRANT_A, $requested, new ServerResolver()]);
+            $this->assertSame('srv-a', $ctx['selectedServerId'], 'id=' . $requested);
+            $this->assertNotContains('local', array_column($ctx['servers'], 'id'));
+        }
 
         // Tidak ada field rahasia pada opsi server.
         foreach ($ctx['servers'] as $option) {
@@ -193,13 +207,15 @@ class AppControllerServerGrantTest extends TestCase
         }
     }
 
-    public function testFormContextForMemberWithoutGrantStaysLocalOnly(): void
+    public function testFormContextForMemberWithoutGrantSendsNoServerList(): void
     {
         $ctx = $this->invoke('serverFormContext', [self::MEMBER, 'srv-a', new ServerResolver()]);
 
         $this->assertFalse($ctx['canSelectServer']);
-        $this->assertSame(['local'], array_column($ctx['servers'], 'id'));
-        $this->assertSame('local', $ctx['selectedServerId']);
+        // Tanpa grant: daftar server lain tidak boleh bocor — dan server lokal
+        // bukan target create lagi, jadi daftarnya kosong.
+        $this->assertSame([], array_column($ctx['servers'], 'id'));
+        $this->assertSame('', $ctx['selectedServerId']);
     }
 
     public function testFilterOptionsAppearForGrantAndAdminButNotPlainMember(): void

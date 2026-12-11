@@ -112,47 +112,63 @@ class CliRelocateClaimTest extends TestCase
         $this->assertStringContainsString('localize --server=', $result['stderr']);
     }
 
-    public function testLocalizeWithoutServerExitsTwo(): void
+    /**
+     * Usage `migrate` hanya mengiklankan `--to=<server_id>`; target `local`
+     * ditolak (exit 2) sehingga tidak boleh muncul sebagai pilihan
+     * (`--to=<server_id|local>`).
+     */
+    public function testUsageDocumentsMigrateTargetAsServerOnly(): void
+    {
+        $result = $this->runCli([]);
+
+        $this->assertSame(1, $result['code'], $result['stderr']);
+        $this->assertStringContainsString('migrate --app=<id> --to=<server_id>', $result['stderr']);
+        $this->assertStringContainsString('--to=local` ditolak', $result['stderr']);
+        $this->assertStringNotContainsString('--to=<server_id|local>', $result['stderr']);
+    }
+
+    public const LOCALIZE_DISABLED = 'localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; '
+        . 'gunakan server agent (agentify menyusul)';
+
+    public function testLocalizeIsDisabledEvenWithoutServer(): void
     {
         $result = $this->runCli(['localize']);
 
         $this->assertSame(2, $result['code'], $result['stderr']);
-        $this->assertStringContainsString('--server', $result['stderr']);
+        $this->assertSame(self::LOCALIZE_DISABLED, trim($result['stderr']));
     }
 
-    public function testLocalizeWithUnknownServerExitsTwo(): void
+    public function testLocalizeWithUnknownServerIsDisabledWithExitTwo(): void
     {
         $result = $this->runCli(['localize', '--server=tidak-ada']);
 
         $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
-        $this->assertStringContainsString('tidak dikenal', $result['stderr']);
+        $this->assertStringContainsString('localize dinonaktifkan', $result['stderr']);
     }
 
-    public function testLocalizeLocalServerExitsTwo(): void
+    public function testLocalizeLocalServerIsDisabledWithExitTwo(): void
     {
         $result = $this->runCli(['localize', '--server=local']);
 
         $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
-        $this->assertStringContainsString('scope local', $result['stderr']);
+        $this->assertStringContainsString('gunakan server agent', $result['stderr']);
     }
 
-    public function testLocalizeWithFailedAppExitsOne(): void
+    public function testLocalizeWithFailedAppIsDisabledWithExitTwo(): void
     {
         $result = $this->runCli(['localize', '--server=' . $this->serverId, '--app=tidak-ada']);
 
-        $this->assertSame(1, $result['code'], $result['stdout'] . $result['stderr']);
-        $this->assertStringContainsString('failed', $result['stderr']);
-        $this->assertStringContainsString('tidak ditemukan', $result['stderr']);
+        $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('agentify menyusul', $result['stderr']);
     }
 
-    public function testLocalizeDryRunWithoutAppsExitsZero(): void
+    public function testLocalizeDryRunIsDisabledWithExitTwo(): void
     {
         $result = $this->runCli(['localize', '--server=' . $this->serverId, '--dry-run']);
 
-        $this->assertSame(0, $result['code'], $result['stdout'] . $result['stderr']);
-        $this->assertStringContainsString('(dry-run)', $result['stdout']);
-        $this->assertStringContainsString('localized', $result['stdout']);
-        $this->assertStringContainsString('Tidak ada app', $result['stderr']);
+        $this->assertSame(2, $result['code'], $result['stdout'] . $result['stderr']);
+        $this->assertStringContainsString('localize dinonaktifkan', $result['stderr']);
+        $this->assertSame('', trim($result['stdout']), 'tidak ada output perencanaan');
     }
 
     public function testInventoryWithUnknownServerExitsTwo(): void

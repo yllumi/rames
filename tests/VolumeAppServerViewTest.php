@@ -274,8 +274,8 @@ class VolumeAppServerViewTest extends TestCase
                 $this->appRow('app-jakarta', 'srv-jakarta', 'vps-jakarta', 'agent'),
                 $this->appRow('app-lokal', 'local', 'local', 'local'),
             ],
-            'roles' => ['a1' => 'admin', 'a2' => 'admin'],
-            'ownedIds' => ['a1' => true, 'a2' => true],
+            'roles' => ['a-app-jakarta' => 'admin', 'a-app-lokal' => 'admin'],
+            'ownedIds' => ['a-app-jakarta' => true, 'a-app-lokal' => true],
             'scope' => 'all',
             'counts' => ['mine' => 2, 'shared' => 0, 'all' => 2],
             'isAdmin' => true,
@@ -291,13 +291,13 @@ class VolumeAppServerViewTest extends TestCase
         self::assertStringContainsString('<th>Server</th>', $html);
         // Nama server (bukan id mentah) untuk baris agent; "lokal" untuk sisanya.
         self::assertMatchesRegularExpression('/app-jakarta[\s\S]{0,600}badge-deploying[\s\S]{0,200}vps-jakarta/', $html);
-        self::assertMatchesRegularExpression('/app-lokal[\s\S]{0,600}>lokal</', $html);
+        self::assertMatchesRegularExpression('/app-lokal[\s\S]{0,600}>lokal \(legacy\)</', $html);
         self::assertStringNotContainsString('badge-deploying</span> <span class="mono d-block">srv-jakarta<', $html);
 
         // Pemilih filter (admin) + nilai terpilih + tab mempertahankan filter.
         self::assertStringContainsString('id="server-filter"', $html);
-        self::assertStringContainsString('<option value="local">local</option>', $html);
-        self::assertStringContainsString('<option value="srv-jakarta" selected>vps-jakarta</option>', $html);
+        self::assertMatchesRegularExpression('/<option value="local"\s*>local<\/option>/', $html);
+        self::assertMatchesRegularExpression('/<option value="srv-jakarta"\s+selected>vps-jakarta<\/option>/', $html);
         self::assertStringContainsString('href="/apps?scope=mine&amp;server=srv-jakarta"', $html);
         self::assertStringContainsString('name="scope" value="all"', $html);
 
@@ -312,8 +312,8 @@ class VolumeAppServerViewTest extends TestCase
 
         $html = $this->renderView('app/index.php', [
             'apps' => [$this->appRow('app-jakarta', 'srv-jakarta', 'vps-jakarta', 'agent')],
-            'roles' => ['a1' => 'owner'],
-            'ownedIds' => ['a1' => true],
+            'roles' => ['a-app-jakarta' => 'owner'],
+            'ownedIds' => ['a-app-jakarta' => true],
             'scope' => 'all',
             'counts' => ['mine' => 1, 'shared' => 0, 'all' => 1],
             'isAdmin' => false,
@@ -351,7 +351,7 @@ class VolumeAppServerViewTest extends TestCase
         ]);
 
         self::assertStringContainsString('Tidak ada app di server yang dipilih', $html);
-        self::assertStringContainsString('<option value="srv-jakarta" selected>vps-jakarta</option>', $html);
+        self::assertMatchesRegularExpression('/<option value="srv-jakarta"\s+selected>vps-jakarta<\/option>/', $html);
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace app\library\Deploy;
 
 use app\library\Storage\AppStore;
+use RuntimeException;
 
 /**
  * Satu-satunya jalur "spawn worker deploy + catat PID"-nya.
@@ -39,9 +40,21 @@ final class DeploySpawner
      * @param string      $mode    mode `cli/deploy.php`
      * @param string|null $arg     ref rollback (mode lain: null)
      * @param string      $actorId id user aktor (`argv[4]`), '' bila tak ada
+     * @throws RuntimeException app tidak ditemukan atau mode dilarang untuk app legacy lokal
      */
     public function spawn(string $appId, string $mode, ?string $arg = null, string $actorId = ''): bool
     {
+        // Gate kebijakan penempatan SEBELUM proses dibuat/dicatat. Dokumen app
+        // dibaca dari store yang sama dengan pemanggil (seam uji) supaya tidak
+        // ada cache lintas-request.
+        $app = ($this->store ?? new AppStore())->find($appId);
+        if ($app === null) {
+            throw new RuntimeException(
+                'App "' . $appId . '" tidak ditemukan — worker ' . $mode . ' tidak dijalankan.'
+            );
+        }
+        PlacementPolicy::assertWorkerMode($app, $mode);
+
         $pid = 0;
         $ok = ($this->launcher ?? new DeployWorkerLauncher())->launch($appId, $mode, $arg, $actorId, '', $pid);
 

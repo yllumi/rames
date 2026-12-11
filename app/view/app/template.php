@@ -23,13 +23,42 @@ if ($wizardSelectedServerId === '') {
     $wizardSelectedServerId = \app\library\Storage\ServerStore::LOCAL_ID;
 }
 $wizardCanSelectServer = (bool) ($canSelectServer ?? false);
+
+// Dashboard = control plane: app baru **wajib** di server `kind=agent`.
+// `CreateController::serverFormContext()` sudah hanya mengirim server agent
+// (daftar bisa kosong bila user tidak punya grant), tetapi view tetap menyaring
+// defensif — hanya baris `kind=agent` yang ditawarkan. Server tetap penolak
+// utama (`PlacementPolicy::assertAgentTarget()`).
+$wizardAgentServers = array_values(array_filter(
+    $wizardServers,
+    static function (array $wizardServer): bool {
+        $wizardKind = $wizardServer['kind'] ?? '';
+
+        return is_scalar($wizardKind) && strtolower(trim((string) $wizardKind)) === 'agent';
+    }
+));
+$wizardAgentIds = [];
+foreach ($wizardAgentServers as $wizardAgentServer) {
+    $wizardAgentId = $wizardText($wizardAgentServer['id'] ?? '');
+    if ($wizardAgentId !== '') {
+        $wizardAgentIds[] = $wizardAgentId;
+    }
+}
+// Baris agent tanpa id tidak dapat dipilih (server menolak `server_id` kosong).
+$wizardHasAgentServer = $wizardAgentIds !== [];
+// Id yang dikirim form bila selektor tidak dirender (mis. hanya satu agent).
+$wizardSubmitServerId = in_array($wizardSelectedServerId, $wizardAgentIds, true)
+    ? $wizardSelectedServerId
+    : (string) ($wizardAgentIds[0] ?? '');
+$wizardCreateBlockedTitle = 'Belum ada server agent — app baru hanya bisa dibuat di server agent. '
+    . 'Tambahkan server agent dulu di halaman Servers.';
 // Selektor dirender untuk user yang **boleh memilih server** (admin maupun member
-// bergrant `server_select`) bila ada >1 pilihan. Controller hanya mengirim server
-// lokal saat `canSelectServer` false, jadi nama server lain tidak pernah dirender
-// (bukan sekadar tombol yang disembunyikan). View tetap menjaga diri sendiri: bila
-// `$wizardCanSelectServer` false, catatan read-only memakai proyeksi server lokal
-// (lihat `$wizardLocalServerProjection` di bawah).
-$wizardShowServerSelect = $wizardCanSelectServer && count($wizardServers) > 1;
+// bergrant `server_select`) bila ada >1 pilihan agent. Controller hanya mengirim
+// server lokal saat `canSelectServer` false, jadi nama server lain tidak pernah
+// dirender (bukan sekadar tombol yang disembunyikan). View tetap menjaga diri
+// sendiri: bila `$wizardCanSelectServer` false, catatan read-only memakai
+// proyeksi server lokal (lihat `$wizardLocalServerProjection` di bawah).
+$wizardShowServerSelect = $wizardCanSelectServer && count($wizardAgentIds) > 1;
 
 // Navigasi wizard mempertahankan pilihan server (docs/SPECS.md §2a). Parameter
 // `server_id` hanya ditambahkan bila server terpilih BUKAN server lokal **dan**
@@ -55,7 +84,7 @@ $wizardNavUrl = static function (string $path) use ($wizardNavServerParam): stri
 // memuat badge), kelas badge baku repo, dan catatan kesiapan.
 $wizardServerOptions = [];
 $wizardSelectedServer = null;
-foreach ($wizardServers as $wizardServer) {
+foreach ($wizardAgentServers as $wizardServer) {
     $wizardId = $wizardText($wizardServer['id'] ?? '');
     if ($wizardId === '') {
         continue;
@@ -124,6 +153,22 @@ if (!$wizardCanSelectServer && !$wizardSelectedServer['local']) {
     $wizardSelectedServer = $wizardLocalServerProjection;
 }
 
+// Ringkasan server efektif (read-only + hidden `server_id` saat selektor tidak
+// dirender): pilihan pengguna yang valid → agent pertama → proyeksi lokal.
+// Identitas agent tidak pernah dipakai bila user tidak berhak memilih server.
+$wizardEffectiveServer = $wizardSelectedServer;
+if ($wizardCanSelectServer && ($wizardSelectedServer['local'] || $wizardSelectedServer['id'] === '')) {
+    foreach ($wizardServerOptions as $wizardOptionCandidate) {
+        if ($wizardOptionCandidate['id'] === $wizardSubmitServerId) {
+            $wizardEffectiveServer = $wizardOptionCandidate;
+            break;
+        }
+    }
+}
+$wizardHiddenServerId = (!$wizardShowServerSelect && $wizardCanSelectServer)
+    ? $wizardSubmitServerId
+    : '';
+
 $breadcrumbs = [
     ['label' => 'Apps', 'href' => '/apps'],
     ['label' => 'Template', 'href' => $wizardNavUrl('/apps/create?mode=template')],
@@ -167,11 +212,27 @@ $breadcrumbs = [
 </div>
 <?php endif; ?>
 
+<?php if (!$wizardHasAgentServer): ?>
+<div class="alert alert-warning d-flex align-items-start gap-2" role="alert" id="create-no-agent-server">
+  <?= svg_icon('message') ?>
+  <div class="flex-grow-1">
+    <strong>Belum ada server agent.</strong>
+    Dashboard hanya <em>control plane</em> — app baru tidak bisa dibuat di server lokal.
+    <?php if ($wizardCanSelectServer): ?>
+      <a href="/servers">Tambahkan server agent</a> dulu di halaman Servers, lalu kembali ke sini.
+    <?php else: ?>
+      Minta admin menambahkan server agent dan memberi Anda akses memilih server.
+    <?php endif; ?>
+  </div>
+</div>
+<?php endif; ?>
+
 <form method="post" action="/apps/create/template/<?= e($template['slug']) ?>" id="template-deploy-form">
   <?= csrf_field() ?>
 
   <div class="card mb-3 form-card">
     <div class="card-body">
+      <?php if ($wizardHasAgentServer): ?>
       <?php if ($wizardShowServerSelect): ?>
       <div class="mb-3">
         <label class="form-label" for="template-server-id">Server tujuan</label>
@@ -181,8 +242,8 @@ $breadcrumbs = [
           <?php endforeach; ?>
         </select>
         <div class="form-text">
-          App dibangun &amp; dijalankan di server ini — <strong>lokal</strong> = dashboard ini,
-          <strong>agent</strong> = server terdaftar (image &amp; volume berada di server itu). Server app tidak bisa dipindah setelah app dibuat.
+          App dibangun &amp; dijalankan di server agent ini (image &amp; volume berada di server itu).
+          Server lokal (dashboard) tidak dipakai untuk deploy app; server app tidak bisa dipindah setelah app dibuat.
         </div>
         <?php foreach ($wizardServerOptions as $wizardServerOption): ?>
         <?php if (!$wizardServerOption['note']) { continue; } ?>
@@ -199,9 +260,14 @@ $breadcrumbs = [
       <div class="mb-3">
         <label class="form-label">Server tujuan</label>
         <p class="form-text mb-0">
-          App akan dibuat di server <strong><?= e($wizardSelectedServer['name']) ?></strong><?php if (!$wizardSelectedServer['local']): ?> <span class="badge <?= e($wizardSelectedServer['badge']) ?>"><?= e($wizardSelectedServer['status']) ?></span><?php endif; ?>.
+          App akan dibuat di server <strong><?= e($wizardEffectiveServer['name']) ?></strong><?php if (!$wizardEffectiveServer['local']): ?> <span class="badge <?= e($wizardEffectiveServer['badge']) ?>"><?= e($wizardEffectiveServer['status']) ?></span><?php endif; ?>.
+          App baru wajib di server agent — server lokal (dashboard) tidak dipakai untuk deploy.
         </p>
       </div>
+      <?php if ($wizardHiddenServerId !== ''): ?>
+      <input type="hidden" name="server_id" value="<?= e($wizardHiddenServerId) ?>">
+      <?php endif; ?>
+      <?php endif; ?>
       <?php endif; ?>
       <div class="mb-3">
         <label class="form-label" for="template-app-name">Nama app (slug)</label>
@@ -463,7 +529,7 @@ $breadcrumbs = [
   </div>
 
   <div class="d-flex gap-2">
-    <button type="submit" class="btn btn-primary" id="deploy-btn">
+    <button type="submit" class="btn btn-primary" id="deploy-btn"<?= $wizardHasAgentServer ? '' : ' disabled aria-disabled="true" title="' . e($wizardCreateBlockedTitle) . '"' ?>>
       <span class="spinner-border spinner-border-sm d-none" id="deploy-btn-spinner" role="status" aria-hidden="true"></span>
       Deploy
     </button>

@@ -17,6 +17,7 @@ use app\library\Deploy\ComposeSource;
 use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeploySpawner;
 use app\library\Deploy\DeployWorkerLauncher;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Deploy\ServerAddress;
 use app\library\Deploy\ServerResolver;
 use app\library\Storage\AppStore;
@@ -388,12 +389,38 @@ abstract class AppControllerBase
     }
 
     /**
+     * Tolak aksi yang tidak lagi tersedia untuk app legacy scope `local`.
+     *
+     * Satu pintu kebijakan ({@see PlacementPolicy::assertLegacyReadOnly()}) —
+     * dipanggil aksi yang memicu operasi dilarang, baik mode worker
+     * (apply/apply_env/apply_limits/apply_ports/rollback) maupun aksi tulis
+     * runtime di control plane (`nginx_write`, `ssl_issue`). Mengembalikan
+     * pesan galat (siap di-flash) atau `null` bila aksi boleh lanjut. Spawner
+     * tetap menjadi penjaga terakhir untuk semua worker.
+     *
+     * @param array<string,mixed> $app
+     * @param string              $action nama mode worker / aksi tulis
+     */
+    protected function placementBlocked(array $app, string $action): ?string
+    {
+        try {
+            PlacementPolicy::assertLegacyReadOnly($app, $action);
+        } catch (RuntimeException $e) {
+            return $e->getMessage();
+        }
+
+        return null;
+    }
+
+    /**
      * Spawn background worker deploy (detached, non-blocking).
      *
      * Satu implementasi bersama ada di
      * {@see \app\library\Deploy\DeployWorkerLauncher} (dipakai juga oleh
      * `AgentJobController` di server agent, misi F1) — di sini hanya delegasi,
      * supaya perilaku spawn tidak punya dua salinan yang bisa menyimpang.
+     * Gate kebijakan penempatan (app legacy lokal hanya stop/start/teardown)
+     * ada di {@see \app\library\Deploy\DeploySpawner}.
      * Mekanisme & alasannya (pcntl_fork + pcntl_exec, SIGCHLD lewat
      * `SigchldGuard`, log ke `runtime/logs/deploy/{appId}.log`) ada di
      * docblock kelas launcher.
@@ -410,7 +437,18 @@ abstract class AppControllerBase
         ?string $actorId = null,
         ?DeployWorkerLauncher $launcher = null
     ): bool {
-        return (new DeploySpawner($launcher))->spawn($appId, $mode, $arg, (string) $actorId);
+        try {
+            return (new DeploySpawner($launcher))->spawn($appId, $mode, $arg, (string) $actorId);
+        } catch (RuntimeException $e) {
+            // `DeploySpawner` melempar SEBELUM proses dibuat untuk app tidak
+            // ditemukan / mode yang dilarang kebijakan penempatan (legacy
+            // `local` hanya stop/start/teardown). Pemanggil dashboard menangani
+            // `false` dengan flash + redirect (jalur API: JSON galat), jadi
+            // kembalikan kegagalan — bukan 500 mentah.
+            flash_set('error', $e->getMessage());
+
+            return false;
+        }
     }
 
     /**

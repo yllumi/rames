@@ -336,10 +336,11 @@ Route::get('/apps/create/template/{slug}', [TemplateController::class, 'template
 Route::post('/apps/create/template/{slug}', [TemplateController::class, 'templateDeploy']);
 Route::get('/apps/create/confirm', [CreateDeployController::class, 'confirmForm']);
 Route::post('/apps/create/confirm', [CreateDeployController::class, 'confirmCreate']);
-// Mode "Folder project": daftarkan project compose yang sudah ada di folder
-// server lokal (deploy in-place, admin-only — non-admin ditolak 404). Analisis
-// folder + simpan `pending_app` dilakukan `folderPreview` (read-only pada
-// folder); penelusuran direktori lewat `browseLocalProjects` (allowlist env).
+// Mode "Folder project" (legacy): endpoint POST-nya DITOLAK kebijakan —
+// `folderPreview` menolak sebelum analisis/IO apa pun (tanpa `pending_app`,
+// tanpa record/berkas) karena app baru hanya di-deploy di server agent.
+// Non-admin tetap 404; penelusuran direktori read-only lewat
+// `browseLocalProjects` (allowlist env).
 Route::post('/apps/create/folder', [CreateController::class, 'folderPreview']);
 Route::get('/api/local-projects', [CreateController::class, 'browseLocalProjects']);
 

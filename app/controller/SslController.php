@@ -29,7 +29,12 @@ use Webman\Http\Response;
  * `APP_DOMAIN`-nya (`domain`) — vhost & permintaan sertifikat akan menunjuk
  * domain yang salah. Eksekusi tetap milik worker `cli/ssl.php`: untuk app di
  * server agent worker itu mengirim job `ssl_issue` ke server tersebut (certbot +
- * `/etc/letsencrypt` server itu), sedangkan app lokal tetap certbot di host ini.
+ * `/etc/letsencrypt` server itu).
+ *
+ * **Kebijakan penempatan** (dashboard = control plane): penerbitan sertifikat
+ * untuk app legacy scope `local` **ditolak** dengan pesan kebijakan
+ * (`PlacementPolicy::assertLegacyReadOnly()`, via `SslActivationService`);
+ * tabel & status SSL tetap bisa dibaca.
  *
  * Seam uji `$queue` (nullable): menggantikan antrean nyata (basis data temp)
  * supaya uji tidak pernah menjalankan certbot maupun menyentuh store nyata.

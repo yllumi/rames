@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace app\library\SSL;
 
 use app\library\Deploy\AgentDeployer;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Deploy\ServerResolver;
 use app\library\Domain\AppDomains;
 use app\library\Docker\AppPorts;
@@ -28,6 +29,8 @@ use RuntimeException;
  *  - `no_host_port` / `agent_domain` / `not_public` / `queue_failed` → validasi;
  *  - `not_owned` → domain bukan milik app (API ⇒ 404);
  *  - `already`   → slot sudah `active`/`pending`, **tanpa** efek samping;
+ *  - `placement_forbidden` → app legacy scope `local` (dashboard = control
+ *    plane; penerbitan sertifikat di host ini dilarang);
  *  - `queued`    → job baru masuk antrean (status `pending`).
  */
 final class SslActivationService
@@ -128,6 +131,17 @@ final class SslActivationService
                 $slot,
                 $status
             );
+        }
+
+        // Dashboard = control plane: penerbitan sertifikat app legacy scope
+        // `local` dilarang (certbot + vhost host ini). Status yang sudah
+        // `active`/`pending` di atas tetap dilaporkan apa adanya (baca saja).
+        // Ditangkap sebagai penolakan terstruktur — bukan 500 — supaya
+        // dashboard/API menampilkan pesan kebijakan yang sama.
+        try {
+            PlacementPolicy::assertLegacyReadOnly($app, 'ssl_issue');
+        } catch (RuntimeException $e) {
+            return $this->rejected('placement_forbidden', $e->getMessage(), 'rejected', $domain, $slot);
         }
 
         $store->update($appId, static function (array &$s) use ($slot): void {

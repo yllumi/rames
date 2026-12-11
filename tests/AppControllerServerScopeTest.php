@@ -166,12 +166,12 @@ final class AppControllerServerSessionRequest extends Request
  * `ms-f1-create-server`; plan §4, §4.1, §4.3, §9 keputusan 3, §11 catatan 6).
  *
  * Yang dikunci:
- *  1. `POST /apps/create/*` menerima `server_id`: default server **lokal**
- *     (perilaku lama), admin boleh memilih server agent, non-admin **tidak**
- *     (ditolak sebelum lookup ⇒ keberadaan server lain tidak bocor), id tak
- *     dikenal **ditolak** (tidak pernah jatuh ke lokal), server `enabled=false` /
- *     `offline` / agent tanpa capability `deploy` ditolak dengan pesan jelas
- *     ("Test connection" untuk capability);
+ *  1. `POST /apps/create/*` menerima `server_id` **wajib server agent**
+ *     (dashboard = control plane): kosong/`local` ditolak; admin boleh memilih
+ *     server agent, non-admin **tidak** (ditolak sebelum lookup ⇒ keberadaan
+ *     server lain tidak bocor), id tak dikenal **ditolak** (tidak pernah jatuh
+ *     ke lokal), server `enabled=false` / `offline` / agent tanpa capability
+ *     `deploy` ditolak dengan pesan jelas ("Test connection" untuk capability);
  *  2. validasi nama app, subdomain, dan port **per server** dipakai jalur create;
  *  3. jalur app-scoped yang masih menulis artefak lokal (jaringan eksternal,
  *     nama container) menolak app di server agent dengan alasan sesungguhnya
@@ -302,22 +302,24 @@ class AppControllerServerScopeTest extends TestCase
     }
 
     // ==================================================================
-    // (1) Pemilihan server: lokal default, admin-only, fail-fast
+    // (1) Pemilihan server: target wajib agent, admin-only, fail-fast
     // ==================================================================
 
-    public function testDefaultAndExplicitLocalServerAreAcceptedForEveryone(): void
+    public function testEmptyAndExplicitLocalServerAreRejectedForCreate(): void
     {
         foreach ([self::ADMIN, self::MEMBER, null] as $user) {
-            $this->assertSame(
-                ServerStore::LOCAL_ID,
-                $this->invoke('resolveCreateServer', ['', $user, new ServerResolver()])['id'],
-                'kosong ⇒ server lokal'
-            );
-            $this->assertSame(
-                ServerStore::LOCAL_ID,
-                $this->invoke('resolveCreateServer', [ServerStore::LOCAL_ID, $user, new ServerResolver()])['id'],
-                '`local` eksplisit ⇒ server lokal (tidak butuh admin)'
-            );
+            foreach (['', ServerStore::LOCAL_ID] as $requested) {
+                try {
+                    $this->invoke('resolveCreateServer', [$requested, $user, new ServerResolver()]);
+                    $this->fail('target create kosong/local harus ditolak (dashboard bukan target deploy)');
+                } catch (RuntimeException $e) {
+                    $this->assertStringContainsString('pilih server agent', $e->getMessage());
+                    $this->assertStringContainsString(
+                        'Rames tidak lagi men-deploy app di dashboard',
+                        $e->getMessage()
+                    );
+                }
+            }
         }
     }
 
@@ -444,18 +446,18 @@ class AppControllerServerScopeTest extends TestCase
     // (4) Kontrak view create-form
     // ==================================================================
 
-    public function testServerFormContextAdminGetsWholeRegistryWithoutSecrets(): void
+    public function testServerFormContextAdminGetsOnlyAgentServersWithoutSecrets(): void
     {
         $this->agent(self::AGENT_ID);
 
         $context = $this->invoke('serverFormContext', [self::ADMIN, '']);
 
         $this->assertTrue($context['canSelectServer']);
-        $this->assertSame(ServerStore::LOCAL_ID, $context['selectedServerId']);
-        $this->assertSame(
-            [ServerStore::LOCAL_ID, self::AGENT_ID],
-            array_column($context['servers'], 'id')
-        );
+        // Dashboard = control plane: server lokal bukan target create → tidak
+        // pernah dikirim ke view; default jatuh ke agent pertama.
+        $this->assertSame(self::AGENT_ID, $context['selectedServerId']);
+        $this->assertSame([self::AGENT_ID], array_column($context['servers'], 'id'));
+        $this->assertNotContains(ServerStore::LOCAL_ID, array_column($context['servers'], 'id'));
 
         $agent = $this->serverOption($context, self::AGENT_ID);
         $this->assertSame('agent', $agent['kind']);
@@ -471,18 +473,20 @@ class AppControllerServerScopeTest extends TestCase
         $this->assertStringNotContainsString('BEGIN CERTIFICATE', $json, 'PEM agent bocor ke form');
     }
 
-    public function testServerFormContextNonAdminGetsOnlyLocalAndCannotForceSelection(): void
+    public function testServerFormContextNonAdminWithoutGrantGetsNoServerList(): void
     {
         $this->agent(self::AGENT_ID);
 
         $context = $this->invoke('serverFormContext', [self::MEMBER, self::AGENT_ID]);
 
         $this->assertFalse($context['canSelectServer']);
-        $this->assertSame([ServerStore::LOCAL_ID], array_column($context['servers'], 'id'));
+        // Server lokal bukan target create; daftar agent juga tidak boleh bocor
+        // ke user tanpa grant ⇒ daftar kosong, bukan fallback lokal.
+        $this->assertSame([], array_column($context['servers'], 'id'));
         $this->assertSame(
-            ServerStore::LOCAL_ID,
+            '',
             $context['selectedServerId'],
-            'pilihan non-lokal dari non-admin diabaikan (fallback server lokal)'
+            'pilihan non-lokal dari non-admin diabaikan dan tidak ada fallback lokal'
         );
 
         $json = (string) json_encode($context);
@@ -1264,6 +1268,44 @@ class AppControllerServerScopeTest extends TestCase
     }
 
     /**
+     * `DeploySpawner` melempar `RuntimeException` untuk app legacy/mode
+     * terlarang; `spawnWorker()` menerjemahkannya menjadi kegagalan ramah
+     * (`false` + flash error) sehingga aksi controller tidak berakhir 500.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testSpawnWorkerConvertsLegacyPolicyRejectionIntoFriendlyFailure(): void
+    {
+        $this->installStubs(self::ADMIN);
+        $app = (new AppStore())->create([
+            'name' => 'legacy-spawn',
+            'status' => 'running',
+            'compose_files' => ['docker-compose.yml'],
+        ]);
+
+        $controller = new class extends ContainerController {
+            public function probeSpawn(string $appId, string $mode): bool
+            {
+                return $this->spawnWorker($appId, $mode);
+            }
+        };
+
+        // Tidak ada exception yang lolos (dulu bisa menjadi 500).
+        $this->assertFalse($controller->probeSpawn((string) $app['id'], 'apply_env'));
+
+        $flash = $GLOBALS['RAMES_FLASH'];
+        $this->assertCount(1, $flash);
+        $this->assertSame('error', $flash[0]['type']);
+        $this->assertStringContainsString('server lokal (legacy)', $flash[0]['message']);
+        $this->assertStringContainsString('tidak diizinkan', $flash[0]['message']);
+
+        $stored = (new AppStore())->find((string) $app['id']) ?? [];
+        $this->assertArrayNotHasKey('worker_pid', $stored);
+        $this->assertArrayNotHasKey('worker_mode', $stored);
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'launcher tidak boleh dipanggil');
+    }
+
+    /**
      * Konteks `resourceLimits` app agent dibaca dari agent (satu sumber service +
      * nilai base compose) dan **tidak** menyentuh disk control plane.
      */
@@ -1421,7 +1463,7 @@ class AppControllerServerScopeTest extends TestCase
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testSavePortsLocalRejectsOutOfRangePortWithoutSideEffects(): void
+    public function testSavePortsLocalIsRejectedByPlacementPolicy(): void
     {
         $this->installStubs(self::ADMIN);
         $app = (new AppStore())->create([
@@ -1455,7 +1497,8 @@ class AppControllerServerScopeTest extends TestCase
         $flash = $GLOBALS['RAMES_FLASH'];
         $this->assertCount(1, $flash);
         $this->assertSame('error', $flash[0]['type']);
-        $this->assertStringContainsString('rentang', $flash[0]['message']);
+        $this->assertStringContainsString('server lokal (legacy)', $flash[0]['message']);
+        $this->assertStringContainsString('Pindahkan app ke server agent', $flash[0]['message']);
 
         $this->assertFileDoesNotExist($this->tmp . '/apps/lokal-port-invalid/docker-compose.override.ports.yml');
         $this->assertFileDoesNotExist($this->tmp . '/apps/lokal-port-invalid/docker-compose.override.yml');
@@ -1463,20 +1506,17 @@ class AppControllerServerScopeTest extends TestCase
         $stored = (new AppStore())->find($app['id']) ?? [];
         $this->assertSame(['docker-compose.yml'], $stored['compose_files'] ?? null);
         $this->assertSame('running', $stored['status'] ?? null);
-        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'validasi gagal ⇒ tanpa worker');
-        $this->assertSame(0, $controller->applied, 'validasi gagal ⇒ tanpa recreate container');
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'kebijakan menolak ⇒ tanpa worker');
+        $this->assertSame(0, $controller->applied, 'kebijakan menolak ⇒ tanpa recreate container');
     }
 
     /**
-     * Jalur lokal sukses: dua lapis override ditulis (reset + port final dengan
-     * host port **tetap**), `compose_files` memuat keduanya tepat sekali pada
-     * urutan kanonik, `primary_port` mengikuti port container baru karena baris
-     * 31500 adalah mapping yang di-proxy, lalu container hasil
-     * `applyPortsToApp()` disimpan & status kembali `running`.
+     * Jalur lokal (app legacy): `savePorts` ditolak oleh kebijakan penempatan
+     * sebelum validasi/penulisan override/recreate container.
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testSavePortsLocalWritesOverridesAndRecreatesContainer(): void
+    public function testSavePortsLocalIsRejectedWithoutSideEffects(): void
     {
         $this->installStubs(self::ADMIN);
         $app = (new AppStore())->create([
@@ -1486,13 +1526,6 @@ class AppControllerServerScopeTest extends TestCase
             'compose_files' => ['docker-compose.yml'],
             'primary_service' => 'web',
             'primary_port' => 3000,
-            'containers' => [[
-                'service_name' => 'web',
-                'container_name' => 'lokal-port_web_1',
-                'host_port' => 31500,
-                'internal_port' => 3000,
-                'ports' => [['host' => 31500, 'container' => 3000]],
-            ]],
         ]);
         $this->writeCompose('lokal-port', "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"31500:3000\"\n");
 
@@ -1502,13 +1535,6 @@ class AppControllerServerScopeTest extends TestCase
             protected function applyPortsToApp(array $app): array
             {
                 $this->applied++;
-                $app['containers'] = [[
-                    'service_name' => 'web',
-                    'container_name' => 'x_web_1',
-                    'host_port' => 31500,
-                    'internal_port' => 8080,
-                    'ports' => [['host' => 31500, 'container' => 8080]],
-                ]];
 
                 return $app;
             }
@@ -1525,52 +1551,28 @@ class AppControllerServerScopeTest extends TestCase
 
         $flash = $GLOBALS['RAMES_FLASH'];
         $this->assertCount(1, $flash);
-        $this->assertSame('success', $flash[0]['type']);
-        $this->assertStringContainsString('Port container disimpan', $flash[0]['message']);
+        $this->assertSame('error', $flash[0]['type']);
+        $this->assertStringContainsString('server lokal (legacy)', $flash[0]['message']);
 
         $dir = $this->tmp . '/apps/lokal-port';
-        $this->assertStringContainsString(
-            '31500:8080',
-            (string) file_get_contents($dir . '/docker-compose.override.ports.yml'),
-            'host port tetap, port container hasil edit ditulis ke lapis 2'
-        );
-        $this->assertStringContainsString(
-            '!reset',
-            (string) file_get_contents($dir . '/docker-compose.override.yml'),
-            'port bawaan repo dibuang lewat lapis reset'
-        );
+        $this->assertFileDoesNotExist($dir . '/docker-compose.override.ports.yml');
+        $this->assertFileDoesNotExist($dir . '/docker-compose.override.yml');
 
         $stored = (new AppStore())->find($app['id']) ?? [];
-        $files = (array) ($stored['compose_files'] ?? []);
-        $this->assertSame(1, count(array_keys($files, 'docker-compose.override.yml', true)), 'reset tepat sekali');
-        $this->assertSame(1, count(array_keys($files, 'docker-compose.override.ports.yml', true)), 'ports tepat sekali');
-        $this->assertLessThan(
-            (int) array_search('docker-compose.override.ports.yml', $files, true),
-            (int) array_search('docker-compose.override.yml', $files, true),
-            'reset ditulis sebelum ports (urutan kanonik compose)'
-        );
-
-        $this->assertSame(
-            'x_web_1',
-            (string) ($stored['containers'][0]['container_name'] ?? ''),
-            'containers hasil recreate disimpan'
-        );
-        $this->assertSame(31500, (int) ($stored['containers'][0]['host_port'] ?? 0));
-        $this->assertSame(8080, (int) ($stored['primary_port'] ?? 0), 'primary_port ikut port container baru (host tetap)');
-        $this->assertSame(31500, (int) ($stored['containers'][0]['ports'][0]['host'] ?? 0), 'host port tidak berubah');
+        $this->assertSame(['docker-compose.yml'], $stored['compose_files'] ?? null);
+        $this->assertSame(3000, (int) ($stored['primary_port'] ?? 0));
         $this->assertSame('running', $stored['status'] ?? null);
-        $this->assertSame(1, $controller->applied);
-        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'jalur lokal sinkron (tanpa worker)');
+        $this->assertSame(0, $controller->applied, 'kebijakan menolak ⇒ tanpa recreate container');
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN']);
     }
 
     /**
-     * Baris yang **tidak** mempublikasikan port ke host (`ports: ["443"]`,
-     * `host === null`) tidak punya identitas untuk form (identitas = host port),
-     * jadi ditolak sebelum berkas override ditulis.
+     * App legacy lokal yang tidak memublikasikan port ke host pun ditolak lebih
+     * dulu oleh kebijakan penempatan (bukan pesan validasi port).
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testSavePortsLocalRejectsRowWithoutHostPort(): void
+    public function testSavePortsLocalIsRejectedEvenWithoutHostPortRow(): void
     {
         $this->installStubs(self::ADMIN);
         $app = (new AppStore())->create([
@@ -1603,9 +1605,7 @@ class AppControllerServerScopeTest extends TestCase
         $flash = $GLOBALS['RAMES_FLASH'];
         $this->assertCount(1, $flash);
         $this->assertSame('error', $flash[0]['type']);
-        $this->assertStringContainsString('443', $flash[0]['message']);
-        $this->assertStringContainsString('tidak dipublikasikan ke host', $flash[0]['message']);
-        $this->assertStringContainsString('host port', $flash[0]['message']);
+        $this->assertStringContainsString('server lokal (legacy)', $flash[0]['message']);
 
         $dir = $this->tmp . '/apps/lokal-port-tanpa-host';
         $this->assertFileDoesNotExist($dir . '/docker-compose.override.ports.yml');
@@ -1613,7 +1613,7 @@ class AppControllerServerScopeTest extends TestCase
         $stored = (new AppStore())->find($app['id']) ?? [];
         $this->assertSame(['docker-compose.yml'], $stored['compose_files'] ?? null);
         $this->assertSame([], $GLOBALS['RAMES_SPAWN']);
-        $this->assertSame(0, $controller->applied, 'baris tanpa host port ⇒ tanpa recreate container');
+        $this->assertSame(0, $controller->applied, 'kebijakan menolak ⇒ tanpa recreate container');
     }
 
     /**
@@ -1797,6 +1797,65 @@ class AppControllerServerScopeTest extends TestCase
 
         $this->assertSame([], $GLOBALS['RAMES_SPAWN']);
         $this->assertDirectoryDoesNotExist($this->tmp . '/apps/impor-port');
+    }
+
+    /**
+     * App impor (project compose eksternal) **monitor-only**: tidak ada jalur
+     * deploy/rebuild/apply/recreate dari dashboard — semua aksi container yang
+     * menulis compose/override + `applyEnv` ditolak `ImportedApp::assertManageable()`
+     * sebelum menyentuh direktori proyek user.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testImportedAppHasNoDeployApplyOrRecreatePath(): void
+    {
+        $this->installStubs(self::ADMIN);
+
+        $project = $this->tmp . '/proyek-impor';
+        mkdir($project, 0777, true);
+        file_put_contents($project . '/docker-compose.yml', "services:
+  web:
+    image: nginx:alpine
+");
+
+        $app = (new AppStore())->create([
+            'name' => 'impor-semu',
+            'server_id' => ServerStore::LOCAL_ID,
+            'status' => 'running',
+            'origin' => ComposeSource::ORIGIN_IMPORTED,
+            'compose_dir' => $project,
+        ]);
+
+        $actions = [
+            'saveNetworks' => fn (Request $request): mixed => (new ContainerController())->saveNetworks($request, $app['id']),
+            'saveContainerNames' => fn (Request $request): mixed => (new ContainerController())->saveContainerNames($request, $app['id']),
+            'saveLimits' => fn (Request $request): mixed => (new ContainerController())->saveLimits($request, $app['id'], $this->fakeLauncher()),
+            'savePorts' => fn (Request $request): mixed => (new ContainerController())->savePorts($request, $app['id'], $this->fakeLauncher()),
+        ];
+
+        foreach ($actions as $method => $call) {
+            $GLOBALS['RAMES_FLASH'] = [];
+            $request = $this->postForm('/apps/' . $app['id'] . '/' . $method, [
+                'ports' => ['web' => ['31500' => '8080']],
+                'limits' => ['web' => ['cpus' => '1']],
+            ]);
+
+            $response = $call($request);
+
+            $this->assertSame(302, $response->getStatusCode(), $method);
+            $flash = $GLOBALS['RAMES_FLASH'];
+            $this->assertCount(1, $flash, $method);
+            $this->assertSame('error', $flash[0]['type'], $method);
+            $this->assertStringContainsString('project compose eksternal', (string) $flash[0]['message'], $method);
+            $this->assertStringContainsString('Rames hanya memantau container', (string) $flash[0]['message'], $method);
+        }
+
+        // Tidak ada worker (deploy/apply) dan tidak ada berkas override yang
+        // ditulis ke direktori proyek user.
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'tanpa worker deploy/apply');
+        $this->assertSame(['docker-compose.yml'], array_values(array_map('basename', glob($project . '/*') ?: [])));
+        $this->assertArrayNotHasKey('limits', (new AppStore())->find($app['id']) ?? []);
+        $this->assertArrayNotHasKey('host_ports', (new AppStore())->find($app['id']) ?? []);
     }
 
     /**
@@ -1998,12 +2057,12 @@ class AppControllerServerScopeTest extends TestCase
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testLocalAppScopedGuardKeepsLegacyBehaviour(): void
+    public function testLegacyLocalArtifactHelperAndSaveEnvPlacementGuard(): void
     {
         $this->installStubs(self::ADMIN);
         $local = (new AppStore())->create(['name' => 'lokal-1', 'status' => 'running']);
 
-        // Direktori ada ⇒ guard mengembalikan path-nya, tanpa flash.
+        // Direktori ada ⇒ guard artefak mengembalikan path-nya, tanpa flash.
         mkdir($this->tmp . '/apps/lokal-1', 0777, true);
         $GLOBALS['RAMES_FLASH'] = [];
         $this->assertSame(
@@ -2020,16 +2079,120 @@ class AppControllerServerScopeTest extends TestCase
             $GLOBALS['RAMES_FLASH']
         );
 
-        // Jalur controller untuk app lokal dengan direktori hilang: pesan & tujuan sama.
+        // Jalur controller `saveEnv` untuk app legacy lokal kini ditolak oleh
+        // kebijakan penempatan (dashboard bukan target deploy), sebelum efek
+        // samping apa pun.
         $GLOBALS['RAMES_FLASH'] = [];
         $request = new Request("POST /apps/{$local['id']}/env HTTP/1.1\r\nHost: localhost\r\n\r\n");
         $response = (new EnvironmentController())->saveEnv($request, $local['id']);
         $this->assertSame(302, $response->getStatusCode());
         $this->assertSame('/apps/' . $local['id'], $response->getHeader('Location'));
-        $this->assertSame(
-            'Direktori app tidak ada. App mungkin sudah dihapus.',
-            $GLOBALS['RAMES_FLASH'][0]['message'] ?? ''
+        $message = (string) ($GLOBALS['RAMES_FLASH'][0]['message'] ?? '');
+        $this->assertStringContainsString('server lokal (legacy)', $message);
+        $this->assertStringContainsString('Pindahkan app ke server agent', $message);
+        $this->assertSame([], (new AppStore())->find($local['id'])['env'] ?? []);
+    }
+
+    /**
+     * Import `.env.example` & upload `.env` untuk app legacy scope `local`
+     * adalah **aksi tulis env**, jadi ikut ditolak kebijakan penempatan
+     * (`apply_env`) **sebelum** IO/parse/persist: tidak ada berkas managed
+     * env/override yang ditulis dan metadata `env`/`compose_files` tidak
+     * berubah. Sebelum perbaikan, kedua jalur ini masih menulis managed env +
+     * metadata untuk app legacy.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testLegacyLocalEnvImportAndUploadAreRejectedBeforeSideEffects(): void
+    {
+        $this->installStubs(self::ADMIN);
+        $app = (new AppStore())->create(['name' => 'lokal-env', 'status' => 'running']);
+
+        // `.env.example` sengaja ada: bila gerbang bocor, impor akan mengurai
+        // berkas itu lalu menulis managed env + override.
+        mkdir($this->tmp . '/apps/lokal-env', 0777, true);
+        file_put_contents($this->tmp . '/apps/lokal-env/.env.example', "APP_KEY=\nMAIL_HOST=smtp.test\n");
+
+        $requests = [
+            'importEnv' => new Request("POST /apps/{$app['id']}/env/import HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            'uploadEnv' => $this->multipartEnvUpload(
+                '/apps/' . $app['id'] . '/env/upload',
+                "APP_KEY=terlarang\n",
+                ['mode' => 'replace']
+            ),
+        ];
+
+        foreach ($requests as $method => $request) {
+            $GLOBALS['RAMES_FLASH'] = [];
+            $response = (new EnvironmentController())->{$method}($request, $app['id']);
+
+            $this->assertSame(302, $response->getStatusCode(), $method);
+            $this->assertSame('/apps/' . $app['id'], $response->getHeader('Location'), $method);
+
+            $flash = $GLOBALS['RAMES_FLASH'];
+            $this->assertCount(1, $flash, $method . ' harus menulis satu pesan penolakan');
+            $this->assertSame('error', $flash[0]['type'], $method);
+            $message = (string) $flash[0]['message'];
+            $this->assertStringContainsString('server lokal (legacy)', $message, $method);
+            $this->assertStringContainsString('Pindahkan app ke server agent', $message, $method);
+            $this->assertStringContainsString('apply_env', $message, $method);
+            $this->assertStringNotContainsString(
+                'Diimport',
+                $message,
+                $method . ' tidak boleh lolos ke jalur impor/persist'
+            );
+            $this->assertStringNotContainsString('terlarang', $message, $method . ' pesan tidak boleh memuat isi unggahan');
+
+            $stored = (new AppStore())->find($app['id']) ?? [];
+            $this->assertArrayNotHasKey('env', $stored, $method . ': metadata env tidak boleh berubah');
+            $this->assertArrayNotHasKey('compose_files', $stored, $method . ': entri override tidak boleh ditulis');
+        }
+
+        $this->assertFileExists($this->tmp . '/apps/lokal-env/.env.example', 'berkas input user tidak boleh diubah');
+        $this->assertNotContains(
+            EnvManager::OVERRIDE_FILE,
+            $this->appFiles('lokal-env'),
+            'override env tidak boleh ditulis'
         );
+        $this->assertDirectoryDoesNotExist($this->tmp . '/database/env');
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'tidak ada worker yang dijalankan');
+    }
+
+    /**
+     * Dashboard = control plane: aksi container yang menulis override +
+     * recreate (`apply_env`) untuk app legacy scope `local` ditolak **sebelum**
+     * efek samping apa pun (tanpa override, tanpa worker, tanpa `apps.json`).
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testLegacyLocalContainerActionsAreRejectedBeforeSideEffects(): void
+    {
+        $this->installStubs(self::ADMIN);
+        $app = (new AppStore())->create(['name' => 'lokal-kontainer', 'status' => 'running']);
+
+        foreach (['saveNetworks' => 'network', 'saveContainerNames' => 'container-names'] as $method => $path) {
+            $GLOBALS['RAMES_FLASH'] = [];
+            $request = new Request("POST /apps/{$app['id']}/{$path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+            $response = (new ContainerController())->{$method}($request, $app['id']);
+
+            $this->assertSame(302, $response->getStatusCode(), $method);
+            $this->assertSame('/apps/' . $app['id'], $response->getHeader('Location'), $method);
+
+            $flash = $GLOBALS['RAMES_FLASH'];
+            $this->assertCount(1, $flash, $method . ' harus menulis satu pesan penolakan');
+            $this->assertSame('error', $flash[0]['type']);
+            $message = (string) $flash[0]['message'];
+            $this->assertStringContainsString('server lokal (legacy)', $message, $method);
+            $this->assertStringContainsString('Pindahkan app ke server agent', $message, $method);
+            $this->assertStringNotContainsString('Direktori app tidak ada', $message, $method . ' tidak boleh lolos ke guard artefak');
+        }
+
+        $saved = (new AppStore())->find($app['id']);
+        $this->assertArrayNotHasKey('external_networks', $saved, 'store tidak berubah');
+        $this->assertArrayNotHasKey('container_prefix', $saved, 'store tidak berubah');
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'tidak ada worker yang dijalankan');
+        $this->assertDirectoryDoesNotExist($this->tmp . '/apps/lokal-kontainer');
     }
 
     // ==================================================================
@@ -2038,48 +2201,37 @@ class AppControllerServerScopeTest extends TestCase
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testCreateOnLocalServerKeepsLegacyBehaviour(): void
+    public function testCreateOnLocalServerIsRejectedBeforeAnySideEffect(): void
     {
         $this->installStubs(self::ADMIN);
         $name = 'app-lokal';
         $this->writeCompose($name, "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80\"\n");
 
-        $result = $this->invoke('createAndDeploy', [
-            $this->pending($name, ServerStore::LOCAL_ID),
-            $this->services(30500),
-            'web',
-            30500,
-            '',
-            [],
-            null,
-            [],
-            null,
-            $this->fakeLauncher(),
-        ]);
-
-        $app = $result['app'];
-
-        $this->assertTrue($result['spawned']);
-        $this->assertSame(ServerStore::LOCAL_ID, $app['server_id']);
-        $this->assertSame(ServerStore::LOCAL_ID, AppStore::serverIdOf((new AppStore())->find($app['id']) ?? []));
-        $this->assertSame('u1', $app['owner_id'], 'owner_id dari user yang login');
-
-        // Worker deploy lokal dipicu dengan mode `deploy` (perilaku lama).
-        $this->assertCount(1, $GLOBALS['RAMES_SPAWN']);
-        $this->assertSame($app['id'], $GLOBALS['RAMES_SPAWN'][0][2]);
-        $this->assertSame('deploy', $GLOBALS['RAMES_SPAWN'][0][3]);
-
-        // Override port/nama tetap ditulis ke direktori app lokal.
-        foreach ([ComposeSource::RESET_OVERRIDE_FILE, ComposeSource::PORTS_OVERRIDE_FILE] as $file) {
-            $this->assertFileExists($this->tmp . '/apps/' . $name . '/' . $file);
+        try {
+            $this->invoke('createAndDeploy', [
+                $this->pending($name, ServerStore::LOCAL_ID),
+                $this->services(30500),
+                'web',
+                30500,
+                '',
+                [],
+                null,
+                [],
+                null,
+                $this->fakeLauncher(),
+            ]);
+            $this->fail('createAndDeploy ke server lokal harus ditolak (dashboard = control plane)');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('pilih server agent', $e->getMessage());
+            $this->assertStringContainsString('Rames tidak lagi men-deploy app di dashboard', $e->getMessage());
         }
 
-        // Jalur lokal tidak memakai mekanisme jalur agent: rencana port pilihan
-        // user tetap hidup di berkas override di disk (bukan metadata `host_ports`).
-        $this->assertArrayNotHasKey('host_ports', $app);
-
-        // Prasyarat direktori Nginx host ini masih diperiksa (server lokal).
-        $this->assertDirectoryExists($this->tmp . '/nginx/conf');
+        // Tidak ada record app, worker, atau berkas override yang lahir.
+        $this->assertSame([], (new AppStore())->all());
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN']);
+        foreach ([ComposeSource::RESET_OVERRIDE_FILE, ComposeSource::PORTS_OVERRIDE_FILE] as $file) {
+            $this->assertFileDoesNotExist($this->tmp . '/apps/' . $name . '/' . $file);
+        }
     }
 
     #[RunInSeparateProcess]
@@ -2370,10 +2522,10 @@ class AppControllerServerScopeTest extends TestCase
         $this->assertSame([], (new AppStore())->all(), 'langkah analisis belum membuat app');
     }
 
-    /** Server lokal: perilaku lama **tidak berubah** — repo tetap di-clone ke `apps_path`. */
+    /** Server lokal: analisis create ditolak (dashboard bukan target deploy). */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testRepoAppAnalysisOnLocalServerKeepsTheLegacyClone(): void
+    public function testRepoAppAnalysisOnLocalServerIsRejectedWithoutClone(): void
     {
         $this->installStubs(self::ADMIN);
         $git = new AppControllerServerFakeGit();
@@ -2387,10 +2539,15 @@ class AppControllerServerScopeTest extends TestCase
         ]), $git);
 
         $this->assertSame(302, $response->getStatusCode());
-        $this->assertSame('/apps/create/confirm', $response->getHeader('Location'));
-        $this->assertSame($this->tmp . '/apps/app-repo-lokal', $git->clones[0]['dest'], 'clone server lokal ke aplikasi lokal (perilaku lama)');
-        $this->assertFileExists($this->tmp . '/apps/' . $name . '/docker-compose.yml');
-        $this->assertSame([], $this->analysisLeftovers($name), 'server lokal tidak memakai clone analisis sementara');
+        $this->assertSame('/apps/create', $response->getHeader('Location'));
+        $flash = $GLOBALS['RAMES_FLASH'];
+        $this->assertSame('error', $flash[0]['type'] ?? '');
+        $this->assertStringContainsString('pilih server agent', (string) ($flash[0]['message'] ?? ''));
+
+        // Resolusi target terjadi SEBELUM clone: tidak ada checkout apa pun.
+        $this->assertSame([], $git->clones);
+        $this->assertDirectoryDoesNotExist($this->tmp . '/apps/' . $name);
+        $this->assertSame([], (new AppStore())->all());
     }
 
     /** Alur create app repo di server agent tetap men-enqueue worker deploy & menyimpan `server_id`. */
@@ -2788,17 +2945,18 @@ class AppControllerServerScopeTest extends TestCase
     }
 
     /**
-     * Server **lokal**: perilaku save compose tidak berubah — berkas ditulis di
-     * direktori app, rename file utama diikuti, dan metadata khusus jalur agent
-     * (`compose_content`/`host_ports`) **tidak** ikut ditulis.
+     * Server **lokal** (app legacy): `saveCompose` kini ditolak oleh kebijakan
+     * penempatan — tidak ada berkas/override yang ditulis, metadata tidak
+     * berubah, dan worker `apply` tidak dipicu.
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testLocalComposeSaveKeepsLegacyBehaviour(): void
+    public function testLocalComposeSaveIsRejectedWithoutSideEffects(): void
     {
         $this->installStubs(self::ADMIN);
         $name = 'app-lokal-compose';
-        $this->writeCompose($name, "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80\"\n");
+        $original = "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80\"\n";
+        $this->writeCompose($name, $original);
         $app = (new AppStore())->create([
             'name' => $name,
             'source' => ComposeSource::SOURCE_COMPOSE,
@@ -2815,25 +2973,20 @@ class AppControllerServerScopeTest extends TestCase
             $this->fakeLauncher()
         );
 
-        $this->assertSame($content, (string) file_get_contents($this->tmp . '/apps/' . $name . '/docker-compose.yml'));
+        $flash = $GLOBALS['RAMES_FLASH'];
+        $this->assertCount(1, $flash);
+        $this->assertSame('error', $flash[0]['type']);
+        $this->assertStringContainsString('server lokal (legacy)', $flash[0]['message']);
+
+        $this->assertSame($original, (string) file_get_contents($this->tmp . '/apps/' . $name . '/docker-compose.yml'));
         foreach ([ComposeSource::RESET_OVERRIDE_FILE, ComposeSource::PORTS_OVERRIDE_FILE] as $file) {
-            $this->assertFileExists($this->tmp . '/apps/' . $name . '/' . $file);
+            $this->assertFileDoesNotExist($this->tmp . '/apps/' . $name . '/' . $file);
         }
 
         $saved = (new AppStore())->find((string) $app['id']) ?? [];
-        $this->assertArrayNotHasKey('compose_content', $saved, 'jalur lokal tidak menyimpan master di metadata');
-        $this->assertArrayNotHasKey('host_ports', $saved, 'jalur lokal menyimpan rencana port di berkas override');
-        $this->assertSame('apply', $GLOBALS['RAMES_SPAWN'][0][3] ?? null);
-
-        // Master di disk yang dipakai packager untuk app lokal (bukan metadata).
-        $this->assertSame(
-            $content,
-            (new AgentArtifactPackager(
-                $this->tmp . '/apps',
-                $this->tmp . '/database/keys',
-                $this->tmp . '/database'
-            ))->pack($saved)['compose']
-        );
+        $this->assertArrayNotHasKey('compose_content', $saved);
+        $this->assertArrayNotHasKey('host_ports', $saved);
+        $this->assertSame([], $GLOBALS['RAMES_SPAWN'], 'tidak ada worker apply');
     }
 
     // ==================================================================
@@ -3062,7 +3215,7 @@ class AppControllerServerScopeTest extends TestCase
         );
 
         // admin + id tak dikenal ⇒ parameter dibawa apa adanya; `serverFormContext()`
-        // menormalkannya kembali ke lokal (tidak ada identitas server yang bocor).
+        // lalu jatuh ke agent pertama (tidak ada identitas server yang bocor).
         self::assertSame(
             '/apps/create?server_id=ghost-server',
             $this->failureLocation($base + ['server_id' => 'ghost-server'], $git)
@@ -3112,6 +3265,9 @@ class AppControllerServerScopeTest extends TestCase
     {
         $this->installStubs(self::ADMIN);
         $this->useViewConfig();
+        // Dua agent: default re-render (tanpa pilihan) jatuh ke agent PERTAMA,
+        // sehingga mutan "buang parameter server_id" tetap tertangkap.
+        $this->agent('vps-default', ['enabled' => false, 'status' => 'offline']);
         $this->agent(self::AGENT_ID, ['enabled' => false, 'status' => 'offline']);
         $this->tempTemplate('demo');
         $this->writeDeployKey('app-git-ssh');
@@ -3202,12 +3358,20 @@ class AppControllerServerScopeTest extends TestCase
     {
         self::assertNotSame('', $html, $label . ': view wajib dirender ulang');
         self::assertStringContainsString('Server tujuan', $html, $label . ': blok pemilih server dirender');
-        // `selected` boleh diikuti atribut lain (`disabled` untuk server nonaktif);
-        // yang dibuktikan: payload re-render tetap membawa id yang diminta.
-        self::assertMatchesRegularExpression(
+        // Tepat satu agent ⇒ wizard tidak merender selektor, tetapi target tetap
+        // dibawa hidden `server_id` + ringkasan read-only. Bila ada >1 agent,
+        // opsi terpilih membawa `selected` (boleh diikuti `disabled`).
+        $selectedOption = (bool) preg_match(
             '/<option value="' . preg_quote(self::AGENT_ID, '/') . '" selected/',
+            $html
+        );
+        $hiddenServerId = str_contains(
             $html,
-            $label . ': server yang diminta request harus tetap terpilih'
+            '<input type="hidden" name="server_id" value="' . self::AGENT_ID . '">'
+        );
+        self::assertTrue(
+            $selectedOption || $hiddenServerId,
+            $label . ': server yang diminta request harus tetap terpilih (selected atau hidden)'
         );
         self::assertStringNotContainsString(
             '<option value="' . ServerStore::LOCAL_ID . '" selected>',

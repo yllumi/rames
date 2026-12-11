@@ -194,6 +194,12 @@ class ListController extends AppControllerBase
      * Admin-only (404). Seluruh keputusan (discovery ulang, validasi primary,
      * keunikan nama, penyusunan record) ada di {@see ComposeImporter} —
      * controller hanya mediator. Tidak ada deploy/worker yang dijalankan.
+     *
+     * **Kebijakan impor**: app impor = **pemantauan** project compose yang
+     * sudah berjalan di host dashboard, **bukan** target deploy. Record tetap
+     * scope `local` dan read-only; deploy/rebuild/apply/domain/SSL ditolak
+     * {@see \app\library\Deploy\ImportedApp::assertManageable()} +
+     * {@see \app\library\Deploy\PlacementPolicy}.
      */
     public function importStore(Request $request)
     {

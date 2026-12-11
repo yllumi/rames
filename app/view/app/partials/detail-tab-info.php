@@ -4,6 +4,8 @@
 $isImported = (bool) ($isImported ?? false);
 $imported = is_array($imported ?? null) ? $imported : [];
 $importedDir = (string) ($importedDir ?? '');
+// App legacy lokal (dashboard = control plane): deploy/branch dinonaktifkan.
+$isLegacyLocal = (bool) ($isLegacyLocal ?? false);
 ?>
   <!-- ============ Tab: Info ============ -->
   <div class="tab-pane fade show active" id="tab-info" role="tabpanel" aria-labelledby="tab-info-btn">
@@ -36,8 +38,8 @@ $importedDir = (string) ($importedDir ?? '');
             <span class="badge text-bg-info">agent</span> <span class="mono"><?= e($appServerName) ?></span>
             <span class="text-muted fw-normal small">· app berjalan di server agent — deploy, terminal, log, &amp; backup dijalankan di sana, bukan di host dashboard</span>
           <?php else: ?>
-            <span class="text-muted">lokal</span>
-            <span class="text-muted small">— server ini (host dashboard)</span>
+            <span class="badge text-bg-warning" title="App berjalan di server lokal (dashboard) — scope legacy: dashboard tidak lagi men-deploy app">lokal (legacy)</span>
+            <span class="text-muted small">— server ini (host dashboard); pindahkan app ke server agent untuk deploy</span>
           <?php endif; ?>
         </dd>
       </div>
@@ -96,9 +98,11 @@ $importedDir = (string) ($importedDir ?? '');
         <dt class="k">Branch</dt>
         <dd class="v mb-0">
           <span><?= e($app['branch'] ?? 'main') ?></span>
-<?php if (!$isBusy && !$isImported && !$isCompose && !empty($abilities['deploy'])): ?>
+<?php if (!$isBusy && !$isImported && !$isCompose && !empty($abilities['deploy']) && !$isLegacyLocal): ?>
           <a class="small ms-2" href="#branch-change-modal" data-bs-toggle="modal"
              aria-haspopup="dialog" aria-controls="branch-change-modal">ganti branch</a>
+<?php elseif (!$isImported && !$isCompose && !empty($abilities['deploy']) && $isLegacyLocal): ?>
+          <span class="text-muted small ms-2" title="App legacy lokal: switch branch dinonaktifkan — pindahkan app ke server agent">ganti branch nonaktif (legacy lokal)</span>
 <?php endif; ?>
         </dd>
       </div>

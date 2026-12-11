@@ -3,6 +3,9 @@ $pageTitle = $app['name'] . ' · Versi';
 $active = 'apps';
 $status = $app['status'] ?? 'unknown';
 $isBusy = in_array($status, ['deploying'], true);
+// App legacy lokal (dashboard = control plane): rollback = deploy ulang →
+// tombol dinonaktifkan. Server tetap penolak utama (PlacementPolicy).
+$isLegacyLocal = app_is_legacy_local($app);
 
 $breadcrumbs = [
     ['label' => 'Apps', 'href' => '/apps'],
@@ -81,8 +84,9 @@ $breadcrumbs = [
         $hBadge = in_array($hStatus, ['success', 'restored'], true) ? 'running' : ($hStatus === 'error' ? 'error' : 'stopped');
         $hMsg = (string) ($h['message'] ?? '');
         $isActive = $hSha !== '' && $hSha === $activeSha;
-        $canRollback = in_array($hStatus, ['success', 'restored'], true) && !$isActive && !$isBusy
+        $canRollbackCandidate = in_array($hStatus, ['success', 'restored'], true) && !$isActive && !$isBusy
             && app_can('deploy', $app);
+        $canRollback = $canRollbackCandidate && !$isLegacyLocal;
       ?>
       <tr class="<?= $isActive ? 'table-active' : '' ?>">
         <td class="small">
@@ -102,6 +106,9 @@ $breadcrumbs = [
               <input type="hidden" name="ref" value="<?= e($hSha) ?>">
               <button class="btn btn-outline-warning btn-sm"><?= svg_icon('rotate-left') ?> Rollback</button>
             </form>
+          <?php elseif ($canRollbackCandidate && $isLegacyLocal): ?>
+            <button type="button" class="btn btn-outline-warning btn-sm" disabled aria-disabled="true"
+                    title="App legacy lokal: rollback tidak tersedia — pindahkan app ke server agent"><?= svg_icon('rotate-left') ?> Rollback</button>
           <?php elseif ($isActive): ?>
             <span class="text-muted small">versi aktif</span>
           <?php else: ?>

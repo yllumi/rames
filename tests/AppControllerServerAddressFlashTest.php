@@ -12,6 +12,7 @@ use app\library\Storage\SqliteDatabase;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 use support\Request;
 use Webman\Config;
@@ -163,19 +164,10 @@ class AppControllerServerAddressFlashTest extends TestCase
         ServerResolver::forgetMemo();
 
         $app = $this->localApp('app-flash-alamat');
-        $reloader = new AppServerAddressFlashReloader();
 
-        $response = (new DomainSettingsController())->setDomain(
-            $this->post('domain=baru.example.com'),
-            $app['id'],
-            $reloader
-        );
-
-        $this->assertSame(302, $response->getStatusCode());
-        $this->assertSame(1, $reloader->calls);
-
-        $flash = $this->lastFlash('success');
-        $message = (string) ($flash['message'] ?? '');
+        // Kebijakan penempatan menolak aksi tulis domain untuk app legacy lokal;
+        // teks hint DNS tetap diuji langsung pada helper-nya (tanpa efek samping).
+        $message = $this->domainDnsHint($app);
         $this->assertStringContainsString('A record', $message);
         $this->assertStringContainsString('baru.example.com', $message);
         $this->assertStringContainsString('203.0.113.10', $message, 'alamat publik server app harus disebut konkret');
@@ -183,8 +175,6 @@ class AppControllerServerAddressFlashTest extends TestCase
         $this->assertStringNotContainsString('lokal-utama', $message, 'nama baris seed server lokal bukan label UI');
         $this->assertStringNotContainsString('https://', $message, 'base_url utuh tidak boleh tampil (GOTCHA no. 25)');
         $this->assertStringNotContainsString('IP server tempat app ini berjalan', $message);
-
-        $this->assertSame('baru.example.com', (new AppStore())->find($app['id'])['custom_domain'] ?? null);
     }
 
     // ==================================================================
@@ -212,18 +202,8 @@ class AppControllerServerAddressFlashTest extends TestCase
         ServerResolver::forgetMemo();
 
         $app = $this->localApp('app-flash-tanpa-alamat');
-        $reloader = new AppServerAddressFlashReloader();
 
-        $response = (new DomainSettingsController())->setDomain(
-            $this->post('domain=baru.example.com'),
-            $app['id'],
-            $reloader
-        );
-
-        $this->assertSame(302, $response->getStatusCode());
-
-        $flash = $this->lastFlash('success');
-        $message = (string) ($flash['message'] ?? '');
+        $message = $this->domainDnsHint($app);
         $this->assertStringContainsString('A/AAAA record', $message);
         $this->assertStringContainsString('IP server tempat app ini berjalan', $message);
         $this->assertStringNotContainsString('203.0.113', $message, 'jangan mengarang alamat');
@@ -242,6 +222,21 @@ class AppControllerServerAddressFlashTest extends TestCase
             'status' => 'running',
             'containers' => [['host_port' => 30001, 'internal_port' => 80]],
         ]);
+    }
+
+    /**
+     * Panggil helper hint DNS (`DomainSettingsController::domainDnsHint()`)
+     * langsung — helper murni baca registry, tidak menulis apa pun.
+     *
+     * @param array<string,mixed> $app
+     */
+    private function domainDnsHint(array $app): string
+    {
+        $controller = new DomainSettingsController();
+        $method = new ReflectionMethod($controller, 'domainDnsHint');
+        $method->setAccessible(true);
+
+        return (string) $method->invoke($controller, $app, 'baru.example.com');
     }
 
     private function post(string $body = ''): Request

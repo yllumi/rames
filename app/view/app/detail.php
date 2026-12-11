@@ -51,6 +51,8 @@ include app_path() . '/view/app/partials/detail-setup.php'; ?>
     <?php endif; ?>
     <?php if ($isRemoteServer): ?>
       <span class="badge text-bg-info" title="App berjalan di server agent — deploy, terminal, log, dan backup dijalankan di server itu">Server: <?= e($appServerName) ?></span>
+    <?php elseif ($isLegacyLocal): ?>
+      <span class="badge text-bg-warning" title="App berjalan di server lokal (dashboard) — scope legacy: dashboard tidak lagi men-deploy app di sini">lokal (legacy)</span>
     <?php endif; ?>
   </div>
   <?php if ((($guideHtml ?? '') !== '') || ($logContainer !== null && $logContainer !== '')): ?>
@@ -71,6 +73,22 @@ include app_path() . '/view/app/partials/detail-setup.php'; ?>
   <div class="alert alert-info py-2 small" role="alert">
     Anda punya akses <strong>read-only</strong> (Viewer) ke app ini — hanya bisa melihat status,
     riwayat deploy, dan konfigurasi. Hubungi pemilik app untuk mengubah akses.
+  </div>
+<?php endif; ?>
+
+<?php if ($isLegacyLocal): ?>
+  <div class="alert alert-warning d-flex align-items-start gap-2" role="alert" id="legacy-local-notice">
+    <?= svg_icon('move') ?>
+    <div class="flex-grow-1">
+      <strong>App berjalan di scope lokal (legacy).</strong>
+      Dashboard sekarang hanya <em>control plane</em> — tidak lagi men-deploy app.
+      Yang tersedia di sini: melihat detail &amp; status, stop/start, logs, terminal, files,
+      backup/restore volume, dan hapus app.
+      Deploy, rebuild, rollback, ganti branch, serta perubahan compose/env/limits/ports/network/nama container/domain/SSL
+      (subdomain, custom domain, domain tambahan, rute proxy, batas unggah) dinonaktifkan.
+      Untuk mengelola app ini sepenuhnya, <strong>pindahkan app ke server agent</strong>
+      lewat halaman <a href="/servers">Servers</a>.
+    </div>
   </div>
 <?php endif; ?>
 
@@ -147,7 +165,15 @@ $statusNoticeTitle = match ($appStage) {
 <?php if (!$isBusy && $canOperate): ?>
 <div class="d-flex flex-wrap gap-2 mb-4<?= $isImported ? ' align-items-center' : '' ?>" id="app-actions">
 <?php if (!$isImported): ?>
-  <form method="post" action="/apps/<?= e($app['id']) ?>/rebuild" id="rebuild-form"><?= csrf_field() ?><button id="rebuild-btn" class="btn btn-outline-secondary btn-sm"<?= $isCompose ? ' title="Ciptakan ulang container dari file compose & image lokal (tanpa build)"' : '' ?>><?= svg_icon('refresh') ?> <?= $isCompose ? 'Deploy Ulang' : 'Rebuild' ?></button></form>
+  <?php
+  // App legacy lokal: tombol deploy/rebuild dinonaktifkan (server tetap menolak
+  // lewat PlacementPolicy). Handler AJAX di `detail-scripts-inline.php` tetap
+  // terpasang, tetapi tombol disabled tidak pernah memicu submit.
+  $__rebuildTitle = $isLegacyLocal
+      ? 'App legacy lokal: deploy/rebuild tidak tersedia — pindahkan app ke server agent'
+      : ($isCompose ? 'Ciptakan ulang container dari file compose & image lokal (tanpa build)' : '');
+  ?>
+  <form method="post" action="/apps/<?= e($app['id']) ?>/rebuild" id="rebuild-form"><?= csrf_field() ?><button id="rebuild-btn" class="btn btn-outline-secondary btn-sm"<?php if ($isLegacyLocal): ?> disabled aria-disabled="true"<?php endif; ?><?= $__rebuildTitle !== '' ? ' title="' . e($__rebuildTitle) . '"' : '' ?>><?= svg_icon('refresh') ?> <?= $isCompose ? 'Deploy Ulang' : 'Rebuild' ?></button></form>
 <?php endif; ?>
 
   <?php if ($status === 'running'): ?>

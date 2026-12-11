@@ -60,7 +60,7 @@ $__tab = static function (string $key, string $label, int $count) use ($__scope,
 <div class="page-head d-flex flex-wrap justify-content-between align-items-end gap-3 mb-3">
   <div>
     <h1 class="h3 mb-1">Apps<?php if ($__filterActive): ?> <span class="badge text-bg-secondary align-middle"><?= (int) $__activeFilterCount ?> filter aktif</span><?php endif; ?></h1>
-    <p class="text-muted mb-0">Kelola project Docker yang di-deploy dari repo Git.</p>
+    <p class="text-muted mb-0">Kelola project Docker. App di-deploy di <strong>server agent</strong> — app di server lokal bersifat <em>legacy</em> (hanya lihat, stop/start, logs, terminal, files).</p>
   </div>
   <?php // Pemilih mode tampilan hanya berguna bila ada app; tanpa app cukup tombol Create. 
   ?>
@@ -275,7 +275,7 @@ $__tab = static function (string $key, string $label, int $count) use ($__scope,
                   <span class="badge badge-deploying" title="App berjalan di server agent, bukan di host dashboard">agent</span>
                   <span class="mono d-block text-nowrap"><?= e($__card['serverName']) ?></span>
                 <?php else: ?>
-                  <span class="text-muted" title="App berjalan di host dashboard (server lokal)">lokal</span>
+                  <span class="badge text-bg-warning" title="App berjalan di host dashboard (server lokal) — scope legacy: dashboard tidak lagi men-deploy app di sini; pindahkan app ke server agent">lokal (legacy)</span>
                 <?php endif; ?>
               </td>
               <td>
@@ -352,7 +352,7 @@ $__tab = static function (string $key, string $label, int $count) use ($__scope,
                   <span class="mono small text-nowrap"><?= e($__card['serverName']) ?></span>
                 <?php endif; ?>
               <?php else: ?>
-                <span class="text-muted small" title="App berjalan di host dashboard (server lokal)">lokal</span>
+                <span class="badge text-bg-warning" title="App berjalan di host dashboard (server lokal) — scope legacy: dashboard tidak lagi men-deploy app di sini; pindahkan app ke server agent">lokal (legacy)</span>
               <?php endif; ?>
             </div>
             <div class="small mb-2">

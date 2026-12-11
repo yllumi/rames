@@ -34,6 +34,11 @@ use RuntimeException;
  * sama** (konsolidasi dashboard baru + agent B yang berjalan di satu Docker
  * daemon).
  *
+ * @deprecated Dashboard tidak lagi menjadi target deploy — `localize`
+ *             berlawanan arah dengan aturan produk (arah resmi `agentify`
+ *             menyusul). Subcommand CLI `localize` menolak dengan exit 2;
+ *             kelas ini dipertahankan hanya untuk kompatibilitas/tes.
+ *
  * Bedanya dengan {@see MigrationService}: target bukan host lain, jadi data
  * **named volume** tidak perlu dipindahkan — nama project compose app tidak
  * berubah, sehingga volume lama otomatis dipakai deploy lokal. Yang dipindahkan

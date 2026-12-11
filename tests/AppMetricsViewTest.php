@@ -119,9 +119,21 @@ final class AppMetricsViewTest extends TestCase
         $html = $this->render(['abilities' => ['deploy' => true]]);
 
         self::assertStringContainsString('href="#branch-change-modal" data-bs-toggle="modal"', $html);
-        self::assertStringContainsString('Ganti Branch', $html);
+        self::assertStringContainsString('>ganti branch</a>', $html);
         self::assertStringNotContainsString('<button type="button" class="btn btn-outline-secondary btn-sm"', $html);
         self::assertStringNotContainsString('name="branch"', $html);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testBranchDinonaktifkanUntukAppLegacyLokal(): void
+    {
+        // Dashboard = control plane: app di server lokal (legacy) tidak boleh
+        // switch branch (itu deploy ulang) — link modal hilang, diganti catatan.
+        $html = $this->render(['abilities' => ['deploy' => true], 'isLegacyLocal' => true]);
+
+        self::assertStringNotContainsString('href="#branch-change-modal"', $html);
+        self::assertStringContainsString('ganti branch nonaktif (legacy lokal)', $html);
     }
 
     #[RunInSeparateProcess]

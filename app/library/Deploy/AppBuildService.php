@@ -90,6 +90,15 @@ final class AppBuildService
             throw new AppBuildBlocked($blocked);
         }
 
+        // Dashboard = control plane: rebuild app legacy scope `local` dilarang
+        // (spawner juga menjaga; dicek di sini supaya status tidak terlanjur
+        // berubah menjadi `deploying` sebelum worker ditolak).
+        try {
+            PlacementPolicy::assertWorkerMode($app, 'rebuild');
+        } catch (RuntimeException $e) {
+            throw new AppBuildBlocked($e->getMessage());
+        }
+
         if ($guard !== null) {
             $guard();
         }
@@ -102,14 +111,24 @@ final class AppBuildService
             $s['error'] = null;
         });
 
-        if (!$this->spawner()->spawn($id, 'rebuild', null, $actorId)) {
+        try {
+            $spawned = $this->spawner()->spawn($id, 'rebuild', null, $actorId);
+        } catch (RuntimeException $e) {
+            // Spawner melempar app hilang/mode dilarang SEBELUM proses dibuat.
+            // Terjemahkan menjadi kegagalan terstruktur (bukan 500) setelah
+            // memulihkan status app yang sempat ditandai `deploying`.
+            $spawned = false;
+            $spawnError = $e->getMessage();
+        }
+
+        if (!$spawned) {
             $store->update($id, static function (array &$s): void {
                 $s['status'] = 'error';
                 $s['stage'] = null;
                 $s['message'] = 'Gagal menjalankan worker rebuild.';
                 $s['error'] = 'Gagal spawn worker rebuild.';
             });
-            throw new AppBuildBlocked(self::SPAWN_FAILED_MESSAGE);
+            throw new AppBuildBlocked($spawnError ?? self::SPAWN_FAILED_MESSAGE);
         }
 
         return [

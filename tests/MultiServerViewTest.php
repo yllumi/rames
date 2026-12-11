@@ -149,6 +149,14 @@ class MultiServerViewTest extends TestCase
                     return true;
                 }
             }
+            if (!function_exists('app_is_legacy_local')) {
+                function app_is_legacy_local(array $app): bool
+                {
+                    // Stub smoke render: app tanpa `server_id`/`server_id=local`
+                    // = scope lokal (legacy) — sama dengan PlacementPolicy.
+                    return !isset($app['server_id']) || (string) $app['server_id'] === 'local';
+                }
+            }
             if (!function_exists('app_role_label')) {
                 function app_role_label(?string $role): string
                 {
@@ -541,7 +549,7 @@ class MultiServerViewTest extends TestCase
         $html = $this->renderView('app/detail.php', $this->detailVars($app));
 
         self::assertStringNotContainsString('badge text-bg-info">Server:', $html);
-        self::assertMatchesRegularExpression('/<dt class="k">Server<\/dt>[\s\S]{0,400}>lokal</', $html);
+        self::assertMatchesRegularExpression('/<dt class="k">Server<\/dt>[\s\S]{0,400}>lokal \(legacy\)</', $html);
         self::assertStringContainsString('server tempat app ini berjalan (server lokal)', $html);
 
         $this->assertNoSecretLeak($html);

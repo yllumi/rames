@@ -26,6 +26,13 @@ $canFiles = (bool) ($abilities['files'] ?? false);
 // App mode compose = dibuat dari file docker-compose.yml (tanpa repo Git),
 // sumbernya bisa diedit lewat tab Compose (tanpa rollback/checkpoint Git).
 $isCompose = \app\library\Deploy\ComposeSource::isCompose($app);
+
+// Kebijakan penempatan (dashboard = control plane): app di server lokal adalah
+// **legacy** — hanya detail + siklus hidup dasar (stop/start, logs, terminal,
+// files, backup/restore volume, delete) yang tersedia. Partial memakai flag ini
+// untuk menonaktifkan tombol deploy/apply; server tetap penolak utama
+// (`PlacementPolicy::assertWorkerMode()`), jadi view hanya menyelaraskan tampilan.
+$isLegacyLocal = app_is_legacy_local($app);
 // App hasil impor project compose eksternal: Rames hanya memantau (tanpa
 // deploy/rebuild/compose/env/limits/network). Default defensif bila controller
 // tidak mengirim `$imported`.

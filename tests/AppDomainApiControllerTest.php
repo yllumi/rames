@@ -4,15 +4,20 @@ declare(strict_types=1);
 namespace Tests;
 
 use app\controller\api\AppApiController;
+use app\library\Agent\AgentClient;
 use app\library\Api\ApiKeyAuth;
 use app\library\Auth\UserStore;
-use app\library\Domain\AppDomainService;
+use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\ServerResolver;
+use app\library\Domain\AppDomainService;
 use app\library\Nginx\NginxReloader;
 use app\library\SSL\SslActivationService;
 use app\library\SSL\SslQueue;
 use app\library\Storage\AppStore;
+use app\library\Storage\ServerStore;
 use app\library\Storage\SqliteDatabase;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Psr7\Response as PsrResponse;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use support\Request;
@@ -41,6 +46,78 @@ final class AppDomainApiReloader extends NginxReloader
 }
 
 /**
+ * Agent palsu: menjawab siklus job (`POST /jobs` → status → log) tanpa jaringan
+ * dan merekam op yang diterima. `$failOps` = op yang jobnya berakhir `error`.
+ */
+final class AppDomainApiFakeAgent
+{
+    /** @var array<int,array{method:string,path:string,body:string}> */
+    public array $calls = [];
+
+    /** @var array<string,string> op => pesan error */
+    public array $failOps = [];
+
+    private int $seq = 0;
+
+    /** @var array<string,string> job_id => op */
+    private array $jobOps = [];
+
+    /** @return array<int,string> */
+    public function ops(): array
+    {
+        $ops = [];
+        foreach ($this->calls as $call) {
+            if ($call['path'] !== '/jobs' || $call['method'] !== 'POST') {
+                continue;
+            }
+            $decoded = json_decode($call['body'], true);
+            $ops[] = is_array($decoded) ? (string) ($decoded['op'] ?? '') : '';
+        }
+
+        return $ops;
+    }
+
+    public function __invoke(object $request, array $options): mixed
+    {
+        /** @var \Psr\Http\Message\RequestInterface $request */
+        $method = $request->getMethod();
+        $path = $request->getUri()->getPath();
+        $body = (string) $request->getBody();
+        $this->calls[] = ['method' => $method, 'path' => $path, 'body' => $body];
+
+        if ($method === 'POST' && $path === '/jobs') {
+            $decoded = json_decode($body, true);
+            $op = is_array($decoded) ? (string) ($decoded['op'] ?? '') : '';
+            $id = 'job' . (++$this->seq);
+            $this->jobOps[$id] = $op;
+
+            return Create::promiseFor($this->json(['code' => 0, 'job_id' => $id, 'op' => $op, 'log_offset' => 0]));
+        }
+
+        if ($method === 'GET' && preg_match('#^/jobs/([A-Za-z0-9_-]+)$#', $path, $match) === 1) {
+            $op = $this->jobOps[$match[1]] ?? '';
+            if (isset($this->failOps[$op])) {
+                return Create::promiseFor($this->json(['code' => 0, 'job' => ['status' => 'error', 'error' => $this->failOps[$op]]]));
+            }
+
+            return Create::promiseFor($this->json(['code' => 0, 'job' => ['status' => 'done']]));
+        }
+
+        if ($method === 'GET' && str_ends_with($path, '/log')) {
+            return Create::promiseFor(new PsrResponse(200, ['Content-Type' => 'text/plain'], ''));
+        }
+
+        return Create::promiseFor(new PsrResponse(404, ['Content-Type' => 'application/json'], '{"code":1,"error":"tidak ada"}'));
+    }
+
+    /** @param array<string,mixed> $payload */
+    private function json(array $payload): PsrResponse
+    {
+        return new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode($payload));
+    }
+}
+
+/**
  * Endpoint domain pada API eksternal (`/api/v1/apps/{slug}/domains|domain`):
  *
  *  - `GET` status domain yang sudah diset (subdomain, utama, alias + SSL);
@@ -54,9 +131,16 @@ final class AppDomainApiReloader extends NginxReloader
  */
 class AppDomainApiControllerTest extends TestCase
 {
+    private const AGENT_ID = 'vps-domain-api';
+
     private string $tmp = '';
 
     private string $db = '';
+
+    private AppDomainApiFakeAgent $agent;
+
+    /** @var array<string,mixed> */
+    private array $server = [];
 
     private UserStore $users;
 
@@ -102,6 +186,25 @@ class AppDomainApiControllerTest extends TestCase
         $this->apps = new AppStore($this->db);
         $this->reloader = new AppDomainApiReloader();
         $this->queue = new SslQueue(new SqliteDatabase($this->db));
+
+        // App uji di server agent (dashboard = control plane: app legacy lokal
+        // read-only). Domain dasar `example.org` menjaga FQDN subdomain.
+        $servers = new ServerStore($this->db);
+        $servers->local();
+        $this->server = $servers->create([
+            'id' => self::AGENT_ID,
+            'name' => self::AGENT_ID,
+            'kind' => 'agent',
+            'enabled' => true,
+            'domain' => 'example.org',
+            'base_url' => 'https://127.0.0.1:8443',
+            'token' => 'tok-uji',
+            'tls_cert_pem' => $this->selfSignedPem(),
+            'status' => 'online',
+            'capabilities' => DeployWorkerLauncher::MODES,
+        ]);
+        ServerResolver::forgetMemo();
+        $this->agent = new AppDomainApiFakeAgent();
     }
 
     protected function tearDown(): void
@@ -164,12 +267,12 @@ class AppDomainApiControllerTest extends TestCase
         $this->assertSame('app.example.com', $payload['data']['domains']['primary']['domain']);
         $this->assertSame('redirect', $payload['data']['domains']['subdomain']['role']);
         $this->assertSame([], $payload['data']['warnings']);
-        $this->assertSame(1, $this->reloader->calls);
+        $this->assertSame(0, $this->reloader->calls, 'host lokal tidak boleh disentuh');
+        $this->assertSame(['nginx_write', 'nginx_reload'], $this->agent->ops(), 'vhost + reload dikerjakan di agent');
 
         $saved = $this->apps->find($app['id']);
         $this->assertSame('app.example.com', $saved['custom_domain']);
         $this->assertSame('disabled', $saved['custom_ssl_status']);
-        $this->assertFileExists($this->tmp . '/nginx/conf/demo.conf');
     }
 
     public function testSetPrimaryDomainSameValueIsIdempotent(): void
@@ -251,7 +354,8 @@ class AppDomainApiControllerTest extends TestCase
         $this->assertTrue($payload['data']['changed']);
         $this->assertNull($payload['data']['domains']['primary']);
         $this->assertSame('serve', $payload['data']['domains']['subdomain']['role']);
-        $this->assertSame(1, $this->reloader->calls);
+        $this->assertSame(0, $this->reloader->calls, 'host lokal tidak boleh disentuh');
+        $this->assertSame(['ssl_revoke', 'nginx_write', 'nginx_reload'], $this->agent->ops());
 
         $saved = $this->apps->find($app['id']);
         $this->assertNull($saved['custom_domain']);
@@ -298,7 +402,12 @@ class AppDomainApiControllerTest extends TestCase
         $this->assertTrue($removedPayload['data']['changed']);
         $this->assertSame([], $removedPayload['data']['domains']['aliases']);
         $this->assertSame([], $this->apps->find($app['id'])['custom_domains']);
-        $this->assertSame(3, $this->reloader->calls);
+        $this->assertSame(0, $this->reloader->calls, 'host lokal tidak boleh disentuh');
+        $this->assertSame(
+            ['nginx_write', 'nginx_reload', 'nginx_write', 'nginx_reload', 'ssl_revoke', 'nginx_write', 'nginx_reload'],
+            $this->agent->ops(),
+            'tambah/ubah/hapus alias semuanya dieksekusi di server agent'
+        );
     }
 
     public function testAddAliasRejectsDuplicate(): void
@@ -383,8 +492,8 @@ class AppDomainApiControllerTest extends TestCase
     public function testNginxWriteFailureIsReportedAsWarningWithoutRollback(): void
     {
         $app = $this->createApp('demo');
-        file_put_contents($this->tmp . '/blocker', 'x');
-        $this->useConfig(['nginx_conf_path' => $this->tmp . '/blocker/conf']);
+        // Kegagalan vhost DI SERVER AGENT (bukan path lokal control plane).
+        $this->agent->failOps['nginx_write'] = 'nginx agent menolak config';
 
         $response = $this->controller()->setPrimaryDomain(
             $this->json('PUT', '/api/v1/apps/demo/domain', ['domain' => 'app.example.com']),
@@ -531,13 +640,97 @@ class AppDomainApiControllerTest extends TestCase
         $this->assertStringContainsString('bukan domain publik', (string) $payload['error']);
     }
 
+    /**
+     * Klien agent dengan transport Guzzle palsu (tanpa jaringan, tanpa
+     * menyentuh `runtime/agent-tls` repo).
+     */
+    private function agentClient(): AgentClient
+    {
+        return new AgentClient(
+            $this->server,
+            $this->agent,
+            AgentClient::DEFAULT_TIMEOUT,
+            new \app\library\Agent\TlsPinMaterializer($this->tmp . '/agent-tls')
+        );
+    }
+
+    /** Sertifikat self-signed sekali pakai (pola `AgentClientTest`). */
+    private function selfSignedPem(): string
+    {
+        $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        $csr = openssl_csr_new(['commonName' => 'agent.test'], $key, ['digest_alg' => 'sha256']);
+        $cert = openssl_csr_sign($csr, null, $key, 365, ['digest_alg' => 'sha256']);
+        openssl_x509_export($cert, $pem);
+
+        return (string) $pem;
+    }
+
+    /**
+     * Kebijakan penempatan: app legacy scope `local` tetap bisa **membaca**
+     * status domain, tetapi semua aksi tulis ditolak (data & host utuh).
+     */
+    public function testLegacyLocalAppDomainWritesAreRejectedButStatusIsReadable(): void
+    {
+        $app = $this->apps->create([
+            'name' => 'legacy-app',
+            'server_id' => \app\library\Storage\ServerStore::LOCAL_ID,
+            'owner_id' => 'owner-other',
+            'status' => 'running',
+            'containers' => [['host_port' => 30001, 'internal_port' => 80]],
+        ]);
+
+        $status = $this->controller()->domains($this->get('/api/v1/apps/legacy-app/domains'), 'legacy-app');
+        $this->assertSame(200, $status->getStatusCode(), 'baca status tetap boleh');
+
+        $response = $this->controller()->setPrimaryDomain(
+            $this->json('PUT', '/api/v1/apps/legacy-app/domain', ['domain' => 'app.example.com']),
+            'legacy-app'
+        );
+        $payload = json_decode($response->rawBody(), true);
+
+        $this->assertSame(422, $response->getStatusCode());
+        $this->assertSame('validation_failed', $payload['reason']);
+        $this->assertStringContainsString('server lokal (legacy)', (string) $payload['error']);
+        $this->assertStringContainsString('Pindahkan app ke server agent', (string) $payload['error']);
+        $this->assertSame([], $this->agent->ops(), 'agent tidak dipanggil');
+        $this->assertSame(0, $this->reloader->calls, 'host lokal tidak disentuh');
+        $this->assertArrayNotHasKey('custom_domain', $this->apps->find($app['id']));
+    }
+
+    /**
+     * `SslActivationService::request()` menolak app legacy scope `local`
+     * sebagai penolakan terstruktur (`placement_forbidden`) — store tidak
+     * berubah, tanpa job antrean, tanpa panggilan agent/reloader.
+     */
+    public function testSslRequestRejectsLegacyLocalAppWithoutQueueOrStoreChange(): void
+    {
+        $app = $this->apps->create([
+            'name' => 'legacy-ssl',
+            'server_id' => \app\library\Storage\ServerStore::LOCAL_ID,
+            'owner_id' => 'owner-other',
+            'status' => 'running',
+            'containers' => [['host_port' => 30001, 'internal_port' => 80]],
+        ]);
+        $before = $this->apps->find($app['id']);
+
+        $result = (new SslActivationService($this->apps, $this->queue))->request($app, 'legacy-ssl.example.org');
+
+        $this->assertFalse($result['ok']);
+        $this->assertSame('placement_forbidden', $result['reason']);
+        $this->assertStringContainsString('server lokal (legacy)', (string) $result['error']);
+        $this->assertSame(0, $this->queue->queueSize(), 'tidak boleh ada job SSL untuk app legacy lokal');
+        $this->assertSame($before, $this->apps->find($app['id']), 'store tidak boleh berubah');
+        $this->assertSame([], $this->agent->ops(), 'agent tidak dipanggil');
+        $this->assertSame(0, $this->reloader->calls, 'host lokal tidak disentuh');
+    }
+
     private function controller(): AppApiController
     {
         return new AppApiController(
             $this->apps,
             null,
             new ApiKeyAuth($this->users),
-            new AppDomainService($this->apps, $this->reloader),
+            new AppDomainService($this->apps, $this->reloader, $this->agentClient()),
             new SslActivationService($this->apps, $this->queue)
         );
     }
@@ -548,7 +741,7 @@ class AppDomainApiControllerTest extends TestCase
      *
      * @return array<string,mixed>
      */
-    private function createApp(string $name, string $serverId = 'local'): array
+    private function createApp(string $name, string $serverId = self::AGENT_ID): array
     {
         return $this->apps->create([
             'name' => $name,

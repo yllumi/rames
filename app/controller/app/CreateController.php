@@ -8,10 +8,10 @@ use app\library\Auth\ServerAccess;
 use app\library\Billing\BillingGate;
 use app\library\Billing\CreditAccount;
 use app\library\Billing\Pricing;
-use app\library\Deploy\AppDirectory;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\EnvTemplate;
 use app\library\Deploy\LocalProjectFolder;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Deploy\ServerResolver;
 use app\library\Deploy\SubdomainManager;
 use app\library\Docker\ComposeParser;
@@ -42,18 +42,27 @@ class CreateController extends AppArtifactControllerBase
     private const REPO_ANALYSIS_DIR = 'rames-agent-repo-analysis';
 
     /**
+     * Pesan kebijakan untuk endpoint legacy "Folder project" (lihat
+     * {@see self::folderPreview()}). Satu sumber teks supaya tes & UI memakai
+     * kalimat yang sama.
+     */
+    public const FOLDER_MODE_WITHDRAWN_MESSAGE = 'Mode "Folder project" tidak lagi didukung: app hanya di-deploy di server agent — '
+        . 'dashboard ini adalah control plane. Gunakan wizard Clone repo Git, Compose, atau Template.';
+
+    /**
      * Server target pembuatan app — **satu pintu** untuk seluruh wizard create
      * (git/compose/template/konfirmasi).
      *
      * Kontrak (plan §4/§4.2 + keputusan user §9.3, misi `ms-f1-create-server`
      * dan misi grant pemilihan server per user):
-     *  1. `server_id` kosong/`local` ⇒ server lokal — perilaku lama persis;
-     *  2. pemilihan server selain server lokal divalidasi **satu pintu**
-     *     `ServerAccess::maySelect()`: admin boleh semua; pemegang grant
-     *     `server_select` boleh server di allowlist (allowlist kosong = semua);
-     *     non-grant ditolak **sebelum** id-nya dicari, sehingga keberadaan
-     *     server lain tidak bocor (pesan generik — bukan "server tidak
-     *     dikenal", dan **tidak** diam-diam memakai server lokal);
+     *  1. **target wajib server `kind=agent`** — dashboard = control plane dan
+     *     tidak lagi men-deploy app. `server_id` kosong/`local` ⇒ galat
+     *     ({@see PlacementPolicy::assertAgentTarget()}), bukan default lokal;
+     *  2. pemilihan server divalidasi **satu pintu** `ServerAccess::maySelect()`:
+     *     admin boleh semua; pemegang grant `server_select` boleh server di
+     *     allowlist (allowlist kosong = semua); non-grant ditolak **sebelum**
+     *     id-nya dicari, sehingga keberadaan server lain tidak bocor (pesan
+     *     generik — bukan "server tidak dikenal");
      *  3. id tidak dikenal ⇒ `ServerResolver::resolve()` melempar (`fail-fast` —
      *     tidak pernah jatuh ke server lokal);
      *  4. server dinonaktifkan / offline / agent tanpa capability dasar ⇒
@@ -62,13 +71,15 @@ class CreateController extends AppArtifactControllerBase
      *
      * Tanpa efek samping: tidak menyentuh store app & tidak menulis berkas.
      * Seluruh keputusan hak ada di `ServerAccess`, kesiapan server di
-     * `ServerResolver`; controller hanya mediator.
+     * `ServerResolver`, kebijakan penempatan di `PlacementPolicy`; controller
+     * hanya mediator.
      *
-     * @param string             $requestedId `server_id` mentah dari request (''/absen = lokal)
+     * @param string             $requestedId `server_id` mentah dari request (''/absen = belum dipilih)
      * @param array|null         $user        user login (`current_user()`)
      * @param ServerResolver|null $resolver  seam uji (store temp)
-     * @return array<string,mixed> dokumen server target
-     * @throws RuntimeException server tidak boleh dipilih / tidak dikenal / belum siap
+     * @return array<string,mixed> dokumen server target (selalu `kind=agent`)
+     * @throws RuntimeException server tidak boleh dipilih / tidak dikenal /
+     *                          belum siap / bukan server agent
      */
     protected function resolveCreateServer(string $requestedId, ?array $user, ?ServerResolver $resolver = null): array
     {
@@ -83,6 +94,10 @@ class CreateController extends AppArtifactControllerBase
         $server = ($resolver ?? new ServerResolver())->resolve($requested);
         ServerResolver::assertReadyForCreate($server);
 
+        // Dashboard = control plane: app baru hanya boleh dibuat di server
+        // `kind=agent`. Kosong/`local` ⇒ galat (tidak pernah jatuh ke lokal).
+        PlacementPolicy::assertAgentTarget($server, 'membuat app baru');
+
         return $server;
     }
 
@@ -90,17 +105,22 @@ class CreateController extends AppArtifactControllerBase
      * Konteks server untuk form wizard — **kontrak view** (dipakai misi
      * Frontend UI; jangan mengganti nama field tanpa memberi tahu):
      *
-     *  - `servers`          : daftar pilihan server yang boleh dipakai user ini.
-     *                         Admin ⇒ seluruh registry; pemegang grant
-     *                         `server_select` ⇒ server lokal + allowlist
-     *                         (`ServerAccess::selectableServers()`); user tanpa
-     *                         grant ⇒ **hanya server lokal** (nama/host server
-     *                         lain tidak pernah dikirim ke browser). Setiap
-     *                         entri = `ServerResolver::option()` (`id`, `name`,
-     *                         `kind`, `domain`, `enabled`, `status`,
-     *                         `capabilities` — tanpa token/PEM/base_url/rates).
-     *  - `selectedServerId` : id server terpilih (default server lokal;
-     *                         diabaikan bila tidak ada di daftar pilihan).
+     *  - `servers`          : daftar pilihan server yang boleh dipakai user ini —
+     *                         **hanya `kind=agent`**. Dashboard = control plane:
+     *                         app baru tidak boleh dibuat di server lokal, jadi
+     *                         baris `local`/non-agent tidak pernah dikirim ke
+     *                         view (penyaringan di server, bukan tombol yang
+     *                         disembunyikan). Admin ⇒ seluruh agent di registry;
+     *                         pemegang grant `server_select` ⇒ agent yang lolos
+     *                         allowlist; user tanpa grant ⇒ **daftar kosong**
+     *                         (nama/host server lain tidak pernah dikirim ke
+     *                         browser). Setiap entri = `ServerResolver::option()`
+     *                         (`id`, `name`, `kind`, `domain`, `enabled`,
+     *                         `status`, `capabilities` — tanpa token/PEM/base_url/
+     *                         rates). Server tetap penolak utama
+     *                         (`PlacementPolicy::assertAgentTarget()`).
+     *  - `selectedServerId` : id agent terpilih; pilihan yang tidak ada di daftar
+     *                         jatuh ke agent pertama ('' bila belum ada agent).
      *  - `canSelectServer`  : `ServerAccess::canSelectServer(current_user())` —
      *                         UI boleh menyembunyikan selektor, server tetap
      *                         sumber kebenaran.
@@ -115,26 +135,28 @@ class CreateController extends AppArtifactControllerBase
         $resolver ??= new ServerResolver();
         $canSelect = ServerAccess::canSelectServer($user);
 
+        // Hanya server `kind=agent` yang ditawarkan (dashboard = control plane).
+        $onlyAgents = static function (array $list): array {
+            return array_values(array_filter($list, static function (mixed $server): bool {
+                if (!is_array($server)) {
+                    return false;
+                }
+
+                return strtolower(trim((string) ($server['kind'] ?? ''))) === 'agent';
+            }));
+        };
+
         $servers = $canSelect
             ? array_map(
                 static fn (array $server): array => ServerResolver::option($server),
-                ServerAccess::selectableServers($resolver->all(), $user)
+                $onlyAgents(ServerAccess::selectableServers($resolver->all(), $user))
             )
-            : [ServerResolver::option($resolver->local())];
+            : [];
 
-        // Baris server lokal wajib ada di daftar (ia pilihan default) — registry
-        // yang kehilangan baris lokal di-self-heal di sini, bukan menghasilkan
-        // select tanpa opsi terpilih.
-        if ($canSelect && !in_array(ServerStore::LOCAL_ID, array_column($servers, 'id'), true)) {
-            array_unshift($servers, ServerResolver::option($resolver->local()));
-        }
-
-        $selected = AppStore::normalizeServerId($selectedServerId);
-        if ($selected !== ServerStore::LOCAL_ID) {
-            $allowed = array_column($servers, 'id');
-            if (!$canSelect || !in_array($selected, $allowed, true)) {
-                $selected = ServerStore::LOCAL_ID;
-            }
+        $selected = trim($selectedServerId);
+        $allowed = array_column($servers, 'id');
+        if ($selected === '' || !$canSelect || !in_array($selected, $allowed, true)) {
+            $selected = (string) ($allowed[0] ?? '');
         }
 
         return [
@@ -160,13 +182,13 @@ class CreateController extends AppArtifactControllerBase
     {
         $mode = (string) $request->get('mode', 'git');
 
-        // Mode "Folder project" (docs/SPECS.md §7.2): deploy in-place di folder
-        // milik user pada server **lokal**. Admin-only dan hanya tersedia bila
-        // allowlist root folder diisi env (`LOCAL_PROJECTS_ROOT[S]`).
-        //
-        // Non-admin ⇒ 404 (`AppAccessDenied`, bukan 403 — invarian otorisasi).
-        // Admin tanpa allowlist ⇒ halaman lain tidak berguna (form folder tidak
-        // bisa dipakai), jadi dikembalikan ke wizard dengan pesan jelas.
+        // Mode "Folder project" (dokumen lama docs/SPECS.md §7.2) **sudah
+        // ditarik** — endpoint POST-nya menolak lebih dulu (lihat
+        // {@see self::folderPreview()}), karena app baru hanya di-deploy di
+        // server agent. Di sini hanya dipertahankan fallback URL lama:
+        // non-admin ⇒ 404 (`AppAccessDenied`, bukan 403 — invarian otorisasi);
+        // admin tetap diarahkan ke wizard (mode folder tidak pernah dirender —
+        // view jatuh ke wizard Git).
         $folderCatalog = new LocalProjectFolder();
         $folderAvailable = is_admin(current_user()) && $folderCatalog->enabled();
         if ($mode === 'folder') {
@@ -535,119 +557,28 @@ class CreateController extends AppArtifactControllerBase
     }
 
     /**
-     * Wizard create — mode "Folder project" (POST /apps/create/folder):
-     * analisis folder project yang **sudah ada** di server lokal, lalu simpan
-     * `pending_app` untuk halaman konfirmasi (deploy in-place, docs/SPECS.md §7.2).
+     * Endpoint legacy mode "Folder project" (POST /apps/create/folder) — **ditolak**.
      *
-     * Admin-only (404 untuk non-admin) dan hanya bila allowlist env terisi.
-     * Folder hanya bisa berada di **server lokal** — folder di server agent tidak
-     * terlihat oleh dashboard ini, jadi `server_id` non-lokal ditolak eksplisit
-     * (bukan diam-diam memakai server lokal).
+     * Kebijakan dashboard = control plane: app baru hanya boleh di-deploy di
+     * server `kind=agent`, sedangkan folder project hanya bermakna di server
+     * lokal dashboard ini. Wizard tidak lagi menawarkan mode folder (view
+     * `app/create` jatuh ke wizard Git), jadi endpoint lama ditolak
+     * **sebelum analisis/IO apa pun** — tidak ada `LocalProjectFolder::inspect()`,
+     * tidak ada `pending_app`, tidak ada record app, dan tidak ada berkas yang
+     * ditulis. User diarahkan kembali ke wizard dengan pesan kebijakan.
      *
-     * Analisis **read-only**: {@see LocalProjectFolder::inspect()} tidak menulis
-     * apa pun ke folder user (berkas override baru dibuat `createAndDeploy()`
-     * di `<folder>/.rames/`). Folder yang sudah terdaftar app lain ditolak
-     * (`assertNotRegistered()`), nama & subdomain divalidasi seperti mode lain.
+     * Non-admin tetap 404 (`AppAccessDenied`, bukan 403 — invarian otorisasi),
+     * diperiksa lebih dulu supaya endpoint tidak membocorkan informasi.
      */
     public function folderPreview(Request $request)
     {
-        $isAdmin = is_admin(current_user());
-        if (!$isAdmin) {
+        if (!is_admin(current_user())) {
             throw new AppAccessDenied();
         }
 
-        $catalog = new LocalProjectFolder();
-        $rawFolder = $request->post('folder');
-        $folderPath = is_scalar($rawFolder) ? trim((string) $rawFolder) : '';
-        $rawName = $request->post('name');
-        $name = is_scalar($rawName) ? strtolower(trim((string) $rawName)) : '';
-        $rawSubdomain = $request->post('subdomain');
-        $subdomain = SubdomainManager::normalize(is_scalar($rawSubdomain) ? (string) $rawSubdomain : '');
+        flash_set('error', self::FOLDER_MODE_WITHDRAWN_MESSAGE);
 
-        try {
-            if (!$catalog->enabled()) {
-                throw new RuntimeException(
-                    'Mode "Folder project" tidak aktif: belum ada root folder project yang diizinkan di server ini '
-                    . '(env LOCAL_PROJECTS_ROOT / LOCAL_PROJECTS_ROOTS).'
-                );
-            }
-
-            $requestedServerId = $this->requestedServerId($request);
-            if ($requestedServerId !== '' && AppStore::normalizeServerId($requestedServerId) !== ServerStore::LOCAL_ID) {
-                throw new RuntimeException(
-                    'Mode folder project hanya bisa dipakai di server lokal: folder project harus terlihat oleh '
-                    . 'dashboard ini. Untuk app di server lain, gunakan mode Clone repo Git.'
-                );
-            }
-
-            // Analisis folder lebih dulu (read-only) — nama default diambil dari
-            // nama folder bila user tidak mengisinya.
-            $inspect = $catalog->inspect($folderPath);
-            if ($name === '') {
-                $name = strtolower(trim((string) ($inspect['suggested_name'] ?? '')));
-            }
-            $this->validateCreateName($name);
-
-            $catalog->assertNotRegistered((string) $inspect['path']);
-
-            $store = new AppStore();
-            if ($store->nameExistsOnServer($name, ServerStore::LOCAL_ID)) {
-                throw new RuntimeException("Nama app \"{$name}\" sudah dipakai di server ini.");
-            }
-
-            $this->assertSubdomainAvailable($subdomain, $name, '', ServerStore::LOCAL_ID);
-
-            $services = $this->resolveServicePorts((array) $inspect['services'], ServerStore::LOCAL_ID);
-            $primary = $this->defaultPrimary($services);
-
-            $pending = [
-                'name' => $name,
-                'source' => ComposeSource::SOURCE_COMPOSE,
-                'origin' => AppDirectory::ORIGIN_FOLDER,
-                'repo_url' => null,
-                'branch' => null,
-                // Folder user adalah artefak app (in-place): `local_path` &
-                // `compose_dir` sama-sama menunjuk folder itu.
-                'local_path' => (string) $inspect['path'],
-                'compose_dir' => (string) $inspect['path'],
-                'compose_file' => (string) $inspect['compose_file'],
-                // Base + `docker-compose.override.yml` milik user (bila ada) —
-                // override generated Rames ditambahkan saat deploy.
-                'compose_files' => array_values(array_map('strval', (array) $inspect['compose_files'])),
-                'services' => $services,
-                'primary_service' => $primary,
-                'primary_port' => $this->defaultPrimaryPort($services, $primary),
-                'auth_method' => 'none',
-                'ssh_key' => null,
-                'server_id' => ServerStore::LOCAL_ID,
-                // Template env dari folder project (`.env.example` atau ${...} compose).
-                'env_template' => EnvTemplate::detect(
-                    (string) $inspect['path'],
-                    array_values(array_map('strval', (array) $inspect['compose_files']))
-                ),
-            ];
-            if ($subdomain !== '') {
-                $pending['subdomain'] = $subdomain;
-            }
-            $request->session()->set('pending_app', $pending);
-
-            return redirect('/apps/create/confirm');
-        } catch (\Throwable $e) {
-            // Gagal analisis → form dirender ulang dengan isi user, TANPA
-            // menyentuh folder (mode ini tidak menulis apa pun sebelum deploy).
-            // `folderAvailable` mengikuti kondisi nyata: bila kegagalan datang
-            // dari allowlist yang kosong, tab/form folder tidak boleh dirender
-            // (view juga jatuh ke mode Git).
-            return view('app/create', [
-                'mode' => 'folder',
-                'folderAvailable' => $isAdmin && $catalog->enabled(),
-                'folderRoots' => $catalog->roots(),
-                'folderError' => $e->getMessage(),
-                'formFolder' => $folderPath,
-                'form_name' => $name,
-                'form_subdomain' => $subdomain,
-            ] + $this->serverFormContext(current_user(), ServerStore::LOCAL_ID));
-        }
+        return redirect('/apps/create');
     }
 
     /**

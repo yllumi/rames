@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace app\library\SSL;
 
+use app\library\Deploy\PlacementPolicy;
 use app\library\Domain\AppDomains;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
@@ -108,6 +109,15 @@ final class SslQueueWorker
         }
         if ($app === null) {
             return $this->failJob($job, $jobId, 'App untuk job SSL tidak ditemukan (mungkin sudah dihapus).', false);
+        }
+
+        // Dashboard = control plane: job lama yang terlanjur masuk sebelum
+        // kebijakan berlaku tidak boleh menerbitkan sertifikat untuk app legacy
+        // scope `local` — gagalkan SEBELUM menandai slot `pending`.
+        try {
+            PlacementPolicy::assertLegacyReadOnly($app, 'ssl_issue');
+        } catch (Throwable $e) {
+            return $this->failJob($job, $jobId, $e->getMessage(), false);
         }
 
         $this->writeAppSlot($appId, $slot, [

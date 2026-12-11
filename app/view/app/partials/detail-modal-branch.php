@@ -1,4 +1,10 @@
-<?php if (!$isBusy && !$isImported && !$isCompose && !empty($abilities['deploy'])): ?>
+<?php
+// App legacy lokal: switch branch = deploy ulang → tidak tersedia (server tetap
+// menolak lewat PlacementPolicy). `$isLegacyLocal` datang dari detail-setup.php;
+// fallback false menjaga partial tetap bisa dirender mandiri (smoke test).
+$isLegacyLocal = (bool) ($isLegacyLocal ?? false);
+?>
+<?php if (!$isBusy && !$isImported && !$isCompose && !empty($abilities['deploy']) && !$isLegacyLocal): ?>
 <div class="modal fade" id="branch-change-modal" tabindex="-1"
      aria-labelledby="branch-change-title" aria-hidden="true">
   <div class="modal-dialog modal-dialog-centered">

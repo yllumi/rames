@@ -24,6 +24,9 @@ declare(strict_types=1);
  *     tulis ulang config Nginx (dashboard tetap satu-satunya penulis .conf —
  *     di server tempat app berjalan)
  *   - gagal: status slot `failed` + pesan error; HTTP tetap jalan, tombol Retry tampil
+ * Kebijakan penempatan (dashboard = control plane): app legacy scope `local`
+ * ditolak SEBELUM status/log apa pun — sertifikat host ini tidak lagi dikelola
+ * dashboard. App di server agent tidak terpengaruh (gate hanya untuk scope lokal).
  * Log per-app: runtime/logs/ssl/{appId}.log
  *
  * Kredensial DNS (Cloudflare) tidak pernah dikirim lewat HTTP/payload job: agent
@@ -33,6 +36,7 @@ declare(strict_types=1);
 
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\DeployerFactory;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Deploy\ServerResolver;
 use app\library\Domain\AppDomains;
 use app\library\Nginx\NginxReloader;
@@ -58,6 +62,17 @@ $store = new AppStore();
 $app = $store->find($appId);
 if ($app === null) {
     fwrite(STDERR, "App tidak ditemukan: {$appId}\n");
+    exit(1);
+}
+
+// Dashboard = control plane: penerbitan sertifikat app legacy scope `local`
+// dilarang (certbot + vhost host ini). Gerbang ini juga menutup job antrean
+// lama yang sudah terlanjur masuk sebelum kebijakan berlaku. App di server
+// agent (server_id milik agent) tidak terpengaruh — penerbitannya job agent.
+try {
+    PlacementPolicy::assertLegacyReadOnly($app, 'ssl_issue');
+} catch (RuntimeException $e) {
+    fwrite(STDERR, $e->getMessage() . PHP_EOL);
     exit(1);
 }
 

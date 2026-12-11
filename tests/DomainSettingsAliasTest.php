@@ -4,11 +4,17 @@ declare(strict_types=1);
 namespace Tests;
 
 use app\controller\app\DomainSettingsController;
+use app\library\Agent\AgentClient;
+use app\library\Agent\TlsPinMaterializer;
+use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\ServerResolver;
 use app\library\Nginx\NginxReloader;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
+use app\library\Storage\ServerStore;
 use app\library\Storage\SqliteDatabase;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Psr7\Response as PsrResponse;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
@@ -41,6 +47,99 @@ final class DomainSettingsAliasReloader extends NginxReloader
 }
 
 /**
+ * Agent palsu: menjawab siklus job (`POST /jobs` → status → log) tanpa jaringan
+ * dan merekam op + body job. `$failOps` = op yang jobnya berakhir `error`.
+ */
+final class DomainSettingsAliasFakeAgent
+{
+    /** @var array<int,array{method:string,path:string,body:string}> */
+    public array $calls = [];
+
+    /** @var array<string,string> op => pesan error */
+    public array $failOps = [];
+
+    private int $seq = 0;
+
+    /** @var array<string,string> job_id => op */
+    private array $jobOps = [];
+
+    /** @return array<int,string> */
+    public function ops(): array
+    {
+        $ops = [];
+        foreach ($this->calls as $call) {
+            if ($call['path'] !== '/jobs' || $call['method'] !== 'POST') {
+                continue;
+            }
+            $decoded = json_decode($call['body'], true);
+            $ops[] = is_array($decoded) ? (string) ($decoded['op'] ?? '') : '';
+        }
+
+        return $ops;
+    }
+
+    /**
+     * Body job terakhir untuk op tertentu (`app` = dokumen app yang dikirim).
+     *
+     * @return array<string,mixed>
+     */
+    public function jobBody(string $op): array
+    {
+        for ($i = count($this->calls) - 1; $i >= 0; $i--) {
+            $call = $this->calls[$i];
+            if ($call['path'] !== '/jobs' || $call['method'] !== 'POST') {
+                continue;
+            }
+            $decoded = json_decode($call['body'], true);
+            if (is_array($decoded) && ($decoded['op'] ?? '') === $op) {
+                return $decoded;
+            }
+        }
+
+        return [];
+    }
+
+    public function __invoke(object $request, array $options): mixed
+    {
+        /** @var \Psr\Http\Message\RequestInterface $request */
+        $method = $request->getMethod();
+        $path = $request->getUri()->getPath();
+        $body = (string) $request->getBody();
+        $this->calls[] = ['method' => $method, 'path' => $path, 'body' => $body];
+
+        if ($method === 'POST' && $path === '/jobs') {
+            $decoded = json_decode($body, true);
+            $op = is_array($decoded) ? (string) ($decoded['op'] ?? '') : '';
+            $id = 'job' . (++$this->seq);
+            $this->jobOps[$id] = $op;
+
+            return Create::promiseFor($this->json(['code' => 0, 'job_id' => $id, 'op' => $op, 'log_offset' => 0]));
+        }
+
+        if ($method === 'GET' && preg_match('#^/jobs/([A-Za-z0-9_-]+)$#', $path, $match) === 1) {
+            $op = $this->jobOps[$match[1]] ?? '';
+            if (isset($this->failOps[$op])) {
+                return Create::promiseFor($this->json(['code' => 0, 'job' => ['status' => 'error', 'error' => $this->failOps[$op]]]));
+            }
+
+            return Create::promiseFor($this->json(['code' => 0, 'job' => ['status' => 'done']]));
+        }
+
+        if ($method === 'GET' && str_ends_with($path, '/log')) {
+            return Create::promiseFor(new PsrResponse(200, ['Content-Type' => 'text/plain'], ''));
+        }
+
+        return Create::promiseFor(new PsrResponse(404, ['Content-Type' => 'application/json'], '{"code":1,"error":"tidak ada"}'));
+    }
+
+    /** @param array<string,mixed> $payload */
+    private function json(array $payload): PsrResponse
+    {
+        return new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode($payload));
+    }
+}
+
+/**
  * Domain tambahan (alias) lewat controller — `POST /apps/{id}/domains` dan
  * `POST /apps/{id}/domains/remove`.
  *
@@ -58,6 +157,11 @@ final class DomainSettingsAliasReloader extends NginxReloader
 class DomainSettingsAliasTest extends TestCase
 {
     private const ADMIN = ['id' => 'u1', 'username' => 'admin', 'role' => 'admin'];
+
+    /** Server agent pemilik app uji (dashboard = control plane). */
+    private const AGENT_ID = 'vps-alias';
+
+    private DomainSettingsAliasFakeAgent $agent;
 
     private const STUB_SOURCE = <<<'PHP'
         <?php
@@ -125,6 +229,25 @@ class DomainSettingsAliasTest extends TestCase
 
         $this->configState = $this->snapshotConfigState();
         $this->useConfig();
+
+        // App uji di server agent: aksi tulis domain untuk app legacy scope
+        // `local` kini ditolak kebijakan penempatan.
+        $servers = new ServerStore();
+        $servers->local();
+        $servers->create([
+            'id' => self::AGENT_ID,
+            'name' => self::AGENT_ID,
+            'kind' => 'agent',
+            'enabled' => true,
+            'domain' => 'example.org',
+            'base_url' => 'https://127.0.0.1:8443',
+            'token' => 'tok-uji',
+            'tls_cert_pem' => $this->selfSignedPem(),
+            'status' => 'online',
+            'capabilities' => DeployWorkerLauncher::MODES,
+        ]);
+        ServerResolver::forgetMemo();
+        $this->agent = new DomainSettingsAliasFakeAgent();
     }
 
     protected function tearDown(): void
@@ -145,17 +268,19 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainStoresAliasAndRewritesNginxConfig(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias');
+        $app = $this->agentApp('app-alias');
         $reloader = new DomainSettingsAliasReloader();
 
         $response = (new DomainSettingsController())->addDomain(
             $this->post('domain=Multi.Example.ORG.'),
             $app['id'],
-            $reloader
+            $reloader,
+            $this->agentClient()
         );
 
         $this->assertSame(302, $response->getStatusCode());
-        $this->assertSame(1, $reloader->calls, 'reload Nginx di server app');
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh disentuh');
+        $this->assertSame(['nginx_write', 'nginx_reload'], $this->agent->ops(), 'vhost + reload di server agent');
 
         $saved = (new AppStore())->find($app['id']);
         $this->assertCount(1, $saved['custom_domains']);
@@ -168,8 +293,8 @@ class DomainSettingsAliasTest extends TestCase
         $this->assertNotSame('', (string) $entry['created_at']);
         $this->assertArrayNotHasKey('custom_domain', $saved, 'domain utama tidak berubah dibuat');
 
-        $config = $this->tmp . '/nginx/conf/' . $app['name'] . '.conf';
-        $this->assertFileExists($config, 'config Nginx ditulis ulang setelah alias ditambah');
+        $jobApp = $this->agent->jobBody('nginx_write')['app'] ?? [];
+        $this->assertSame('multi.example.org', (string) ($jobApp['custom_domains'][0]['domain'] ?? ''), 'job membawa alias terbaru');
 
         $flash = $this->lastFlash('success');
         $message = (string) ($flash['message'] ?? '');
@@ -183,11 +308,11 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainKeepsExistingAliases(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-2');
+        $app = $this->agentApp('app-alias-2');
 
         $controller = new DomainSettingsController();
-        $controller->addDomain($this->post('domain=satu.example.org'), $app['id'], new DomainSettingsAliasReloader());
-        $controller->addDomain($this->post('domain=dua.example.org'), $app['id'], new DomainSettingsAliasReloader());
+        $controller->addDomain($this->post('domain=satu.example.org'), $app['id'], new DomainSettingsAliasReloader(), $this->agentClient());
+        $controller->addDomain($this->post('domain=dua.example.org'), $app['id'], new DomainSettingsAliasReloader(), $this->agentClient());
 
         $saved = (new AppStore())->find($app['id']);
         $this->assertSame(
@@ -205,7 +330,7 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainRejectsDuplicate(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-dup');
+        $app = $this->agentApp('app-alias-dup');
         $store = new AppStore();
         $store->update($app['id'], static function (array &$s): void {
             $s['custom_domains'] = [['domain' => 'multi.example.org', 'ssl_status' => 'disabled']];
@@ -232,8 +357,8 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainRejectsDomainOwnedByAnotherApp(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-own');
-        $other = $this->localApp('app-alias-other');
+        $app = $this->agentApp('app-alias-own');
+        $other = $this->agentApp('app-alias-other');
         (new AppStore())->update($other['id'], static function (array &$s): void {
             $s['custom_domains'] = [['domain' => 'multi.example.org', 'ssl_status' => 'disabled']];
         });
@@ -254,8 +379,8 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainRejectsAnotherAppsSubdomain(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-owner');
-        $this->localApp('tetangga');
+        $app = $this->agentApp('app-alias-owner');
+        $this->agentApp('tetangga');
         $reloader = new DomainSettingsAliasReloader();
 
         (new DomainSettingsController())->addDomain($this->post('domain=tetangga.example.org'), $app['id'], $reloader);
@@ -272,7 +397,7 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainRejectsParkedDomain(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-parked');
+        $app = $this->agentApp('app-alias-parked');
         (new ParkedDomainStore())->create(['domain' => 'parkir.example.org', 'mode' => 'html']);
         $reloader = new DomainSettingsAliasReloader();
 
@@ -308,7 +433,7 @@ class DomainSettingsAliasTest extends TestCase
     public function testAddDomainRejectsInvalidFqdn(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-invalid');
+        $app = $this->agentApp('app-alias-invalid');
         $reloader = new DomainSettingsAliasReloader();
 
         (new DomainSettingsController())->addDomain($this->post('domain=bukan-fqdn'), $app['id'], $reloader);
@@ -329,7 +454,7 @@ class DomainSettingsAliasTest extends TestCase
     public function testSetDomainRejectsOwnAlias(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-primary');
+        $app = $this->agentApp('app-alias-primary');
         (new AppStore())->update($app['id'], static function (array &$s): void {
             $s['custom_domains'] = [['domain' => 'dobel.example.org', 'ssl_status' => 'disabled']];
         });
@@ -358,7 +483,7 @@ class DomainSettingsAliasTest extends TestCase
     public function testRemoveDomainAliasDeletesOnlyThatEntryAndReloads(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-remove');
+        $app = $this->agentApp('app-alias-remove');
         (new AppStore())->update($app['id'], static function (array &$s): void {
             $s['custom_domains'] = [
                 ['domain' => 'satu.example.org', 'ssl_status' => 'active'],
@@ -370,15 +495,16 @@ class DomainSettingsAliasTest extends TestCase
         $response = (new DomainSettingsController())->removeDomainAlias(
             $this->post('domain=satu.example.org'),
             $app['id'],
-            $reloader
+            $reloader,
+            $this->agentClient()
         );
 
         $this->assertSame(302, $response->getStatusCode());
-        $this->assertSame(1, $reloader->calls);
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh disentuh');
+        $this->assertSame(['ssl_revoke', 'nginx_write', 'nginx_reload'], $this->agent->ops());
 
         $saved = (new AppStore())->find($app['id']);
         $this->assertSame(['dua.example.org'], array_column($saved['custom_domains'], 'domain'));
-        $this->assertFileExists($this->tmp . '/nginx/conf/' . $app['name'] . '.conf');
 
         $flash = $this->lastFlash('success');
         $this->assertStringContainsString('satu.example.org', (string) ($flash['message'] ?? ''));
@@ -390,7 +516,7 @@ class DomainSettingsAliasTest extends TestCase
     public function testRemoveDomainAliasForUnknownDomainIsInfoOnly(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-unknown');
+        $app = $this->agentApp('app-alias-unknown');
         (new AppStore())->update($app['id'], static function (array &$s): void {
             $s['custom_domains'] = [['domain' => 'satu.example.org', 'ssl_status' => 'disabled']];
         });
@@ -415,21 +541,22 @@ class DomainSettingsAliasTest extends TestCase
     public function testRemoveDomainAliasKeepsRemovalWhenRevokeFails(): void
     {
         $this->installStubs(self::ADMIN);
-        $app = $this->localApp('app-alias-revoke');
+        $app = $this->agentApp('app-alias-revoke');
         (new AppStore())->update($app['id'], static function (array &$s): void {
             $s['custom_domains'] = [['domain' => 'satu.example.org', 'ssl_status' => 'active']];
         });
-        // Sertifikat "ada" supaya jalur revoke benar-benar dijalankan; certbot
-        // di config tidak ada → revoke melempar.
-        mkdir($this->tmp . '/letsencrypt/live/satu.example.org', 0777, true);
-        file_put_contents($this->tmp . '/letsencrypt/live/satu.example.org/fullchain.pem', 'pem');
-        file_put_contents($this->tmp . '/letsencrypt/live/satu.example.org/privkey.pem', 'pem');
-
+        // Revoke gagal DI SERVER AGENT (certbot agent tidak tersedia).
+        $this->agent->failOps['ssl_revoke'] = 'certbot tidak tersedia di agent';
         $reloader = new DomainSettingsAliasReloader();
 
-        (new DomainSettingsController())->removeDomainAlias($this->post('domain=satu.example.org'), $app['id'], $reloader);
+        (new DomainSettingsController())->removeDomainAlias(
+            $this->post('domain=satu.example.org'),
+            $app['id'],
+            $reloader,
+            $this->agentClient()
+        );
 
-        $this->assertSame(1, $reloader->calls);
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh disentuh');
         $this->assertSame([], (new AppStore())->find($app['id'])['custom_domains'], 'hapus tetap dilanjutkan');
 
         $message = (string) ($this->lastFlash('info')['message'] ?? '');
@@ -456,15 +583,17 @@ class DomainSettingsAliasTest extends TestCase
         (new DomainSettingsController())->addDomain(
             $this->post('domain=api.example.org&target_host_port=30002'),
             $app['id'],
-            $reloader
+            $reloader,
+            $this->agentClient()
         );
 
         $saved = (new AppStore())->find($app['id']);
         $this->assertSame(30002, $saved['custom_domains'][0]['target_host_port']);
-        $this->assertSame(1, $reloader->calls);
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh disentuh');
 
-        $config = (string) file_get_contents($this->tmp . '/nginx/conf/' . $app['name'] . '.conf');
-        $this->assertStringContainsString('proxy_pass http://127.0.0.1:30002;', $config);
+        // Target proxy ikut terkirim ke agent (yang merender `proxy_pass`).
+        $jobApp = $this->agent->jobBody('nginx_write')['app'] ?? [];
+        $this->assertSame(30002, (int) ($jobApp['custom_domains'][0]['target_host_port'] ?? 0));
 
         $message = (string) ($this->lastFlash('success')['message'] ?? '');
         $this->assertStringContainsString('port host 30002', $message);
@@ -480,14 +609,10 @@ class DomainSettingsAliasTest extends TestCase
         $app = $this->multiPortApp('app-alias-primary-target');
         $reloader = new DomainSettingsAliasReloader();
 
-        (new DomainSettingsController())->addDomain($this->post('domain=web.example.org'), $app['id'], $reloader);
+        (new DomainSettingsController())->addDomain($this->post('domain=web.example.org'), $app['id'], $reloader, $this->agentClient());
 
         $saved = (new AppStore())->find($app['id']);
         $this->assertSame(0, $saved['custom_domains'][0]['target_host_port']);
-
-        $config = (string) file_get_contents($this->tmp . '/nginx/conf/' . $app['name'] . '.conf');
-        $this->assertStringContainsString('proxy_pass http://127.0.0.1:30000;', $config);
-        $this->assertStringNotContainsString('127.0.0.1:30002', $config);
     }
 
     #[RunInSeparateProcess]
@@ -547,16 +672,14 @@ class DomainSettingsAliasTest extends TestCase
         $reloader = new DomainSettingsAliasReloader();
         $controller = new DomainSettingsController();
 
-        $controller->setDomainTarget($this->post('domain=api.example.org&target_host_port=30002'), $app['id'], $reloader);
+        $client = $this->agentClient();
+        $controller->setDomainTarget($this->post('domain=api.example.org&target_host_port=30002'), $app['id'], $reloader, $client);
 
         $this->assertSame(30002, (new AppStore())->find($app['id'])['custom_domains'][0]['target_host_port']);
-        $this->assertSame(1, $reloader->calls);
-        $this->assertStringContainsString(
-            'proxy_pass http://127.0.0.1:30002;',
-            (string) file_get_contents($this->tmp . '/nginx/conf/' . $app['name'] . '.conf')
-        );
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh disentuh');
+        $this->assertSame(['nginx_write', 'nginx_reload'], $this->agent->ops());
 
-        $controller->setDomainTarget($this->post('domain=api.example.org'), $app['id'], $reloader);
+        $controller->setDomainTarget($this->post('domain=api.example.org'), $app['id'], $reloader, $client);
 
         $this->assertSame(0, (new AppStore())->find($app['id'])['custom_domains'][0]['target_host_port'], 'field kosong = primary');
         $this->assertStringContainsString(
@@ -616,14 +739,174 @@ class DomainSettingsAliasTest extends TestCase
     }
 
     // ==================================================================
+    // Kebijakan penempatan: app legacy `local` read-only
+    // ==================================================================
+
+    /**
+     * Dashboard = control plane: ubah subdomain app legacy lokal ditolak
+     * sebelum efek samping — store utuh, tidak ada vhost/berkas Nginx ditulis,
+     * tidak ada panggilan agent/reloader.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testSetSubdomainRejectsLegacyLocalAppWithoutSideEffects(): void
+    {
+        $this->installStubs(self::ADMIN);
+        $app = $this->legacyApp('legacy-subdomain');
+        $before = (new AppStore())->find($app['id']);
+        $confBefore = $this->nginxConfSnapshot();
+        $reloader = new DomainSettingsAliasReloader();
+
+        $response = (new DomainSettingsController())->setSubdomain(
+            $this->post('subdomain=baru'),
+            $app['id'],
+            $reloader
+        );
+
+        $this->assertSame(302, $response->getStatusCode());
+        $this->assertSame('/apps/' . $app['id'], $response->getHeader('Location'));
+        $this->assertSame($before, (new AppStore())->find($app['id']), 'store tidak boleh berubah');
+        $this->assertSame($confBefore, $this->nginxConfSnapshot(), 'tidak ada vhost yang ditulis');
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh di-reload');
+        $this->assertSame([], $this->agent->ops(), 'agent tidak dipanggil');
+
+        $flash = $this->lastFlash('error');
+        $this->assertStringContainsString('server lokal (legacy)', (string) $flash['message']);
+        $this->assertStringContainsString('Pindahkan app ke server agent', (string) $flash['message']);
+    }
+
+    /**
+     * Rute proxy app legacy lokal ditolak: tidak ada tulis store/vhost/reload.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testSaveRoutesRejectsLegacyLocalAppWithoutSideEffects(): void
+    {
+        $this->installStubs(self::ADMIN);
+        $app = $this->legacyApp('legacy-routes');
+        $before = (new AppStore())->find($app['id']);
+        $confBefore = $this->nginxConfSnapshot();
+        $reloader = new DomainSettingsAliasReloader();
+
+        $response = (new DomainSettingsController())->saveRoutes(
+            $this->post('routes=api|/api|127.0.0.1:30001'),
+            $app['id'],
+            $reloader
+        );
+
+        $this->assertSame(302, $response->getStatusCode());
+        $this->assertSame('/apps/' . $app['id'], $response->getHeader('Location'));
+        $this->assertSame($before, (new AppStore())->find($app['id']), 'nginx_routes tidak boleh ditulis');
+        $this->assertSame($confBefore, $this->nginxConfSnapshot(), 'tidak ada vhost yang ditulis');
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh di-reload');
+        $this->assertSame([], $this->agent->ops(), 'agent tidak dipanggil');
+        $this->assertStringContainsString('server lokal (legacy)', (string) ($this->lastFlash('error')['message'] ?? ''));
+    }
+
+    /**
+     * Batas unggah Nginx app legacy lokal ditolak: tidak ada tulis store/vhost.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testSaveUploadLimitRejectsLegacyLocalAppWithoutSideEffects(): void
+    {
+        $this->installStubs(self::ADMIN);
+        $app = $this->legacyApp('legacy-upload');
+        $before = (new AppStore())->find($app['id']);
+        $confBefore = $this->nginxConfSnapshot();
+        $reloader = new DomainSettingsAliasReloader();
+
+        $response = (new DomainSettingsController())->saveUploadLimit(
+            $this->post('upload_limit_mb=64'),
+            $app['id'],
+            $reloader
+        );
+
+        $this->assertSame(302, $response->getStatusCode());
+        $this->assertSame('/apps/' . $app['id'], $response->getHeader('Location'));
+        $this->assertSame($before, (new AppStore())->find($app['id']), 'nginx_upload_limit_mb tidak boleh ditulis');
+        $this->assertSame($confBefore, $this->nginxConfSnapshot(), 'tidak ada vhost yang ditulis');
+        $this->assertSame(0, $reloader->calls, 'host lokal tidak boleh di-reload');
+        $this->assertSame([], $this->agent->ops(), 'agent tidak dipanggil');
+        $this->assertStringContainsString('server lokal (legacy)', (string) ($this->lastFlash('error')['message'] ?? ''));
+    }
+
+    // ==================================================================
     // Helper
     // ==================================================================
 
     /** @return array<string,mixed> */
-    private function localApp(string $name): array
+    /**
+     * Klien agent dengan transport Guzzle palsu (tanpa jaringan, tanpa menulis
+     * `runtime/agent-tls` repo).
+     */
+    private function agentClient(): AgentClient
+    {
+        $server = (new ServerStore())->find(self::AGENT_ID) ?? ['id' => self::AGENT_ID, 'kind' => 'agent'];
+
+        return new AgentClient(
+            $server,
+            $this->agent,
+            AgentClient::DEFAULT_TIMEOUT,
+            new TlsPinMaterializer($this->tmp . '/agent-tls')
+        );
+    }
+
+    /** Sertifikat self-signed sekali pakai (pola `AgentClientTest`). */
+    private function selfSignedPem(): string
+    {
+        $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        $csr = openssl_csr_new(['commonName' => 'agent.test'], $key, ['digest_alg' => 'sha256']);
+        $cert = openssl_csr_sign($csr, null, $key, 365, ['digest_alg' => 'sha256']);
+        openssl_x509_export($cert, $pem);
+
+        return (string) $pem;
+    }
+
+    /**
+     * App legacy scope `local` (tanpa `server_id`) dengan host port — sasaran
+     * kebijakan read-only, bukan target deploy.
+     *
+     * @return array<string,mixed>
+     */
+    private function legacyApp(string $name): array
     {
         return (new AppStore())->create([
             'name' => $name,
+            'server_id' => ServerStore::LOCAL_ID,
+            'status' => 'running',
+            'containers' => [['host_port' => 30001, 'internal_port' => 80]],
+        ]);
+    }
+
+    /**
+     * Isi direktori config Nginx (deteksi tulisan vhost tak diinginkan).
+     *
+     * @return array<string,string>
+     */
+    private function nginxConfSnapshot(): array
+    {
+        $result = [];
+        foreach (glob($this->tmp . '/nginx/conf/*') ?: [] as $file) {
+            if (is_file($file)) {
+                $result[basename($file)] = (string) file_get_contents($file);
+            }
+        }
+        ksort($result);
+
+        return $result;
+    }
+
+    /**
+     * App di server agent (domain dasar `example.org` → FQDN tetap sama).
+     *
+     * @return array<string,mixed>
+     */
+    private function agentApp(string $name): array
+    {
+        return (new AppStore())->create([
+            'name' => $name,
+            'server_id' => self::AGENT_ID,
             'status' => 'running',
             'containers' => [['host_port' => 30001, 'internal_port' => 80]],
         ]);
@@ -639,6 +922,7 @@ class DomainSettingsAliasTest extends TestCase
     {
         return (new AppStore())->create([
             'name' => $name,
+            'server_id' => self::AGENT_ID,
             'status' => 'running',
             'primary_service' => 'web',
             'primary_port' => 80,

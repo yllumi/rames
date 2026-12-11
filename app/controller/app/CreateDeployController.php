@@ -14,6 +14,7 @@ use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\EnvManager;
 use app\library\Deploy\EnvTemplate;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Deploy\ResourceLimits;
 use app\library\Deploy\ServerResolver;
 use app\library\Deploy\SubdomainManager;
@@ -64,7 +65,8 @@ class CreateDeployController extends CreateController
             throw new AppAccessDenied();
         }
 
-        // Server target yang dipilih di langkah analisis (kosong = server lokal).
+        // Server target yang dipilih di langkah analisis (wajib server agent;
+        // kosong/`local` ditolak oleh kebijakan penempatan).
         // Validasi ulang fail-fast: registry server bisa berubah di antara dua
         // langkah (server dihapus/dinonaktifkan) — jangan sampai halaman
         // konfirmasi menampilkan FQDN/limit untuk server yang salah.
@@ -360,9 +362,14 @@ class CreateDeployController extends CreateController
         ?DeployWorkerLauncher $launcher = null,
         ?AgentClient $agentClient = null
     ): array {
-        // Server target app baru (`$pending['server_id']`, absen/kosong = lokal).
+        // Server target app baru (`$pending['server_id']`, wajib server agent).
         // Fail-fast bila id server sudah tidak ada di registry.
         $server = (new ServerResolver())->resolveForApp($pending);
+
+        // Defense-in-depth: dashboard tidak lagi men-deploy app di server lokal.
+        // Jalur normal sudah divalidasi `resolveCreateServer()`, tetapi method ini
+        // juga dipanggil langsung oleh tes/subclass — target wajib agent.
+        PlacementPolicy::assertAgentTarget($server, 'deploy app baru');
 
         // Id app dibuat **di sini**, bukan diserahkan ke `AppStore::create()`:
         // preflight di bawah harus membandingkan id yang persis sama dengan yang

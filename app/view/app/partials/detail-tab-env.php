@@ -3,6 +3,9 @@
     <?php
     $envVars = is_array($app['env'] ?? null) ? $app['env'] : [];
     $envExampleExists = empty($isRemoteServer) && is_file(\app\library\Deploy\AppDirectory::of($app) . '/.env.example');
+    // App legacy lokal: env = apply ulang container → form dinonaktifkan (baca saja).
+    // `$isLegacyLocal` dari detail-setup.php; fallback false untuk render mandiri.
+    $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
     ?>
 
     <section class="card mb-4">
@@ -10,19 +13,19 @@
         <h2 class="h6 mb-0">Environment Variables</h2>
         <?php if ($canEnv): ?>
         <div class="d-flex flex-wrap gap-2 align-items-center">
-          <form method="post" action="/apps/<?= e($app['id']) ?>/env/upload" enctype="multipart/form-data" class="d-flex flex-wrap gap-2 align-items-center">
+          <form method="post" action="/apps/<?= e($app['id']) ?>/env/upload" enctype="multipart/form-data" class="d-flex flex-wrap gap-2 align-items-center"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
             <?= csrf_field() ?>
-            <input type="file" name="env_file" accept=".env,text/plain" required aria-label="File .env" class="form-control form-control-sm" style="max-width:230px;" <?= $isBusy ? 'disabled' : '' ?>>
-            <select name="mode" class="form-select form-select-sm" style="max-width:230px;" title="Gabungkan: kunci dari file ditambahkan, kunci yang sama ditimpa. Ganti semua: daftar variabel lama dibuang dan diganti isi file." <?= $isBusy ? 'disabled' : '' ?>>
+            <input type="file" name="env_file" accept=".env,text/plain" required aria-label="File .env" class="form-control form-control-sm" style="max-width:230px;" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?>>
+            <select name="mode" class="form-select form-select-sm" style="max-width:230px;" title="Gabungkan: kunci dari file ditambahkan, kunci yang sama ditimpa. Ganti semua: daftar variabel lama dibuang dan diganti isi file." <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?>>
               <option value="merge">Gabungkan (timpa kunci yang sama)</option>
               <option value="replace">Ganti semua</option>
             </select>
-            <button class="btn btn-outline-secondary btn-sm" <?= $isBusy ? 'disabled' : '' ?>><?= svg_icon('upload') ?> Upload .env</button>
+            <button class="btn btn-outline-secondary btn-sm" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?>><?= svg_icon('upload') ?> Upload .env</button>
           </form>
           <?php if ($envExampleExists): ?>
           <form method="post" action="/apps/<?= e($app['id']) ?>/env/import" class="d-inline">
             <?= csrf_field() ?>
-            <button class="btn btn-outline-secondary btn-sm" <?= $isBusy ? 'disabled' : '' ?>><?= svg_icon('download') ?> Import dari .env.example</button>
+            <button class="btn btn-outline-secondary btn-sm" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?>><?= svg_icon('download') ?> Import dari .env.example</button>
           </form>
           <?php endif; ?>
         </div>
@@ -35,7 +38,13 @@
         (nilainya bisa berisi kredensial database/API).
       </p>
     <?php else: ?>
-    <form method="post" action="/apps/<?= e($app['id']) ?>/env" id="env-form">
+    <?php if ($isLegacyLocal): ?>
+    <div class="alert alert-warning py-2 small m-3 mb-0" role="alert">
+      App legacy lokal — environment variable hanya dapat dilihat. Menyimpan env berarti menciptakan ulang
+      container, jadi dinonaktifkan. <strong>Pindahkan app ke server agent</strong> untuk mengubah env.
+    </div>
+    <?php endif; ?>
+    <form method="post" action="/apps/<?= e($app['id']) ?>/env" id="env-form"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
       <?= csrf_field() ?>
       <?php if (empty($envVars)): ?>
         <p class="text-muted small mb-3 p-3 pb-0">Belum ada environment variable. Tambahkan variabel untuk aplikasi app (mis. kredensial database), lalu klik <strong>Simpan &amp; Terapkan</strong>.</p>
@@ -52,15 +61,15 @@
           <tbody>
             <?php $i = 0; foreach ($envVars as $k => $v): ?>
             <tr data-env-row>
-              <td><input type="text" name="env[<?= $i ?>][key]" value="<?= e((string) $k) ?>" class="form-control form-control-sm mono" placeholder="APP_KEY" required></td>
+              <td><input type="text" name="env[<?= $i ?>][key]" value="<?= e((string) $k) ?>" class="form-control form-control-sm mono" placeholder="APP_KEY" required<?= $isLegacyLocal ? ' readonly' : '' ?>></td>
               <td>
                 <div class="input-group input-group-sm">
-                  <input type="password" name="env[<?= $i ?>][value]" value="<?= e((string) $v) ?>" class="form-control mono env-value" placeholder="nilai" autocomplete="off">
+                  <input type="password" name="env[<?= $i ?>][value]" value="<?= e((string) $v) ?>" class="form-control mono env-value" placeholder="nilai" autocomplete="off"<?= $isLegacyLocal ? ' readonly' : '' ?>>
                   <button type="button" class="btn btn-outline-secondary env-reveal" tabindex="-1" title="Tampilkan / sembunyikan nilai"><?= svg_icon('eye') ?></button>
                 </div>
               </td>
               <td class="text-end">
-                <input class="form-check-input" type="checkbox" name="env_delete[]" value="<?= e((string) $k) ?>" title="Hapus variabel ini">
+                <input class="form-check-input" type="checkbox" name="env_delete[]" value="<?= e((string) $k) ?>" title="Hapus variabel ini"<?= $isLegacyLocal ? ' disabled' : '' ?>>
               </td>
             </tr>
             <?php $i++; endforeach; ?>
@@ -82,9 +91,11 @@
         </p>
         <div class="d-flex flex-wrap gap-2 align-items-center">
           <button type="button" class="btn btn-outline-secondary btn-sm" id="env-toggle-all" aria-pressed="false" title="Tampilkan semua nilai variabel"><?= svg_icon('eye') ?> Tampilkan semua</button>
-          <button type="button" class="btn btn-outline-secondary btn-sm" id="env-add-row"><?= svg_icon('plus') ?> Tambah variabel</button>
-          <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy ? 'disabled' : '' ?>>Simpan &amp; Terapkan</button>
-          <?php if ($isBusy): ?>
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="env-add-row"<?= $isLegacyLocal ? ' disabled aria-disabled="true"' : '' ?>><?= svg_icon('plus') ?> Tambah variabel</button>
+          <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?><?= $isLegacyLocal ? ' aria-disabled="true" title="App legacy lokal: apply env tidak tersedia — pindahkan app ke server agent"' : '' ?>>Simpan &amp; Terapkan</button>
+          <?php if ($isLegacyLocal): ?>
+            <span class="text-muted small">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</span>
+          <?php elseif ($isBusy): ?>
             <span class="text-muted small">Dinonaktifkan sementara app sedang diproses.</span>
           <?php endif; ?>
         </div>

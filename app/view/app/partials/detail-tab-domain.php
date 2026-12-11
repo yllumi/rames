@@ -1,5 +1,23 @@
   <!-- ============ Tab: Domain & SSL ============ -->
   <div class="tab-pane fade" id="tab-domain" role="tabpanel" aria-labelledby="tab-domain-btn">
+  <?php
+  // App legacy lokal: semua aksi tulis domain/SSL (subdomain, custom domain,
+  // domain tambahan, rute proxy, batas unggah, terbitkan SSL) berujung pada
+  // penulisan vhost Nginx / apply ulang — server menolak lewat PlacementPolicy
+  // (`assertWorkerMode()`). View hanya menyelaraskan tampilan: kontrol tulis
+  // dinonaktifkan, status domain/SSL tetap dibaca apa adanya.
+  // `$isLegacyLocal` dihitung detail-setup.php; fallback false untuk render mandiri.
+  $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
+  $legacyWriteTitle = 'App legacy lokal: perubahan domain/SSL tidak tersedia — pindahkan app ke server agent';
+  ?>
+  <?php if ($isLegacyLocal): ?>
+  <div class="alert alert-warning py-2 small" role="alert" id="domain-legacy-notice">
+    <?= svg_icon('move') ?>
+    <strong>App legacy lokal — domain &amp; SSL hanya dapat dilihat.</strong>
+    Mengubah subdomain, custom domain, domain tambahan, rute proxy, batas unggah, atau menerbitkan SSL
+    berarti menulis ulang vhost Nginx, jadi dinonaktifkan. <strong>Pindahkan app ke server agent</strong> untuk mengubahnya.
+  </div>
+  <?php endif; ?>
   <?php if ($hasHostPort): ?>
   <?php
   // Editor subdomain app. `apps.json.subdomain` menyimpan label; FQDN efektif
@@ -32,18 +50,18 @@
         <?php if (!$canDomain): ?>
         <p class="text-muted small mb-0">Anda tidak punya hak mengubah domain app ini.</p>
         <?php else: ?>
-        <form id="subdomain-form" method="post" action="/apps/<?= e($app['id']) ?>/subdomain" class="row g-2 align-items-center">
+        <form id="subdomain-form" method="post" action="/apps/<?= e($app['id']) ?>/subdomain" class="row g-2 align-items-center"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
           <?= csrf_field() ?>
           <div class="col-12 col-md-auto flex-grow-1">
             <label class="visually-hidden" for="subdomain-label">Subdomain (label)</label>
             <input type="text" class="form-control form-control-sm mono" id="subdomain-label" name="subdomain"
                    value="<?= e($subdomainInput) ?>" pattern="[a-z0-9](?:[a-z0-9-]*[a-z0-9])?" maxlength="63"
                    autocomplete="off" spellcheck="false"
-                   title="Huruf kecil a-z, angka, dan strip (-) saja; tidak boleh diawali/diakhiri strip; maksimal 63 karakter; kosongkan = pakai nama app."
-                   placeholder="kosong = <?= e((string) ($app['name'] ?? '')) ?>" style="max-width:360px;">
+                   title="<?= $isLegacyLocal ? e($legacyWriteTitle) : 'Huruf kecil a-z, angka, dan strip (-) saja; tidak boleh diawali/diakhiri strip; maksimal 63 karakter; kosongkan = pakai nama app.' ?>"
+                   placeholder="kosong = <?= e((string) ($app['name'] ?? '')) ?>" style="max-width:360px;"<?= $isLegacyLocal ? ' readonly aria-disabled="true"' : '' ?>>
           </div>
           <div class="col-12 col-md-auto">
-            <button class="btn btn-primary btn-sm" id="subdomain-submit">
+            <button class="btn btn-primary btn-sm" id="subdomain-submit"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>
               <span class="spinner-border spinner-border-sm d-none" id="subdomain-spinner" role="status" aria-hidden="true"></span>
               Ubah Subdomain
             </button>
@@ -56,6 +74,9 @@
             </div>
           </div>
         </form>
+        <?php if ($isLegacyLocal): ?>
+          <p class="text-muted small mt-2 mb-0">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</p>
+        <?php endif; ?>
         <div id="subdomain-alert" class="alert d-none mt-3 mb-0 py-2 small" role="alert"></div>
         <p class="text-muted small mb-0 mt-2">
           Sertifikat SSL lama tidak lagi cocok untuk domain baru — terbitkan ulang di halaman <a href="/domains">Domains</a> bila app memakai HTTPS.
@@ -64,7 +85,7 @@
         <?php endif; ?>
       </div>
     </section>
-  <?php if ($canDomain): ?>
+  <?php if ($canDomain && !$isLegacyLocal): ?>
   <script>
   // Ubah subdomain via AJAX (tanpa reload). Server menegakkan validasi; view
   // hanya menampilkan pesan hasil + memperbarui FQDN yang ditampilkan.
@@ -205,7 +226,7 @@
           <dd class="v mb-0 small"><span class="text-muted">redirect ke custom domain</span></dd>
         </div>
       </dl>
-      <?php if ($canDomain && !$customSslActive): ?>
+      <?php if ($canDomain && !$customSslActive && !$isLegacyLocal): ?>
       <div class="alert alert-info py-2 small" role="alert">
         <?php if ($domainServerAddress !== ''): ?>
         Arahkan DNS <strong><?= e($domainRecordType) ?></strong> record <span class="mono"><?= e($customDomain) ?></span> ke <span class="mono"><?= e($domainServerAddress) ?></span> (server: <em><?= e($domainServerLabel) ?></em>) sebelum mengaktifkan SSL — Let's Encrypt memvalidasi domain pada IP itu.
@@ -225,6 +246,13 @@
           <span class="text-muted small">SSL aktif</span>
         <?php elseif ($customSslPending): ?>
           <span class="text-muted small">proses penerbitan SSL ...</span>
+        <?php elseif ($isLegacyLocal): ?>
+          <?php if ($sslSupported && $canSsl): ?>
+            <button type="button" class="btn btn-outline-secondary btn-sm" disabled aria-disabled="true"
+                    title="<?= e($legacyWriteTitle) ?>"><?= $customSslFailed ? svg_icon('refresh') . ' Retry SSL' : 'Aktifkan SSL' ?></button>
+          <?php else: ?>
+            <span class="text-muted small">SSL tidak didukung untuk APP_DOMAIN saat ini</span>
+          <?php endif; ?>
         <?php elseif ($sslSupported && $canSsl): ?>
           <form method="post" action="/ssl/<?= e($app['id']) ?>/enable" class="d-inline">
             <?= csrf_field() ?>
@@ -237,8 +265,8 @@
           <span class="text-muted small">SSL tidak didukung untuk APP_DOMAIN saat ini</span>
         <?php endif; ?>
         <form method="post" action="/apps/<?= e($app['id']) ?>/domain/remove"
-              onsubmit="return confirm('Hapus custom domain <?= e($customDomain) ?>? Sertifikat SSL-nya (bila ada) akan di-revoke.');">
-          <?= csrf_field() ?><button class="btn btn-outline-danger btn-sm"><?= svg_icon('trash') ?> Hapus domain</button>
+              <?php if ($isLegacyLocal): ?>onsubmit="return false;"<?php else: ?>onsubmit="return confirm('Hapus custom domain <?= e($customDomain) ?>? Sertifikat SSL-nya (bila ada) akan di-revoke.');"<?php endif; ?>>
+          <?= csrf_field() ?><button class="btn btn-outline-danger btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>><?= svg_icon('trash') ?> Hapus domain</button>
         </form>
         <?php endif; ?>
       </div>
@@ -250,15 +278,18 @@
     <?php elseif (!$canDomain): ?>
       <p class="text-muted small mb-0">Belum ada custom domain. Anda tidak punya hak mengubahnya.</p>
     <?php else: ?>
-      <form method="post" action="/apps/<?= e($app['id']) ?>/domain/set" class="row g-2 align-items-center">
+      <form method="post" action="/apps/<?= e($app['id']) ?>/domain/set" class="row g-2 align-items-center"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
         <?= csrf_field() ?>
         <div class="col-auto flex-grow-1">
-          <input type="text" name="domain" class="form-control form-control-sm mono" placeholder="mis. example.org" required>
+          <input type="text" name="domain" class="form-control form-control-sm mono" placeholder="mis. example.org" required<?= $isLegacyLocal ? ' readonly aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>
         </div>
         <div class="col-auto">
-          <button class="btn btn-primary btn-sm">Set Custom Domain</button>
+          <button class="btn btn-primary btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>Set Custom Domain</button>
         </div>
       </form>
+      <?php if ($isLegacyLocal): ?>
+        <p class="text-muted small mt-2 mb-0">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</p>
+      <?php else: ?>
       <p class="text-muted small mb-0 mt-2">
         Setelah diset, subdomain bawaan akan redirect (301) ke custom domain.
         <?php if ($domainServerAddress !== ''): ?>
@@ -267,6 +298,7 @@
         Arahkan DNS <strong>A/AAAA</strong> record domain tersebut ke IP publik server tempat app ini berjalan, lalu aktifkan SSL-nya.
         <?php endif; ?>
       </p>
+      <?php endif; ?>
     <?php endif; ?>
   </div>
 </section>
@@ -372,18 +404,18 @@
                             host <?= e((string) $aliasTargetPort) ?> tidak lagi dipublikasikan app — sementara diarahkan ke <?= e($aliasPrimaryLabel) ?>.
                           </div>
                         <?php endif; ?>
-                        <form method="post" action="/apps/<?= e($app['id']) ?>/domains/target" class="d-flex flex-wrap gap-1 align-items-center">
+                        <form method="post" action="/apps/<?= e($app['id']) ?>/domains/target" class="d-flex flex-wrap gap-1 align-items-center"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
                           <?= csrf_field() ?>
                           <input type="hidden" name="domain" value="<?= e($aliasDomain) ?>">
                           <label class="visually-hidden" for="alias-target-<?= e((string) $aliasIndex) ?>">Tujuan proxy <?= e($aliasDomain) ?></label>
                           <select class="form-select form-select-sm mono" id="alias-target-<?= e((string) $aliasIndex) ?>"
-                                  name="target_host_port" style="max-width:240px;">
+                                  name="target_host_port" style="max-width:240px;"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>
                             <option value=""<?= $aliasTargetPort === 0 ? ' selected' : '' ?>><?= e($aliasPrimaryLabel) ?></option>
                             <?php foreach ($aliasTargetOptions as $aliasOptionPort => $aliasOptionLabel): ?>
                               <option value="<?= e((string) $aliasOptionPort) ?>"<?= $aliasTargetPort === $aliasOptionPort ? ' selected' : '' ?>><?= e($aliasOptionLabel) ?></option>
                             <?php endforeach; ?>
                           </select>
-                          <button class="btn btn-outline-secondary btn-sm">Simpan</button>
+                          <button class="btn btn-outline-secondary btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>Simpan</button>
                         </form>
                       </td>
                       <td>
@@ -401,6 +433,13 @@
                             <span class="text-muted small">SSL aktif</span>
                           <?php elseif ($aliasPending): ?>
                             <span class="text-muted small">proses penerbitan SSL ...</span>
+                          <?php elseif ($isLegacyLocal): ?>
+                            <?php if ($sslSupported && $canSsl): ?>
+                              <button type="button" class="btn btn-outline-secondary btn-sm" disabled aria-disabled="true"
+                                      title="<?= e($legacyWriteTitle) ?>"><?= $aliasFailed ? svg_icon('refresh') . ' Retry SSL' : 'Aktifkan SSL' ?></button>
+                            <?php else: ?>
+                              <span class="text-muted small">SSL tidak didukung untuk APP_DOMAIN saat ini</span>
+                            <?php endif; ?>
                           <?php elseif ($sslSupported && $canSsl): ?>
                             <form method="post" action="/ssl/<?= e($app['id']) ?>/enable" class="d-inline">
                               <?= csrf_field() ?>
@@ -415,10 +454,10 @@
                             <span class="text-muted small">SSL tidak didukung untuk APP_DOMAIN saat ini</span>
                           <?php endif; ?>
                           <form method="post" action="/apps/<?= e($app['id']) ?>/domains/remove" class="d-inline"
-                                onsubmit="return confirm('Hapus domain tambahan <?= e($aliasDomain) ?>? Sertifikat SSL-nya (bila ada) akan di-revoke.');">
+                                <?php if ($isLegacyLocal): ?>onsubmit="return false;"<?php else: ?>onsubmit="return confirm('Hapus domain tambahan <?= e($aliasDomain) ?>? Sertifikat SSL-nya (bila ada) akan di-revoke.');"<?php endif; ?>>
                             <?= csrf_field() ?>
                             <input type="hidden" name="domain" value="<?= e($aliasDomain) ?>">
-                            <button class="btn btn-outline-danger btn-sm"><?= svg_icon('trash') ?> Hapus</button>
+                            <button class="btn btn-outline-danger btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>><?= svg_icon('trash') ?> Hapus</button>
                           </form>
                         </div>
                       </td>
@@ -433,18 +472,18 @@
               Batas <strong><?= e((string) $aliasMax) ?></strong> domain tambahan sudah tercapai — hapus salah satu domain di atas untuk menambah yang lain.
             </p>
           <?php else: ?>
-            <form method="post" action="/apps/<?= e($app['id']) ?>/domains" class="row g-2 align-items-center">
+            <form method="post" action="/apps/<?= e($app['id']) ?>/domains" class="row g-2 align-items-center"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
               <?= csrf_field() ?>
               <div class="col-12 col-md-auto flex-grow-1">
                 <label class="visually-hidden" for="alias-domain-input">Domain tambahan (FQDN)</label>
                 <input type="text" class="form-control form-control-sm mono" id="alias-domain-input" name="domain"
                        placeholder="mis. site2.example.org" required autocomplete="off" spellcheck="false"
-                       style="max-width:420px;">
+                       style="max-width:420px;"<?= $isLegacyLocal ? ' readonly aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>
               </div>
               <div class="col-12 col-md-auto">
                 <label class="visually-hidden" for="alias-target-input">Tujuan proxy domain tambahan</label>
                 <select class="form-select form-select-sm mono" id="alias-target-input" name="target_host_port"
-                        style="max-width:240px;" title="Service/port tujuan proxy domain ini; kosongkan untuk primary service app.">
+                        style="max-width:240px;" title="Service/port tujuan proxy domain ini; kosongkan untuk primary service app."<?= $isLegacyLocal ? ' disabled aria-disabled="true"' : '' ?>>
                   <option value=""><?= e($aliasPrimaryLabel) ?></option>
                   <?php foreach ($aliasTargetOptions as $aliasOptionPort => $aliasOptionLabel): ?>
                     <option value="<?= e((string) $aliasOptionPort) ?>"><?= e($aliasOptionLabel) ?></option>
@@ -452,9 +491,12 @@
                 </select>
               </div>
               <div class="col-12 col-md-auto">
-                <button class="btn btn-primary btn-sm"><?= svg_icon('plus') ?> Tambah Domain</button>
+                <button class="btn btn-primary btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>><?= svg_icon('plus') ?> Tambah Domain</button>
               </div>
             </form>
+            <?php if ($isLegacyLocal): ?>
+              <p class="text-muted small mt-2 mb-0">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</p>
+            <?php endif; ?>
           <?php endif; ?>
           <p class="text-muted small mb-0 mt-2">
             Maksimal <strong><?= e((string) $aliasMax) ?></strong> domain tambahan per app. Domain tambahan melayani app yang sama
@@ -517,20 +559,20 @@
           <?php if (!$canRoutes): ?>
             <p class="text-muted small mb-0">Anda tidak punya hak mengubah rute proxy app ini.</p>
           <?php else: ?>
-            <form method="post" action="/apps/<?= e($app['id']) ?>/routes" class="mb-3">
+            <form method="post" action="/apps/<?= e($app['id']) ?>/routes" class="mb-3"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
               <?= csrf_field() ?>
-              <textarea name="routes" class="form-control form-control-sm mono" rows="4" spellcheck="false"><?= e(\app\library\Nginx\NginxRoutes::toText($appRoutes)) ?></textarea>
+              <textarea name="routes" class="form-control form-control-sm mono" rows="4" spellcheck="false"<?= $isLegacyLocal ? ' readonly aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>><?= e(\app\library\Nginx\NginxRoutes::toText($appRoutes)) ?></textarea>
               <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
-                <button class="btn btn-primary btn-sm">Simpan &amp; Terapkan</button>
+                <button class="btn btn-primary btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>Simpan &amp; Terapkan</button>
                 <span class="text-muted small">Menyimpan akan menulis ulang config Nginx app ini, mengujinya dengan <span class="mono">nginx -t</span>, lalu me-reload Nginx host. Bila uji gagal, rute dikembalikan ke kondisi sebelumnya.</span>
               </div>
             </form>
             <?php if (!empty($appRoutes)): ?>
               <form method="post" action="/apps/<?= e($app['id']) ?>/routes"
-                    onsubmit="return confirm('Hapus semua rute proxy tambahan app ini?');">
+                    <?php if ($isLegacyLocal): ?>onsubmit="return false;"<?php else: ?>onsubmit="return confirm('Hapus semua rute proxy tambahan app ini?');"<?php endif; ?>>
                 <?= csrf_field() ?>
                 <input type="hidden" name="routes" value="">
-                <button class="btn btn-outline-danger btn-sm">Hapus semua rute</button>
+                <button class="btn btn-outline-danger btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>Hapus semua rute</button>
               </form>
             <?php endif; ?>
           <?php endif; ?>
@@ -575,7 +617,7 @@
           <?php if (!$canDomain): ?>
             <p class="text-muted small mb-0">Anda tidak punya hak mengubah batas unggah app ini.</p>
           <?php else: ?>
-            <form method="post" action="/apps/<?= e($app['id']) ?>/upload-limit">
+            <form method="post" action="/apps/<?= e($app['id']) ?>/upload-limit"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
               <?= csrf_field() ?>
               <div class="row g-2 align-items-end">
                 <div class="col-12 col-md-auto">
@@ -583,10 +625,10 @@
                   <input type="number" class="form-control form-control-sm" id="upload-limit-mb" name="upload_limit_mb"
                          min="0" max="10240" step="1"
                          value="<?= $uploadLimitMb > 0 ? e((string) $uploadLimitMb) : '' ?>"
-                         placeholder="0 = default host" style="max-width:200px;">
+                         placeholder="0 = default host" style="max-width:200px;"<?= $isLegacyLocal ? ' readonly aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>
                 </div>
                 <div class="col-12 col-md-auto">
-                  <button class="btn btn-primary btn-sm">Simpan &amp; Terapkan</button>
+                  <button class="btn btn-primary btn-sm"<?= $isLegacyLocal ? ' disabled aria-disabled="true" title="' . e($legacyWriteTitle) . '"' : '' ?>>Simpan &amp; Terapkan</button>
                 </div>
               </div>
               <div class="form-text">
@@ -594,6 +636,9 @@
                 Menyimpan akan menulis ulang config Nginx app, mengujinya dengan <span class="mono">nginx -t</span>,
                 lalu me-reload Nginx host; bila uji gagal, nilai dikembalikan ke kondisi sebelumnya.
               </div>
+              <?php if ($isLegacyLocal): ?>
+                <p class="text-muted small mt-2 mb-0">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</p>
+              <?php endif; ?>
             </form>
           <?php endif; ?>
         <?php endif; ?>

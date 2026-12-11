@@ -29,6 +29,14 @@ class BranchChangeServiceTest extends TestCase
         $this->root = sys_get_temp_dir() . '/rames-branch-change-' . bin2hex(random_bytes(5));
         $this->db = $this->root . '.sqlite';
         mkdir($this->root, 0777, true);
+
+        // Server agent untuk app uji: switch_branch dilarang di scope lokal.
+        (new ServerStore($this->db))->create([
+            'id' => 'agent-1',
+            'name' => 'agent-1',
+            'kind' => 'agent',
+            'enabled' => true,
+        ]);
     }
 
     protected function tearDown(): void
@@ -69,12 +77,6 @@ class BranchChangeServiceTest extends TestCase
     public function testAgentAppDoesNotRequireLocalArtifactDirectoryAndStillQueuesSwitchMode(): void
     {
         $servers = new ServerStore($this->db);
-        $servers->create([
-            'id' => 'agent-1',
-            'name' => 'agent-1',
-            'kind' => 'agent',
-            'enabled' => true,
-        ]);
         $store = new AppStore($this->db);
         $app = $this->app($store, ['server_id' => 'agent-1']);
         $spawned = [];
@@ -112,6 +114,31 @@ class BranchChangeServiceTest extends TestCase
 
         self::assertSame([], $spawned);
         self::assertSame('running', $store->find($app['id'])['status']);
+    }
+
+    public function testLegacyLocalAppIsRejectedBeforeGuardOrSpawn(): void
+    {
+        $store = new AppStore($this->db);
+        $app = $this->app($store, ['server_id' => ServerStore::LOCAL_ID]);
+        mkdir($this->root . '/apps/demo', 0777, true);
+        $spawned = [];
+        $guardCalls = 0;
+
+        try {
+            $this->service($store, $spawned)->change($app, 'release', function () use (&$guardCalls): void {
+                $guardCalls++;
+            });
+            self::fail('switch_branch app legacy lokal harus ditolak');
+        } catch (BranchChangeBlocked $e) {
+            self::assertFalse($e->busy());
+            self::assertStringContainsString('server lokal (legacy)', $e->getMessage());
+            self::assertStringContainsString('Pindahkan app ke server agent', $e->getMessage());
+        }
+
+        self::assertSame(0, $guardCalls);
+        self::assertSame([], $spawned);
+        self::assertSame('running', $store->find($app['id'])['status']);
+        self::assertSame('main', $store->find($app['id'])['branch']);
     }
 
     public function testNonGitAndImportedAppsAreRejected(): void
@@ -234,6 +261,7 @@ class BranchChangeServiceTest extends TestCase
         return $store->create($extra + [
             'name' => $name,
             'owner_id' => 'u1',
+            'server_id' => 'agent-1',
             'source' => 'git',
             'repo_url' => 'https://example.test/team/demo.git',
             'branch' => 'main',

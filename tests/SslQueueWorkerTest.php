@@ -78,7 +78,7 @@ class SslQueueWorkerTest extends TestCase
 
     public function testAppJobRunsTheSslCliAndMarksDone(): void
     {
-        $app = (new AppStore($this->file))->create(['name' => 'app-ssl', 'status' => 'running']);
+        $app = (new AppStore($this->file))->create(['name' => 'app-ssl', 'server_id' => 'agent-ssl', 'status' => 'running']);
         $this->queue->enqueueApp($app, 'app-ssl.example.com', 'ssl', 'u1');
 
         $this->assertSame('done', $this->worker(['code' => 0])->tick());
@@ -121,7 +121,7 @@ class SslQueueWorkerTest extends TestCase
 
     public function testTransientFailureRetriesAndKeepsTheTargetPending(): void
     {
-        $app = (new AppStore($this->file))->create(['name' => 'app-retry', 'status' => 'running']);
+        $app = (new AppStore($this->file))->create(['name' => 'app-retry', 'server_id' => 'agent-ssl', 'status' => 'running']);
         $this->queue->enqueueApp($app, 'retry.example.com', 'ssl');
 
         $status = $this->worker([
@@ -147,7 +147,7 @@ class SslQueueWorkerTest extends TestCase
 
     public function testPermanentFailureMarksTheTargetFailed(): void
     {
-        $app = (new AppStore($this->file))->create(['name' => 'app-gagal', 'status' => 'running']);
+        $app = (new AppStore($this->file))->create(['name' => 'app-gagal', 'server_id' => 'agent-ssl', 'status' => 'running']);
         $this->queue->enqueueApp($app, 'gagal.example.com', 'ssl');
 
         $status = $this->worker([
@@ -213,7 +213,7 @@ class SslQueueWorkerTest extends TestCase
 
     public function testTimeoutIsTreatedAsTransient(): void
     {
-        $app = (new AppStore($this->file))->create(['name' => 'app-timeout', 'status' => 'running']);
+        $app = (new AppStore($this->file))->create(['name' => 'app-timeout', 'server_id' => 'agent-ssl', 'status' => 'running']);
         $this->queue->enqueueApp($app, 'timeout.example.com', 'ssl');
 
         $status = $this->worker([
@@ -236,7 +236,7 @@ class SslQueueWorkerTest extends TestCase
      */
     public function testExecutorExceptionDoesNotEscapeTick(): void
     {
-        $app = (new AppStore($this->file))->create(['name' => 'app-ex', 'status' => 'running']);
+        $app = (new AppStore($this->file))->create(['name' => 'app-ex', 'server_id' => 'agent-ssl', 'status' => 'running']);
         $this->queue->enqueueApp($app, 'exception.example.com', 'ssl');
 
         $worker = new SslQueueWorker($this->queue, static function (array $command): array {

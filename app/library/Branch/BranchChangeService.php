@@ -7,6 +7,7 @@ use app\library\Deploy\AppBuildService;
 use app\library\Deploy\DeploySpawner;
 use app\library\Deploy\ComposeSource;
 use app\library\Deploy\ImportedApp;
+use app\library\Deploy\PlacementPolicy;
 use app\library\Deploy\ServerResolver;
 use app\library\Git\GitService;
 use app\library\Storage\AppStore;
@@ -70,6 +71,15 @@ final class BranchChangeService
             throw new BranchChangeBlocked($artifactError);
         }
 
+        // Dashboard = control plane: switch_branch dilarang untuk app legacy
+        // scope `local` (spawner juga menjaga; dicek di sini supaya status
+        // tidak berubah sebelum worker ditolak).
+        try {
+            PlacementPolicy::assertWorkerMode($app, self::MODE);
+        } catch (RuntimeException $e) {
+            throw new BranchChangeBlocked($e->getMessage());
+        }
+
         if ($guard !== null) {
             $guard();
         }
@@ -88,14 +98,24 @@ final class BranchChangeService
         });
 
         $spawner = $this->spawner ?? new DeploySpawner(null, $store);
-        if (!$spawner->spawn($id, self::MODE, $branch, $actorId)) {
+        try {
+            $spawned = $spawner->spawn($id, self::MODE, $branch, $actorId);
+        } catch (RuntimeException $e) {
+            // Spawner melempar app hilang/mode dilarang SEBELUM proses dibuat.
+            // Terjemahkan menjadi kegagalan terstruktur (bukan 500) setelah
+            // memulihkan status app yang sempat ditandai `deploying`.
+            $spawned = false;
+            $spawnError = $e->getMessage();
+        }
+
+        if (!$spawned) {
             $store->update($id, static function (array &$state): void {
                 $state['status'] = 'error';
                 $state['stage'] = null;
                 $state['message'] = 'Gagal menjalankan worker perpindahan branch.';
                 $state['error'] = 'Gagal spawn worker perpindahan branch.';
             });
-            throw new BranchChangeBlocked(self::SPAWN_FAILED_MESSAGE);
+            throw new BranchChangeBlocked($spawnError ?? self::SPAWN_FAILED_MESSAGE);
         }
 
         return [

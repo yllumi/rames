@@ -29,7 +29,9 @@ use RuntimeException;
  *     `migration_push` (sumber agent) / `migration_pull` (target agent)
  *     fail-closed; repo restic migrasi terkonfigurasi di control plane; nama/
  *     domain/port/prefix container tidak bentrok di target; bind di luar
- *     direktori app ditolak (sumber lokal) — `--dry-run` berhenti di sini;
+ *     direktori app ditolak (sumber lokal); target `local` **ditolak**
+ *     (dashboard bukan target deploy — arah resmi `agentify` menyusul) —
+ *     `--dry-run` berhenti di sini;
  *  2. catat rekaman migrasi (`running`);
  *  3. stop app di sumber;
  *  4. push data (sumber) — volume project + berkas bind;
@@ -175,6 +177,17 @@ final class MigrationService
         }
 
         $to = $toRaw === ServerStore::LOCAL_ID ? ServerStore::LOCAL_ID : $toRaw;
+
+        // Dashboard = control plane: target migrasi `local` dihapus dari
+        // arah resmi (localize deprecated). Tolak SEBELUM menyentuh store/
+        // sisi mana pun; arahkan ke server agent.
+        if ($to === ServerStore::LOCAL_ID) {
+            throw new InvalidArgumentException(
+                'Target migrasi "local" tidak didukung: dashboard tidak lagi menjadi target deploy. '
+                . 'Pilih server agent sebagai target (`--to=<server_id>`); pemindahan app lokal ke '
+                . 'server agent (agentify) menyusul.'
+            );
+        }
 
         $app = $this->apps()->find($appId);
         if ($app === null) {

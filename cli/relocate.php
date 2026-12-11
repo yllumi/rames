@@ -13,8 +13,9 @@ declare(strict_types=1);
  *   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
  *   php cli/relocate.php inventory --server=<id> [--json]
  *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
- *   php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
- *   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]
+ *   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure]
+ *     (target `--to=local` ditolak — exit 2; dashboard bukan target deploy)
+ *   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
  *
  * Backup dijalankan oleh timer host yang memanggil skrip ini DI DALAM container
  * dashboard. Restore dijalankan manual di server baru setelah container
@@ -28,7 +29,8 @@ declare(strict_types=1);
  * project compose yang berjalan di server itu (read-only, tanpa env/secret).
  *
  * Fase 4a: `migrate` memindahkan **satu app beserta datanya** ke server lain
- * (`--to=<server_id|local>`) lewat repo restic migrasi bersama
+ * (`--to=<server_id>`; target `local` **ditolak** — `InvalidArgumentException`
+ * ⇒ exit 2, dashboard bukan target deploy) lewat repo restic migrasi bersama
  * (`RESTIC_MIGRATION_REPOSITORY`, terpisah dari repo volume & state). App
  * `origin=folder|imported` ditolak. Alur: stop sumber → push data → pindah
  * `server_id` → deploy target → stop/pull/start target → tarik state; kegagalan
@@ -75,7 +77,6 @@ declare(strict_types=1);
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\ServerResolver;
 use app\library\Relocate\ClaimService;
-use app\library\Relocate\LocalizeService;
 use app\library\Relocate\MigrationBusyException;
 use app\library\Relocate\MigrationService;
 use app\library\Relocate\ReconcileService;
@@ -110,12 +111,14 @@ Usage:
   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
   php cli/relocate.php inventory --server=<id> [--json]
   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
-  php cli/relocate.php migrate --app=<id> --to=<server_id|local> [--no-data] [--dry-run] [--keep-target-on-failure]
-  php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]
+  php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure]
+      (target `--to=local` ditolak — exit 2)
+  php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
 
 Exit: 1 = opsi/argumen tidak dikenal atau kegagalan; 2 = konfigurasi kurang
       (mis. --server wajib, repo state belum dikonfigurasi, reconcile tanpa
-      --server/--app/--all, localize tanpa --server, server tak dikenal).
+      --server/--app/--all, target migrate `local` / `localize` tidak
+      didukung, server tak dikenal).
 
 TXT;
 
@@ -574,7 +577,7 @@ switch ($mode) {
 
     case 'migrate':
         if ($claimedAppId === '' || $migrateTo === '') {
-            $err('Konfigurasi tidak valid: `--app=<id>` dan `--to=<server_id|local>` wajib untuk migrate.');
+            $err('Konfigurasi tidak valid: `--app=<id>` dan `--to=<server_id>` wajib untuk migrate (target `local` ditolak).');
             $err($usage);
             exit(2);
         }
@@ -642,105 +645,10 @@ switch ($mode) {
         break;
 
     case 'localize':
-        if ($serverId === '') {
-            $err('Konfigurasi tidak valid: `--server=<id>` wajib untuk localize.');
-            $err($usage);
-            exit(2);
-        }
-
-        $localizeSummary = null;
-        $runGuarded(static function () use ($out, $serverId, $claimedAppId, $dryRun, &$localizeSummary): void {
-            $service = new LocalizeService(
-                logger: static function (string $stage, string $message) use ($out): void {
-                    $out('[' . $stage . '] ' . $message);
-                }
-            );
-
-            $localizeSummary = $service->localize([
-                'server_id' => $serverId,
-                'app_id' => $claimedAppId,
-                'dry_run' => $dryRun,
-            ]);
-        });
-
-        /** @var array<string,mixed> $summary */
-        $summary = is_array($localizeSummary) ? $localizeSummary : [];
-        $out('server     : ' . $serverId . ' → local' . (!empty($summary['dry_run']) ? ' (dry-run)' : ''));
-        $out('localized  : ' . count((array) ($summary['localized'] ?? [])));
-        $printedWarnings = [];
-        foreach ((array) ($summary['localized'] ?? []) as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $ports = [];
-            foreach ((array) ($row['ports'] ?? $row['host_ports'] ?? []) as $port) {
-                if (is_array($port) && (int) ($port['host'] ?? 0) > 0) {
-                    $ports[] = (string) $port['host'] . '→' . (string) $port['container'];
-                }
-            }
-            $out(sprintf(
-                '  %-10s : %s [%s] — %s%s',
-                (string) ($row['status'] ?? '-'),
-                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
-                (string) ($row['server_id'] ?? 'local'),
-                (string) ($row['message'] ?? ''),
-                $ports !== [] ? ' port: ' . implode(', ', $ports) : ''
-            ));
-            if ((string) ($row['warning'] ?? '') !== '') {
-                $printedWarnings[(string) $row['warning']] = true;
-                $err('warning    : ' . (string) $row['warning']);
-            }
-            if (!empty($summary['dry_run'])) {
-                $containers = array_values(array_filter(
-                    array_map('strval', (array) ($row['containers'] ?? [])),
-                    static fn (string $value): bool => $value !== ''
-                ));
-                $volumes = array_values(array_filter(
-                    array_map('strval', (array) ($row['volumes'] ?? [])),
-                    static fn (string $value): bool => $value !== ''
-                ));
-                $out('  container  : ' . ($containers === [] ? '(tidak ada)' : implode(', ', $containers)));
-                $out('  volume     : ' . ($volumes === [] ? '(tidak ada)' : implode(', ', $volumes)));
-                $out('  downtime   : ' . (!empty($row['downtime']) ? 'ya (app dihentikan saat switch)' : '-'));
-            }
-        }
-
-        foreach ((array) ($summary['skipped'] ?? []) as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $out(sprintf(
-                'skipped    : %s — %s',
-                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
-                (string) ($row['reason'] ?? '')
-            ));
-        }
-
-        foreach ((array) ($summary['warnings'] ?? []) as $warning) {
-            if (is_string($warning) && $warning !== '' && !isset($printedWarnings[$warning])) {
-                $err('warning    : ' . $warning);
-            }
-        }
-
-        foreach ((array) ($summary['failed'] ?? []) as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $err(sprintf(
-                'failed     : %s — %s',
-                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app'] ?? ''),
-                (string) ($row['error'] ?? '')
-            ));
-            if (!empty($row['rolled_back'])) {
-                $err('catatan    : rollback dijalankan — app kembali ke server ' . $serverId . '.');
-            }
-        }
-
-        // Kegagalan per app adalah kegagalan perintah (skipped bukan kegagalan).
-        if (($summary['failed'] ?? []) !== []) {
-            exit(1);
-        }
-        break;
+        // Dinonaktifkan: dashboard tidak lagi menjadi target deploy (arahan
+        // resmi = server agent; `agentify` menyusul di misi terpisah).
+        $err('localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; gunakan server agent (agentify menyusul)');
+        exit(2);
 }
 
 exit(0);

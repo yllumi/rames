@@ -137,6 +137,21 @@ if (!function_exists('app_subdomain_of')) {
     }
 }
 
+if (!function_exists('app_is_legacy_local')) {
+    /**
+     * App berada di scope `local` (server dashboard) — "app legacy" yang
+     * bersifat read-only + siklus hidup dasar. Dipakai view/controller untuk
+     * menyembunyikan aksi deploy; keputusan akhir tetap
+     * {@see \app\library\Deploy\PlacementPolicy}.
+     *
+     * @param array<string,mixed> $app
+     */
+    function app_is_legacy_local(array $app): bool
+    {
+        return \app\library\Deploy\PlacementPolicy::isLegacyLocal($app);
+    }
+}
+
 if (!function_exists('app_subdomain_label')) {
     /**
      * Label subdomain efektif app (tanpa domain dasar server) — dipakai UI untuk

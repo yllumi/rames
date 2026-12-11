@@ -8,6 +8,7 @@ use app\library\Auth\AppAccessDenied;
 use app\library\Deploy\ServerResolver;
 use app\library\SSL\SslQueue;
 use app\library\Storage\AppStore;
+use app\library\Storage\ServerStore;
 use app\library\Storage\SqliteDatabase;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
@@ -54,6 +55,9 @@ class SslControllerApiTest extends TestCase
     private const VIEWER = ['id' => 'u2', 'username' => 'viewer', 'role' => 'member'];
     private const STRANGER = ['id' => 'u3', 'username' => 'stranger', 'role' => 'member'];
     private const ADMIN = ['id' => 'adm', 'username' => 'admin', 'role' => 'admin'];
+
+    /** Server agent pemilik app uji (dashboard = control plane; app legacy lokal read-only). */
+    private const AGENT_ID = 'vps-ssl';
 
     /**
      * Stub helper global (hanya di proses anak): `flash_set()` merekam ke
@@ -127,6 +131,24 @@ class SslControllerApiTest extends TestCase
 
         $this->configState = $this->snapshotConfigState();
         $this->useConfig();
+
+        // App uji berjalan di server agent (domain dasar `example.org` supaya
+        // FQDN subdomain tidak berubah) — kebijakan menolak penerbitan SSL
+        // untuk app legacy scope `local`.
+        $servers = new ServerStore();
+        $servers->local();
+        $servers->create([
+            'id' => self::AGENT_ID,
+            'name' => self::AGENT_ID,
+            'kind' => 'agent',
+            'enabled' => true,
+            'domain' => 'example.org',
+            'base_url' => 'https://127.0.0.1:8443',
+            'token' => 'tok-uji',
+            'status' => 'online',
+            'capabilities' => ['ssl_issue', 'nginx_write', 'nginx_reload'],
+        ]);
+        ServerResolver::forgetMemo();
     }
 
     protected function tearDown(): void
@@ -609,6 +631,41 @@ class SslControllerApiTest extends TestCase
         $this->assertSame('2026-06-01T00:00:00+00:00', $body['rows'][0]['expires_at']);
     }
 
+    /**
+     * Kebijakan penempatan: app legacy scope `local` tetap boleh **membaca**
+     * status SSL, tetapi permintaan penerbitan ditolak dengan pesan kebijakan
+     * (tanpa job, tanpa perubahan status).
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testLegacyLocalAppCanReadSslStatusButCannotEnqueue(): void
+    {
+        $this->installStubs(self::OWNER);
+        $app = (new AppStore())->create([
+            'name' => 'legacy-app',
+            'server_id' => ServerStore::LOCAL_ID,
+            'owner_id' => self::OWNER['id'],
+            'status' => 'running',
+            'containers' => [['host_port' => 30001, 'internal_port' => 80]],
+        ]);
+
+        // Baca status tetap boleh.
+        $status = $this->envelope($this->controller(true)->apiStatus($this->statusRequest()));
+        $this->assertContains('legacy-app.example.org', array_column($status['rows'], 'domain'));
+
+        // Tulis (antrean penerbitan) ditolak kebijakan.
+        $response = $this->controller(true)->apiEnable($this->enableRequest($app['id']), $app['id']);
+        $body = $this->envelope($response);
+
+        $this->assertSame(200, $response->getStatusCode(), 'penolakan bisnis bukan error HTTP');
+        $this->assertSame(1, $body['code']);
+        $this->assertFalse($body['ok']);
+        $this->assertStringContainsString('server lokal (legacy)', (string) $body['error']);
+        $this->assertStringContainsString('Pindahkan app ke server agent', (string) $body['error']);
+        $this->assertSame(0, $this->queue()->queueSize(), 'tidak ada job SSL');
+        $this->assertArrayNotHasKey('ssl_status', (new AppStore())->find($app['id']), 'status tidak tersentuh');
+    }
+
     // ==================================================================
     // Helper
     // ==================================================================
@@ -639,6 +696,7 @@ class SslControllerApiTest extends TestCase
     {
         return (new AppStore())->create(array_merge([
             'name' => $name,
+            'server_id' => self::AGENT_ID,
             'status' => 'running',
             'containers' => [['host_port' => 30001, 'internal_port' => 80]],
         ], $extra));

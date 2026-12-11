@@ -69,6 +69,15 @@ class AppApiControllerTest extends TestCase
             $this->keys[$username] = $this->users->issueApiKey((string) $user['id']);
         }
         $this->apps = new AppStore($this->db);
+
+        // Rebuild lewat API hanya untuk app di server agent (dashboard bukan
+        // target deploy).
+        (new ServerStore($this->db))->create([
+            'id' => 'agent-1',
+            'name' => 'agent-1',
+            'kind' => 'agent',
+            'enabled' => true,
+        ]);
     }
 
     protected function tearDown(): void
@@ -226,6 +235,7 @@ class AppApiControllerTest extends TestCase
         $this->apps->create([
             'name' => 'demo',
             'owner_id' => 'owner-other',
+            'server_id' => 'agent-1',
             'status' => 'running',
             'limits' => ['web' => ['cpus' => 1.0, 'memory_mb' => 1024]],
             'members' => [(string) $member['id'] => ['role' => 'operator']],
@@ -313,6 +323,7 @@ class AppApiControllerTest extends TestCase
         return $this->apps->create([
             'name' => $name,
             'owner_id' => $ownerId,
+            'server_id' => 'agent-1',
             'status' => 'running',
             'compose_files' => ['docker-compose.yml'],
         ]);

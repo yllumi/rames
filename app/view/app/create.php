@@ -1,16 +1,20 @@
 <?php $pageTitle = 'Create App'; $active = 'apps'; ?>
 <?php
-// Empat mode create app:
+// Tiga mode create app (dashboard = control plane, app baru wajib di server agent):
 //   git      — clone repo yang berisi docker-compose.yml (default)
 //   compose  — paste/upload docker-compose.yml + file pendukung (tanpa repo Git),
 //              untuk app dengan image prebuilt (tanpa build context).
 //   template — galeri template app siap-pakai (compose prebuilt yang sudah
 //              disiapkan di folder `templates/<slug>/`, docs/SPECS.md §7.2b).
-//   folder   — daftarkan project compose yang SUDAH ADA di folder server lokal
-//              (deploy in-place, `build:` didukung). Admin-only dan hanya aktif
-//              bila allowlist env `LOCAL_PROJECTS_ROOTS` diisi; Rames menulis
-//              berkas override-nya ke `<folder>/.rames/` (docs/SPECS.md §7.2).
+// Mode lama "Folder project" (project yang sudah ada di folder server LOKAL)
+// **tidak ditawarkan lagi**: ia hanya bisa berjalan di scope lokal, sedangkan
+// app baru wajib ditargetkan ke server agent. URL `?mode=folder` jatuh ke
+// wizard Git dengan catatan; server tetap penolak utama.
 $mode = in_array(($mode ?? 'git'), ['compose', 'template', 'folder'], true) ? (string) $mode : 'git';
+$wizardFolderWithdrawn = $mode === 'folder';
+if ($wizardFolderWithdrawn) {
+    $mode = 'git';
+}
 $templates = $templates ?? [];
 
 // State tambahan: saat clone repo private gagal, form dirender ulang bersama
@@ -29,29 +33,6 @@ $formBranch = $form_branch ?? 'main';
 $formCompose = $form_compose ?? '';
 $composeError = $compose_error ?? null;
 
-// Mode "Folder project" (deploy in-place). Semua variabel opsional: view tetap
-// aman bila controller belum mengirimnya (mode folder otomatis tidak aktif).
-$folderAvailable = (bool) ($folderAvailable ?? false);
-$folderRoots = is_array($folderRoots ?? null)
-    ? array_values(array_filter(
-        $folderRoots,
-        static fn (mixed $root): bool => is_string($root) && trim($root) !== ''
-    ))
-    : [];
-$folderErrorValue = $folderError ?? null;
-$folderError = is_string($folderErrorValue) && trim($folderErrorValue) !== ''
-    ? trim($folderErrorValue)
-    : null;
-// Path folder yang dipertahankan saat validasi gagal (bukan path final —
-// server memvalidasi ulang allowlist & isi folder).
-$formFolder = is_string($formFolder ?? null) ? trim((string) $formFolder) : '';
-if ($mode === 'folder' && !$folderAvailable) {
-    // Pertahanan berlapis: tab folder tidak dirender tanpa allowlist env, jadi URL
-    // `?mode=folder` yang diketik manual jatuh kembali ke mode Git. Server tetap
-    // menolak `POST /apps/create/folder` (otorisasi + allowlist).
-    $mode = 'git';
-}
-
 // Pemilih server tujuan (multi-server: docs/SPECS.md §2a, docs/ARCHITECTURE.md §5.22).
 // Payload dari `CreateController::serverFormContext()`: `servers`,
 // `selectedServerId`, `canSelectServer`. View hanya merender — server tetap
@@ -66,13 +47,46 @@ if ($wizardSelectedServerId === '') {
     $wizardSelectedServerId = \app\library\Storage\ServerStore::LOCAL_ID;
 }
 $wizardCanSelectServer = (bool) ($canSelectServer ?? false);
+
+// Dashboard = control plane: app baru **wajib** di server `kind=agent`.
+// `CreateController::serverFormContext()` sudah hanya mengirim server agent
+// (daftar bisa kosong bila user tidak punya grant), tetapi view tetap menyaring
+// defensif — hanya baris `kind=agent` yang ditawarkan. Server tetap penolak
+// utama (`PlacementPolicy::assertAgentTarget()`); filter ini lapisan tampilan,
+// bukan pengamanan.
+$wizardAgentServers = array_values(array_filter(
+    $wizardServers,
+    static function (array $wizardServer): bool {
+        $wizardKind = $wizardServer['kind'] ?? '';
+
+        return is_scalar($wizardKind) && strtolower(trim((string) $wizardKind)) === 'agent';
+    }
+));
+$wizardAgentIds = [];
+foreach ($wizardAgentServers as $wizardAgentServer) {
+    $wizardAgentId = $wizardText($wizardAgentServer['id'] ?? '');
+    if ($wizardAgentId !== '') {
+        $wizardAgentIds[] = $wizardAgentId;
+    }
+}
+// Baris agent tanpa id tidak dapat dipilih (server menolak `server_id` kosong).
+$wizardHasAgentServer = $wizardAgentIds !== [];
+// Id yang dikirim form bila selektor tidak dirender (mis. hanya satu agent):
+// pilihan pengguna bila valid, selain itu agent pertama. Kosong = belum ada
+// agent → submit dinonaktifkan (server tetap menolak `server_id` kosong).
+$wizardSubmitServerId = in_array($wizardSelectedServerId, $wizardAgentIds, true)
+    ? $wizardSelectedServerId
+    : (string) ($wizardAgentIds[0] ?? '');
+// Alasan nonaktifnya tombol submit (teks atribut `title`).
+$wizardCreateBlockedTitle = 'Belum ada server agent — app baru hanya bisa dibuat di server agent. '
+    . 'Tambahkan server agent dulu di halaman Servers.';
 // Selektor dirender untuk user yang **boleh memilih server** (admin maupun member
-// bergrant `server_select`) bila ada >1 pilihan. Controller hanya mengirim server
-// lokal saat `canSelectServer` false, jadi nama server lain tidak pernah dirender
-// (bukan sekadar tombol yang disembunyikan). View tetap menjaga diri sendiri: bila
-// `$wizardCanSelectServer` false, catatan read-only memakai proyeksi server lokal
-// (lihat `$wizardLocalServerProjection` di bawah).
-$wizardShowServerSelect = $wizardCanSelectServer && count($wizardServers) > 1;
+// bergrant `server_select`) bila ada >1 pilihan agent. Controller hanya mengirim
+// server lokal saat `canSelectServer` false, jadi nama server lain tidak pernah
+// dirender (bukan sekadar tombol yang disembunyikan). View tetap menjaga diri
+// sendiri: bila `$wizardCanSelectServer` false, catatan read-only memakai
+// proyeksi server lokal (lihat `$wizardLocalServerProjection` di bawah).
+$wizardShowServerSelect = $wizardCanSelectServer && count($wizardAgentIds) > 1;
 
 // Navigasi wizard mempertahankan pilihan server (docs/SPECS.md §2a). Parameter
 // `server_id` hanya ditambahkan bila server terpilih BUKAN server lokal **dan**
@@ -98,7 +112,7 @@ $wizardNavUrl = static function (string $path) use ($wizardNavServerParam): stri
 // memuat badge), kelas badge baku repo, dan catatan kesiapan.
 $wizardServerOptions = [];
 $wizardSelectedServer = null;
-foreach ($wizardServers as $wizardServer) {
+foreach ($wizardAgentServers as $wizardServer) {
     $wizardId = $wizardText($wizardServer['id'] ?? '');
     if ($wizardId === '') {
         continue;
@@ -166,6 +180,24 @@ if (!$wizardCanSelectServer && !$wizardSelectedServer['local']) {
     // (`resolveCreateServer()`).
     $wizardSelectedServer = $wizardLocalServerProjection;
 }
+// Ringkasan server efektif (read-only + hidden `server_id` saat selektor tidak
+// dirender): pilihan pengguna yang valid → agent pertama → proyeksi lokal.
+// Identitas agent tidak pernah dipakai bila user tidak berhak memilih server.
+$wizardEffectiveServer = $wizardSelectedServer;
+if ($wizardCanSelectServer && ($wizardSelectedServer['local'] || $wizardSelectedServer['id'] === '')) {
+    foreach ($wizardServerOptions as $wizardOptionCandidate) {
+        if ($wizardOptionCandidate['id'] === $wizardSubmitServerId) {
+            $wizardEffectiveServer = $wizardOptionCandidate;
+            break;
+        }
+    }
+}
+// Hidden `server_id`: hanya saat selektor tidak dirender (mis. tepat satu
+// agent / user tanpa grant) dan user boleh memilih server. Tanpa ini POST
+// kehilangan target agent dan ditolak `resolveCreateServer()`.
+$wizardHiddenServerId = (!$wizardShowServerSelect && $wizardCanSelectServer)
+    ? $wizardSubmitServerId
+    : '';
 
 $breadcrumbs = [
     ['label' => 'Apps', 'href' => '/apps'],
@@ -177,9 +209,48 @@ $breadcrumbs = [
 <div class="page-head mb-4">
   <div>
     <h1 class="h3 mb-1">Create App</h1>
-    <p class="text-muted mb-0">Pilih sumber app: clone repo Git, paste/upload <code>docker-compose.yml</code>, pakai template siap-pakai<?= $folderAvailable ? ', atau daftarkan folder project yang sudah ada di server' : '' ?>.</p>
+    <p class="text-muted mb-0">App baru selalu dibuat di <strong>server agent</strong> — pilih sumbernya: clone repo Git, paste/upload <code>docker-compose.yml</code>, atau template siap-pakai.</p>
   </div>
 </div>
+
+<?php
+// Pesan analisis folder (mis. `server_id` agent ditolak di `/apps/create/folder`)
+// tetap ditampilkan walau form folder tidak lagi dirender — server tetap penolak
+// utama dan user harus tahu alasannya.
+$wizardFolderError = is_scalar($folderError ?? null) && trim((string) $folderError) !== ''
+    ? trim((string) $folderError)
+    : '';
+?>
+<?php if ($wizardFolderWithdrawn): ?>
+<div class="alert alert-info d-flex align-items-start gap-2" role="alert" id="create-folder-withdrawn">
+  <?= svg_icon('message') ?>
+  <div class="flex-grow-1">
+    <div>
+      Mode <strong>Folder project</strong> tidak ditawarkan lagi: mode itu hanya bisa mendaftarkan folder di
+      server lokal, sedangkan app baru wajib dibuat di server agent. Pilih sumber lain di bawah, atau
+      tambahkan server agent di <a href="/servers">halaman Servers</a>.
+    </div>
+    <?php if ($wizardFolderError !== ''): ?>
+    <div class="mt-1"><strong>Folder ditolak:</strong> <?= e($wizardFolderError) ?></div>
+    <?php endif; ?>
+  </div>
+</div>
+<?php endif; ?>
+
+<?php if (!$wizardHasAgentServer): ?>
+<div class="alert alert-warning d-flex align-items-start gap-2" role="alert" id="create-no-agent-server">
+  <?= svg_icon('message') ?>
+  <div class="flex-grow-1">
+    <strong>Belum ada server agent.</strong>
+    Dashboard hanya <em>control plane</em> — app baru tidak bisa dibuat di server lokal.
+    <?php if ($wizardCanSelectServer): ?>
+      <a href="/servers">Tambahkan server agent</a> dulu di halaman Servers, lalu kembali ke sini.
+    <?php else: ?>
+      Minta admin menambahkan server agent dan memberi Anda akses memilih server.
+    <?php endif; ?>
+  </div>
+</div>
+<?php endif; ?>
 
 <nav aria-label="Mode create app">
 <ul class="nav nav-pills tab-scroll mb-3">
@@ -192,12 +263,6 @@ $breadcrumbs = [
   <li class="nav-item">
     <a class="nav-link <?= $mode === 'compose' ? 'active' : '' ?>" href="<?= e($wizardNavUrl('/apps/create?mode=compose')) ?>" <?= $mode === 'compose' ? 'aria-current="page"' : '' ?>>Compose (paste / upload)</a>
   </li>
-  <?php // Tab folder paling kanan dan hanya dirender bila allowlist folder aktif. ?>
-  <?php if ($folderAvailable): ?>
-  <li class="nav-item">
-    <a class="nav-link <?= $mode === 'folder' ? 'active' : '' ?>" href="<?= e($wizardNavUrl('/apps/create?mode=folder')) ?>" <?= $mode === 'folder' ? 'aria-current="page"' : '' ?>>Folder project</a>
-  </li>
-  <?php endif; ?>
 </ul>
 </nav>
 
@@ -218,6 +283,7 @@ $breadcrumbs = [
 
     <form method="post" action="/apps/create/compose" enctype="multipart/form-data">
       <?= csrf_field() ?>
+      <?php if ($wizardHasAgentServer): ?>
       <?php if ($wizardShowServerSelect): ?>
       <div class="mb-3">
         <label class="form-label" for="compose-server-id">Server tujuan</label>
@@ -227,8 +293,8 @@ $breadcrumbs = [
           <?php endforeach; ?>
         </select>
         <div class="form-text">
-          App dibangun &amp; dijalankan di server ini — <strong>lokal</strong> = dashboard ini,
-          <strong>agent</strong> = server terdaftar. Server app tidak bisa dipindah setelah app dibuat.
+          App dibangun &amp; dijalankan di server agent terpilih. Server lokal (dashboard) tidak
+          dipakai untuk deploy app; server app tidak bisa dipindah setelah app dibuat.
         </div>
         <?php foreach ($wizardServerOptions as $wizardServerOption): ?>
         <?php if (!$wizardServerOption['note']) { continue; } ?>
@@ -245,9 +311,14 @@ $breadcrumbs = [
       <div class="mb-3">
         <label class="form-label">Server tujuan</label>
         <p class="form-text mb-0">
-          App akan dibuat di server <strong><?= e($wizardSelectedServer['name']) ?></strong><?php if (!$wizardSelectedServer['local']): ?> <span class="badge <?= e($wizardSelectedServer['badge']) ?>"><?= e($wizardSelectedServer['status']) ?></span><?php endif; ?>.
+          App akan dibuat di server <strong><?= e($wizardEffectiveServer['name']) ?></strong><?php if (!$wizardEffectiveServer['local']): ?> <span class="badge <?= e($wizardEffectiveServer['badge']) ?>"><?= e($wizardEffectiveServer['status']) ?></span><?php endif; ?>.
+          App baru wajib di server agent — server lokal (dashboard) tidak dipakai untuk deploy.
         </p>
       </div>
+      <?php if ($wizardHiddenServerId !== ''): ?>
+      <input type="hidden" name="server_id" value="<?= e($wizardHiddenServerId) ?>">
+      <?php endif; ?>
+      <?php endif; ?>
       <?php endif; ?>
       <div class="mb-3">
         <label class="form-label" for="compose-name">Nama app (slug)</label>
@@ -296,7 +367,7 @@ $breadcrumbs = [
       </div>
 
       <div class="d-flex gap-2">
-        <button type="submit" class="btn btn-primary">Lanjut ke Konfirmasi</button>
+        <button type="submit" class="btn btn-primary"<?= $wizardHasAgentServer ? '' : ' disabled aria-disabled="true" title="' . e($wizardCreateBlockedTitle) . '"' ?>>Lanjut ke Konfirmasi</button>
         <a class="btn btn-outline-secondary" href="/apps">Batal</a>
       </div>
     </form>
@@ -421,8 +492,10 @@ $logoMap = template_logo_map();
         </div>
       </div>
       <div class="modal-footer">
-        <?php if ($t['valid']): ?>
+        <?php if ($t['valid'] && $wizardHasAgentServer): ?>
         <a class="btn btn-primary" href="<?= e($wizardNavUrl('/apps/create/template/' . $t['slug'])) ?>">Deploy</a>
+        <?php elseif ($t['valid']): ?>
+        <span class="btn btn-primary disabled" aria-disabled="true" title="<?= e($wizardCreateBlockedTitle) ?>">Deploy</span>
         <?php else: ?>
         <button type="button" class="btn btn-primary" disabled>Deploy</button>
         <?php endif; ?>
@@ -433,99 +506,6 @@ $logoMap = template_logo_map();
 </div>
 <?php endforeach; ?>
 <?php endif; ?>
-
-<?php elseif ($mode === 'folder'): ?>
-<div class="card form-card">
-  <div class="card-body p-4">
-    <p class="text-muted small">
-      Daftarkan project <strong>docker compose yang sudah ada di folder server lokal ini</strong>. Rames
-      menjalankan <code>docker compose</code> langsung di folder tersebut (<em>in-place</em>) lalu mengelola
-      port, domain, SSL, env, dan limit resource lewat berkas override-nya sendiri.
-    </p>
-
-    <?php if ($folderError !== null): ?>
-    <div class="alert alert-warning" role="alert">
-      <strong>Folder ditolak:</strong> <?= e($folderError) ?>
-    </div>
-    <?php endif; ?>
-
-    <div class="mb-3">
-      <label class="form-label">Server tujuan</label>
-      <p class="form-text mb-0">
-        Hanya server <strong>lokal</strong> — folder project harus terlihat oleh dashboard ini. Untuk app di
-        server lain, gunakan mode <a href="<?= e($wizardNavUrl('/apps/create')) ?>">Clone repo Git</a>.
-      </p>
-    </div>
-
-    <form method="post" action="/apps/create/folder">
-      <?= csrf_field() ?>
-
-      <div class="mb-3">
-        <label class="form-label" for="folder-name">Nama app (slug)</label>
-        <input type="text" class="form-control" id="folder-name" name="name" placeholder="myapp" value="<?= e($formName) ?>" required>
-        <div class="form-text">
-          Hanya huruf kecil a-z, angka, dan strip (-). Dipakai sebagai nama <strong>project compose</strong>
-          (bukan nama folder) dan subdomain default.
-        </div>
-      </div>
-
-      <div class="mb-3">
-        <label class="form-label" for="folder-subdomain">Subdomain <span class="text-muted small">(opsional)</span></label>
-        <input type="text" class="form-control mono" id="folder-subdomain" name="subdomain" value="<?= e($formSubdomain) ?>"
-               placeholder="myapp-7k2x9p" pattern="[a-z0-9](?:[a-z0-9-]*[a-z0-9])?" maxlength="63" autocomplete="off"
-               title="Huruf kecil a-z, angka, dan strip (-) saja; tidak boleh diawali/diakhiri strip; maksimal 63 karakter."
-               style="max-width:360px;">
-        <div class="form-text">
-          Kosongkan = pakai nama app. Dipakai untuk vhost Nginx &amp; sertifikat SSL
-          (<span class="mono">{subdomain}.<?= e((string) config('deploy.app_domain')) ?></span>).
-          Terisi otomatis saat Anda mengetik nama app — boleh diubah.
-        </div>
-      </div>
-
-      <div class="mb-3">
-        <label class="form-label" for="folder-path">Path folder project</label>
-        <div class="d-flex flex-wrap align-items-start gap-2">
-          <input type="text" class="form-control mono" id="folder-path" name="folder" value="<?= e($formFolder) ?>"
-                 placeholder="/srv/projects/myapp" required autocomplete="off" spellcheck="false"
-                 aria-describedby="folder-path-help" style="max-width:520px;">
-          <?php // Tombol hanya jalan pintas: tanpa JS, path absolut bisa diketik langsung. ?>
-          <button type="button" class="btn btn-outline-secondary" id="folder-browse"
-                  aria-haspopup="dialog" aria-controls="folder-picker-modal"
-                  title="Telusuri folder di server" aria-label="Telusuri folder di server"><?= svg_icon('folder') ?> Telusuri</button>
-        </div>
-        <div class="form-text" id="folder-path-help">
-          Path <strong>absolut</strong> folder yang berisi <code>docker-compose.yml</code> di level teratas folder
-          itu. Boleh diketik langsung; tombol <em>Telusuri</em> hanya membantu memilih.
-        </div>
-        <?php if ($folderRoots !== []): ?>
-        <div class="form-text">
-          Folder yang diizinkan (allowlist server):
-          <ul class="mb-0 ps-3">
-            <?php foreach ($folderRoots as $folderRoot): ?>
-            <li class="mono text-break"><?= e($folderRoot) ?></li>
-            <?php endforeach; ?>
-          </ul>
-        </div>
-        <?php endif; ?>
-      </div>
-
-      <div class="alert alert-secondary small" role="alert">
-        <ul class="mb-0 ps-3">
-          <li><code>docker-compose.yml</code> dibaca di <strong>root folder</strong> — sub-folder tidak dicari.</li>
-          <li><code>build:</code> didukung: image di-build in-place dari konteks di folder ini.</li>
-          <li>Rames menulis berkas override ke <span class="mono">&lt;folder&gt;/.rames/</span>; berkas compose milik Anda tidak ditimpa.</li>
-          <li>Project compose memakai <strong>nama app</strong> di atas, jadi container lama dengan nama project lain tidak dipakai ulang.</li>
-          <li>Folder project <strong>tidak dihapus</strong> saat app dihapus dari Rames (hanya record &amp; konfigurasi Rames yang dilepas).</li>
-        </ul>
-      </div>
-
-      <div class="d-flex gap-2">
-        <button type="submit" class="btn btn-primary">Daftarkan Folder</button>
-        <a class="btn btn-outline-secondary" href="/apps">Batal</a>
-      </div>
-    </form>
-  </div>
-</div>
 
 <?php else: ?>
 <div class="card form-card">
@@ -549,6 +529,7 @@ $logoMap = template_logo_map();
 
     <form method="post" action="/apps/create">
       <?= csrf_field() ?>
+      <?php if ($wizardHasAgentServer): ?>
       <?php if ($wizardShowServerSelect): ?>
       <div class="mb-3">
         <label class="form-label" for="git-server-id">Server tujuan</label>
@@ -558,8 +539,8 @@ $logoMap = template_logo_map();
           <?php endforeach; ?>
         </select>
         <div class="form-text">
-          App dibangun &amp; dijalankan di server ini — <strong>lokal</strong> = dashboard ini,
-          <strong>agent</strong> = server terdaftar (repo di-clone di server itu). Server app tidak bisa dipindah setelah app dibuat.
+          App dibangun &amp; dijalankan di server agent ini (repo di-clone di server itu).
+          Server lokal (dashboard) tidak dipakai untuk deploy app; server app tidak bisa dipindah setelah app dibuat.
         </div>
         <?php foreach ($wizardServerOptions as $wizardServerOption): ?>
         <?php if (!$wizardServerOption['note']) { continue; } ?>
@@ -576,9 +557,14 @@ $logoMap = template_logo_map();
       <div class="mb-3">
         <label class="form-label">Server tujuan</label>
         <p class="form-text mb-0">
-          App akan dibuat di server <strong><?= e($wizardSelectedServer['name']) ?></strong><?php if (!$wizardSelectedServer['local']): ?> <span class="badge <?= e($wizardSelectedServer['badge']) ?>"><?= e($wizardSelectedServer['status']) ?></span><?php endif; ?>.
+          App akan dibuat di server <strong><?= e($wizardEffectiveServer['name']) ?></strong><?php if (!$wizardEffectiveServer['local']): ?> <span class="badge <?= e($wizardEffectiveServer['badge']) ?>"><?= e($wizardEffectiveServer['status']) ?></span><?php endif; ?>.
+          App baru wajib di server agent — server lokal (dashboard) tidak dipakai untuk deploy.
         </p>
       </div>
+      <?php if ($wizardHiddenServerId !== ''): ?>
+      <input type="hidden" name="server_id" value="<?= e($wizardHiddenServerId) ?>">
+      <?php endif; ?>
+      <?php endif; ?>
       <?php endif; ?>
       <div class="mb-3">
         <label class="form-label" for="name">Nama app (slug)</label>
@@ -624,46 +610,10 @@ $logoMap = template_logo_map();
       </div>
 
       <div class="d-flex gap-2">
-        <button type="submit" class="btn btn-primary">Analisis Repo</button>
+        <button type="submit" class="btn btn-primary"<?= $wizardHasAgentServer ? '' : ' disabled aria-disabled="true" title="' . e($wizardCreateBlockedTitle) . '"' ?>>Analisis Repo</button>
         <a class="btn btn-outline-secondary" href="/apps">Batal</a>
       </div>
     </form>
-  </div>
-</div>
-<?php endif; ?>
-
-<?php if ($mode === 'folder'): ?>
-<!-- Pemilih folder project: daftar direktori dari GET /api/local-projects (dibatasi
-     allowlist server). Logika di /js/local-folder.js; semua teks dari server
-     dirender lewat textContent/createTextNode (anti-XSS), ikon via ramesIconNode(). -->
-<div class="modal fade" id="folder-picker-modal" tabindex="-1" aria-labelledby="folder-picker-title" aria-hidden="true">
-  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h2 class="modal-title h5 mb-0" id="folder-picker-title"><?= svg_icon('folder') ?> Pilih folder project</h2>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
-      </div>
-      <div class="modal-body">
-        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
-          <button type="button" class="btn btn-outline-secondary btn-sm" id="folder-picker-up"
-                  title="Naik ke folder induk" aria-label="Naik ke folder induk" disabled><?= svg_icon('arrow-up') ?> Naik</button>
-          <nav aria-label="Lokasi folder" class="flex-grow-1" style="min-width:0;">
-            <ol class="breadcrumb mb-0 small flex-nowrap" id="folder-picker-breadcrumb" style="overflow-x:auto;"></ol>
-          </nav>
-          <button type="button" class="btn btn-outline-secondary btn-sm" id="folder-picker-refresh"
-                  title="Muat ulang daftar folder" aria-label="Muat ulang daftar folder"><?= svg_icon('refresh') ?> Muat ulang</button>
-        </div>
-        <div class="d-flex flex-wrap gap-2 mb-2" id="folder-picker-roots"></div>
-        <div id="folder-picker-alert" class="alert alert-danger py-2 small d-none" role="alert"></div>
-        <ul class="list-group list-group-flush" id="folder-picker-entries" aria-label="Daftar sub-folder" tabindex="-1"></ul>
-        <p class="text-muted small mb-0 mt-2" id="folder-picker-status" role="status" aria-live="polite"></p>
-      </div>
-      <div class="modal-footer">
-        <span class="me-auto small text-muted mono text-break" id="folder-picker-current"></span>
-        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Batal</button>
-        <button type="button" class="btn btn-primary" id="folder-picker-choose" disabled>Pilih folder ini</button>
-      </div>
-    </div>
   </div>
 </div>
 <?php endif; ?>
@@ -723,12 +673,7 @@ function copyFormKey() {
 
   wire('name', 'subdomain');
   wire('compose-name', 'compose-subdomain');
-  wire('folder-name', 'folder-subdomain');
 })();
 </script>
-
-<?php if ($mode === 'folder'): ?>
-<script src="/js/local-folder.js?v=1"></script>
-<?php endif; ?>
 
 <?php include app_path() . '/view/partials/footer.php'; ?>

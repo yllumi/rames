@@ -410,12 +410,18 @@ class AppControllerAgentHostIsolationTest extends TestCase
     }
 
     // ==================================================================
-    // (iv) regresi eksplisit: app lokal tidak berubah
+    // (iv) regresi eksplisit: app lokal (legacy) kini READ-ONLY
     // ==================================================================
 
+    /**
+     * Dashboard = control plane: semua aksi tulis domain/SSL/subdomain/rute
+     * untuk app legacy scope `local` **ditolak** sebelum efek samping apa pun —
+     * tidak ada reload Nginx host, tidak ada revoke sertifikat, tidak ada
+     * perubahan store, tidak ada vhost yang ditulis.
+     */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testLocalAppKeepsLegacyBehaviourOnAllFourPaths(): void
+    public function testLocalLegacyAppWritesAreRejectedOnAllFourPaths(): void
     {
         $this->installStubs(self::ADMIN);
         $app = $this->localApp(['custom_domain' => 'lama.example.com']);
@@ -423,23 +429,34 @@ class AppControllerAgentHostIsolationTest extends TestCase
         $issuer = new AppHostIsolationLocalIssuer();
         $controller = $this->controller();
 
+        $GLOBALS['RAMES_FLASH'] = [];
         $controller->setSubdomain($this->post('subdomain=lokal-baru'), $app['id'], $local);
-        $this->assertSame(1, $local->calls, 'setSubdomain lokal tetap reload di host ini');
-        $this->assertSame([], $issuer->revoked);
-
         $controller->saveRoutes($this->post('routes=' . rawurlencode('/api/ http://127.0.0.1:3001')), $app['id'], $local);
-        $this->assertSame(2, $local->calls, 'saveRoutes lokal tetap reload di host ini');
-
         $controller->setDomain($this->post('domain=baru.example.com'), $app['id'], $local, null, $issuer);
-        $this->assertSame(3, $local->calls);
-        $this->assertSame(['lama.example.com'], $issuer->revoked, 'revoke sertifikat lama tetap di host ini');
-
         $controller->removeDomain($this->post(), $app['id'], $local, null, $issuer);
-        $this->assertSame(4, $local->calls);
-        $this->assertSame(['lama.example.com', 'baru.example.com'], $issuer->revoked);
 
-        // Sanity: tidak ada artefak agent yang dibuat (agent client memang tidak diberikan).
-        $this->assertFileExists($this->tmp . '/nginx/conf/' . $app['name'] . '.conf', 'config Nginx lokal tetap ditulis seperti sebelumnya');
+        $this->assertSame(0, $local->calls, 'app legacy lokal tidak boleh me-reload Nginx host');
+        $this->assertSame([], $issuer->revoked, 'app legacy lokal tidak boleh me-revoke sertifikat');
+        $this->assertFileDoesNotExist(
+            $this->tmp . '/nginx/conf/' . $app['name'] . '.conf',
+            'app legacy lokal tidak boleh menulis vhost baru'
+        );
+
+        $saved = (new AppStore())->find($app['id']) ?? [];
+        $this->assertSame('lama.example.com', (string) ($saved['custom_domain'] ?? ''), 'store tidak berubah');
+        $this->assertArrayNotHasKey('subdomain', $saved, 'subdomain tidak tersimpan');
+        $this->assertArrayNotHasKey('nginx_routes', $saved, 'rute tidak tersimpan');
+
+        // Keempat aksi memberi pesan kebijakan yang sama (bukan galat 500).
+        $messages = [];
+        foreach ((array) $GLOBALS['RAMES_FLASH'] as $flash) {
+            $messages[] = (string) ($flash['message'] ?? '');
+        }
+        $this->assertCount(4, $messages);
+        foreach ($messages as $message) {
+            $this->assertStringContainsString('server lokal (legacy)', (string) $message);
+            $this->assertStringContainsString('Pindahkan app ke server agent', (string) $message);
+        }
     }
 
     // ==================================================================

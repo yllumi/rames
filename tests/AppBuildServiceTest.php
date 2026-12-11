@@ -41,6 +41,14 @@ class AppBuildServiceTest extends TestCase
         if (!mkdir($this->root, 0777, true) && !is_dir($this->root)) {
             throw new RuntimeException('gagal membuat direktori temp: ' . $this->root);
         }
+
+        // Server agent untuk app uji (rebuild dilarang untuk app legacy lokal).
+        (new ServerStore($this->db))->create([
+            'id' => 'agent-1',
+            'name' => 'agent-1',
+            'kind' => 'agent',
+            'enabled' => true,
+        ]);
     }
 
     protected function tearDown(): void
@@ -105,7 +113,7 @@ class AppBuildServiceTest extends TestCase
     public function testMissingArtifactDirectoryIsRejected(): void
     {
         $store = new AppStore($this->db);
-        $app = $this->app($store, 'demo');
+        $app = $this->app($store, 'demo', ['server_id' => ServerStore::LOCAL_ID]);
         $spawned = [];
 
         try {
@@ -118,6 +126,31 @@ class AppBuildServiceTest extends TestCase
 
         $this->assertSame([], $spawned);
         $this->assertSame('running', $store->find($app['id'])['status']);
+    }
+
+    public function testLegacyLocalAppIsRejectedBeforeGuardOrStatusMutation(): void
+    {
+        $store = new AppStore($this->db);
+        $app = $this->app($store, 'demo', ['server_id' => ServerStore::LOCAL_ID]);
+        mkdir($this->root . '/demo');
+        $spawned = [];
+        $guardCalls = 0;
+
+        try {
+            $this->service($store, $spawned)->rebuild($app, function () use (&$guardCalls): void {
+                $guardCalls++;
+            });
+            $this->fail('rebuild app legacy lokal harus ditolak');
+        } catch (AppBuildBlocked $e) {
+            $this->assertFalse($e->busy());
+            $this->assertStringContainsString('server lokal (legacy)', $e->getMessage());
+            $this->assertStringContainsString('Pindahkan app ke server agent', $e->getMessage());
+        }
+
+        $this->assertSame(0, $guardCalls);
+        $this->assertSame([], $spawned);
+        $this->assertSame('running', $store->find($app['id'])['status']);
+        $this->assertArrayNotHasKey('worker_pid', $store->find($app['id']));
     }
 
     public function testImportedAppIsRejected(): void
@@ -198,6 +231,7 @@ class AppBuildServiceTest extends TestCase
         return $store->create($extra + [
             'name' => $name,
             'owner_id' => 'u1',
+            'server_id' => 'agent-1',
             'status' => 'running',
             'compose_files' => ['docker-compose.yml'],
         ]);

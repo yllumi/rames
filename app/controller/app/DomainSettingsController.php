@@ -366,6 +366,22 @@ class DomainSettingsController extends AppControllerBase
         $store = new AppStore();
         $app = $this->findApp($id, 'domain');
 
+        // Dashboard = control plane: ubah subdomain menulis vhost + reload
+        // Nginx host ini ⇒ dilarang untuk app legacy scope `local`.
+        if (($placement = $this->placementBlocked($app, 'nginx_write')) !== null) {
+            if ($request->expectsJson()) {
+                return json([
+                    'code' => 1,
+                    'error' => $placement,
+                    'subdomain' => (string) ($app['subdomain'] ?? ''),
+                ]);
+            }
+
+            flash_set('error', $placement);
+
+            return redirect('/apps/' . $id);
+        }
+
         $label = SubdomainManager::normalize((string) $request->post('subdomain', ''));
 
         $manager = new SubdomainManager(
@@ -439,6 +455,13 @@ class DomainSettingsController extends AppControllerBase
         $store = new AppStore();
         $app = $this->findApp($id, 'routes');
 
+        // App legacy lokal read-only: rute proxy menulis ulang vhost + reload.
+        if (($placement = $this->placementBlocked($app, 'nginx_write')) !== null) {
+            flash_set('error', $placement);
+
+            return redirect('/apps/' . $id);
+        }
+
         $text = (string) $request->post('routes', '');
 
         try {
@@ -497,6 +520,13 @@ class DomainSettingsController extends AppControllerBase
     {
         $store = new AppStore();
         $app = $this->findApp($id, 'domain');
+
+        // App legacy lokal read-only: batas unggah ditulis ke vhost + reload.
+        if (($placement = $this->placementBlocked($app, 'nginx_write')) !== null) {
+            flash_set('error', $placement);
+
+            return redirect('/apps/' . $id);
+        }
 
         try {
             // Prasyarat fail-fast sebelum efek samping: app tanpa host port

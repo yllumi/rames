@@ -247,6 +247,11 @@ class DeploymentController extends AppControllerBase
             return redirect('/apps/' . $id);
         }
 
+        if (($placement = $this->placementBlocked($app, 'rollback')) !== null) {
+            flash_set('error', $placement);
+            return redirect('/apps/' . $id);
+        }
+
         // Gerbang kredit — sebelum mengubah status / spawn worker rollback.
         try {
             $this->billingAssertCanStart($app, current_user());

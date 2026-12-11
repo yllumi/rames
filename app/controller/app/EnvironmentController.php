@@ -27,14 +27,14 @@ class EnvironmentController extends AppControllerBase
      * Simpan environment variable app (POST /apps/{id}/env).
      *
      * Validasi ketat format kunci, lalu — bergantung **server pemilik app**:
-     *  - server **lokal** (perilaku lama, tidak berubah): tulis managed env file
-     *    + override env (EnvManager), persist ke apps.json, dan auto-recreate
-     *    container via `docker compose up -d` (tanpa build) secara sinkron;
      *  - server **agent**: host ini **tidak** menulis artefak app apa pun
      *    (tidak ada `apps/<name>` / `database/env/*` di control plane). `env` +
      *    `compose_files` disimpan sebagai metadata app, lalu worker
      *    `apply_env` mengirim job ke agent — agent menulis managed env +
-     *    override env dari metadata itu lalu `up -d` tanpa build.
+     *    override env dari metadata itu lalu `up -d` tanpa build;
+     *  - server **lokal** (app legacy): **ditolak** oleh
+     *    {@see \app\library\Deploy\PlacementPolicy} — dashboard tidak lagi
+     *    menerapkan perubahan env app lokal.
      *
      * @param DeployWorkerLauncher|null $launcher seam uji: peluncur worker palsu
      *                                            (null = bawaan); jalur produksi
@@ -54,6 +54,11 @@ class EnvironmentController extends AppControllerBase
         } catch (RuntimeException $e) {
             flash_set('error', $e->getMessage());
 
+            return redirect('/apps/' . $id);
+        }
+
+        if (($placement = $this->placementBlocked($app, 'apply_env')) !== null) {
+            flash_set('error', $placement);
             return redirect('/apps/' . $id);
         }
 
@@ -205,6 +210,10 @@ class EnvironmentController extends AppControllerBase
      * `.env.example` hanya bisa dibaca bila checkout app ada di host ini, jadi
      * app di server **agent** ditolak dengan pesan akurat (redirect + flash,
      * tanpa efek samping) — bukan pesan menyesatkan "Direktori app tidak ada".
+     *
+     * App **legacy** scope `local` ditolak oleh kebijakan penempatan
+     * (`apply_env`) **sebelum** membaca/menulis apa pun: impor tetap menulis
+     * managed env + metadata, jadi gerbang ini wajib lebih dulu.
      */
     public function importEnv(Request $request, string $id)
     {
@@ -219,6 +228,13 @@ class EnvironmentController extends AppControllerBase
             ImportedApp::assertManageable($app, 'Environment variable');
         } catch (RuntimeException $e) {
             flash_set('error', $e->getMessage());
+
+            return redirect('/apps/' . $id);
+        }
+
+        // Kebijakan penempatan — app legacy read-only (sebelum IO/parse/tulis).
+        if (($placement = $this->placementBlocked($app, 'apply_env')) !== null) {
+            flash_set('error', $placement);
 
             return redirect('/apps/' . $id);
         }
@@ -294,6 +310,10 @@ class EnvironmentController extends AppControllerBase
      * ditulis (parameter `$dir` = null) — hanya metadata `env` + `compose_files`
      * yang diperbarui; file managed env + override ditulis worker agent saat
      * "Simpan & Terapkan".
+     *
+     * App **legacy** scope `local` ditolak oleh kebijakan penempatan
+     * (`apply_env`) **sebelum** mengurai unggahan / menulis berkas maupun
+     * metadata — upload tetap termasuk aksi tulis env.
      */
     public function uploadEnv(Request $request, string $id)
     {
@@ -308,6 +328,13 @@ class EnvironmentController extends AppControllerBase
             ImportedApp::assertManageable($app, 'Environment variable');
         } catch (RuntimeException $e) {
             flash_set('error', $e->getMessage());
+
+            return redirect('/apps/' . $id);
+        }
+
+        // Kebijakan penempatan — app legacy read-only (sebelum parse/persist).
+        if (($placement = $this->placementBlocked($app, 'apply_env')) !== null) {
+            flash_set('error', $placement);
 
             return redirect('/apps/' . $id);
         }

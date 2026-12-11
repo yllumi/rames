@@ -22,6 +22,9 @@
   $billingEstimate = is_array($billingEstimate ?? null) ? $billingEstimate : [];
   $billingEnabled = (bool) ($billingEstimate['enabled'] ?? false);
   $billingApplies = !empty($billingEstimate['applies']);
+  // App legacy lokal: ubah limit = apply ulang container → form dinonaktifkan.
+  // `$isLegacyLocal` dari detail-setup.php; fallback false untuk render mandiri.
+  $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
   ?>
   <div class="tab-pane fade" id="tab-limits" role="tabpanel" aria-labelledby="tab-limits-btn">
     <section class="card mb-4">
@@ -51,7 +54,13 @@
         <?php if ($limitsServices === []): ?>
           <p class="text-muted small mb-0">Daftar service tidak tersedia (base compose belum terbaca) — batas resource belum bisa ditampilkan.</p>
         <?php elseif ($limitsCanManage): ?>
-        <form method="post" action="/apps/<?= e($app['id']) ?>/limits" id="limits-form"<?= $isBusy ? ' onsubmit="return false;"' : '' ?>>
+        <?php if ($isLegacyLocal): ?>
+        <div class="alert alert-warning py-2 small" role="alert">
+          App legacy lokal — batas resource hanya dapat dilihat. Menyimpan limit berarti menciptakan ulang
+          container, jadi dinonaktifkan. <strong>Pindahkan app ke server agent</strong> untuk mengubah limit.
+        </div>
+        <?php endif; ?>
+        <form method="post" action="/apps/<?= e($app['id']) ?>/limits" id="limits-form"<?= $isBusy || $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
           <?= csrf_field() ?>
           <div class="table-responsive">
             <table class="table align-middle mb-2" id="limits-table">
@@ -84,7 +93,7 @@
                            id="limit-cpus-<?= e($limitsId) ?>"
                            name="limits[<?= e($limitsService) ?>][cpus]"
                            value="<?= $cpuValue !== null ? e((string) $cpuValue) : '' ?>"
-                           placeholder="<?= $cpuValue !== null ? e((string) $cpuValue) : 'tanpa batas' ?>">
+                           placeholder="<?= $cpuValue !== null ? e((string) $cpuValue) : 'tanpa batas' ?>"<?= $isLegacyLocal ? ' readonly' : '' ?>>
                     <?php if ($cpuFromRepo): ?><div class="form-text">nilai dari compose repo</div><?php endif; ?>
                   </td>
                   <td>
@@ -92,7 +101,7 @@
                            id="limit-memory-<?= e($limitsId) ?>"
                            name="limits[<?= e($limitsService) ?>][memory_mb]"
                            value="<?= $memValue !== null ? e((string) $memValue) : '' ?>"
-                           placeholder="<?= $memValue !== null ? e((string) $memValue) : 'tanpa batas' ?>">
+                           placeholder="<?= $memValue !== null ? e((string) $memValue) : 'tanpa batas' ?>"<?= $isLegacyLocal ? ' readonly' : '' ?>>
                     <?php if ($memFromRepo): ?><div class="form-text">nilai dari compose repo</div><?php endif; ?>
                   </td>
                 </tr>
@@ -105,8 +114,10 @@
             (bisa diedit). Mengubah batas akan menciptakan ulang container app (named volume tetap).
           </p>
           <div class="d-flex flex-wrap gap-2 align-items-center">
-            <button type="submit" class="btn btn-primary btn-sm"<?= $isBusy || $limitsError !== null ? ' disabled' : '' ?>>Simpan &amp; Terapkan</button>
-            <?php if ($isBusy): ?>
+            <button type="submit" class="btn btn-primary btn-sm"<?= $isBusy || $limitsError !== null || $isLegacyLocal ? ' disabled' : '' ?><?= $isLegacyLocal ? ' aria-disabled="true" title="App legacy lokal: apply limits tidak tersedia — pindahkan app ke server agent"' : '' ?>>Simpan &amp; Terapkan</button>
+            <?php if ($isLegacyLocal): ?>
+              <span class="text-muted small">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</span>
+            <?php elseif ($isBusy): ?>
               <span class="text-muted small">Dinonaktifkan sementara app sedang diproses.</span>
             <?php endif; ?>
           </div>

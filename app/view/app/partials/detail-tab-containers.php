@@ -1,4 +1,9 @@
   <!-- ============ Tab: Container ============ -->
+  <?php
+  // App legacy lokal: ubah port / nama container = apply ulang → dinonaktifkan.
+  // `$isLegacyLocal` dari detail-setup.php; fallback false untuk render mandiri.
+  $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
+  ?>
   <div class="tab-pane fade" id="tab-containers" role="tabpanel" aria-labelledby="tab-containers-btn">
     <section class="card mb-4">
       <div class="card-header d-flex justify-content-between align-items-center gap-2 flex-wrap">
@@ -126,7 +131,13 @@
       <p class="text-muted small mb-0">App ini tidak memublikasikan port ke host (<span class="mono">ports:</span> tidak ada di compose), jadi tidak ada port container yang bisa diubah.</p>
     </div>
     <?php else: ?>
-    <form method="post" action="/apps/<?= e($app['id']) ?>/ports">
+    <?php if ($isLegacyLocal): ?>
+    <div class="alert alert-warning py-2 small m-3 mb-0" role="alert">
+      App legacy lokal — port container hanya dapat dilihat. Menyimpan berarti menciptakan ulang
+      container, jadi dinonaktifkan. <strong>Pindahkan app ke server agent</strong> untuk mengubah port.
+    </div>
+    <?php endif; ?>
+    <form method="post" action="/apps/<?= e($app['id']) ?>/ports"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
       <?= csrf_field() ?>
       <div class="card-body">
         <?php if ($portError !== null): ?>
@@ -170,7 +181,7 @@
                     <input type="number" min="1" max="65535" step="1" class="form-control form-control-sm mono" style="max-width:160px;"
                            name="ports[<?= e($portService) ?>][<?= e((string) $portHost) ?>]"
                            value="<?= $portContainer > 0 ? e((string) $portContainer) : '' ?>"
-                           placeholder="port container">
+                           placeholder="port container"<?= $isLegacyLocal ? ' readonly' : '' ?>>
                   <?php else: ?>
                     <?php if ($portContainer > 0): ?>
                       <span class="mono"><?= e((string) $portContainer) ?></span>
@@ -195,8 +206,10 @@
         </p>
       </div>
       <div class="card-footer d-flex flex-wrap gap-2 align-items-center">
-        <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy ? 'disabled' : '' ?>>Simpan &amp; Terapkan</button>
-        <?php if ($isBusy): ?>
+        <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?><?= $isLegacyLocal ? ' aria-disabled="true" title="App legacy lokal: apply ports tidak tersedia — pindahkan app ke server agent"' : '' ?>>Simpan &amp; Terapkan</button>
+        <?php if ($isLegacyLocal): ?>
+          <span class="text-muted small">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</span>
+        <?php elseif ($isBusy): ?>
           <span class="text-muted small">Dinonaktifkan sementara app sedang diproses.</span>
         <?php endif; ?>
         <?php if ($isRemoteServer): ?>
@@ -217,14 +230,20 @@
               data-bs-toggle="collapse" data-bs-target="#prefix-edit"
               aria-expanded="true" aria-controls="prefix-edit">Tutup</button>
     </div>
-    <form method="post" action="/apps/<?= e($app['id']) ?>/container-names">
+    <?php if ($isLegacyLocal): ?>
+    <div class="alert alert-warning py-2 small m-3 mb-0" role="alert">
+      App legacy lokal — nama container hanya dapat dilihat. Menyimpan berarti menciptakan ulang
+      container, jadi dinonaktifkan. <strong>Pindahkan app ke server agent</strong> untuk mengubahnya.
+    </div>
+    <?php endif; ?>
+    <form method="post" action="/apps/<?= e($app['id']) ?>/container-names"<?= $isLegacyLocal ? ' onsubmit="return false;"' : '' ?>>
       <?= csrf_field() ?>
       <div class="card-body">
         <label class="form-label" for="container-prefix">Prefix nama container <span class="text-muted small">(opsional)</span></label>
         <input type="text" class="form-control form-control-sm mono" id="container-prefix" name="container_prefix"
                value="<?= e((string) ($app['container_prefix'] ?? '')) ?>"
                maxlength="<?= e((string) \app\library\Deploy\ContainerNames::MAX_PREFIX_LENGTH) ?>"
-               placeholder="kosong = <?= e($app['name'] . '_<service>_1') ?>" style="max-width:320px;">
+               placeholder="kosong = <?= e($app['name'] . '_<service>_1') ?>" style="max-width:320px;"<?= $isLegacyLocal ? ' readonly' : '' ?>>
         <div class="form-text">
           Setiap service memakai nama container <span class="mono">{prefix}-{service}</span>. Kosongkan untuk kembali
           ke nama default compose (<span class="mono">&lt;app&gt;_&lt;service&gt;_1</span>). Nama <strong>unik se-host</strong> —
@@ -233,8 +252,10 @@
         </div>
       </div>
       <div class="card-footer d-flex flex-wrap gap-2 align-items-center">
-        <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy ? 'disabled' : '' ?>>Simpan &amp; Terapkan</button>
-        <?php if ($isBusy): ?>
+        <button type="submit" class="btn btn-primary btn-sm" <?= $isBusy || $isLegacyLocal ? 'disabled' : '' ?><?= $isLegacyLocal ? ' aria-disabled="true" title="App legacy lokal: apply container-name tidak tersedia — pindahkan app ke server agent"' : '' ?>>Simpan &amp; Terapkan</button>
+        <?php if ($isLegacyLocal): ?>
+          <span class="text-muted small">Dinonaktifkan — app legacy lokal hanya bisa dilihat.</span>
+        <?php elseif ($isBusy): ?>
           <span class="text-muted small">Dinonaktifkan sementara app sedang diproses.</span>
         <?php endif; ?>
       </div>
