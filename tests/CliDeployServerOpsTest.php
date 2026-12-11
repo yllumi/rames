@@ -36,6 +36,9 @@ class CliDeployServerOpsTest extends TestCase
 {
     private const SLUG = 'outline';
 
+    /** Id entri domain parkir semu (op `parked_*`, fase 5c). */
+    private const PARKED_ID = 'pd_0123456789ab';
+
     private string $root;
 
     private string $workDir;
@@ -47,7 +50,12 @@ class CliDeployServerOpsTest extends TestCase
     {
         $this->root = dirname(__DIR__);
         $this->workDir = sys_get_temp_dir() . '/rames-cli-srvops-' . bin2hex(random_bytes(6));
-        foreach (['database', 'jobs', 'pull', 'update', 'logs'] as $dir) {
+        foreach ([
+            'database', 'jobs', 'pull', 'update', 'logs',
+            // Path host domain parkir (op `parked_*`): semuanya di temp supaya
+            // uji tidak pernah menyentuh Nginx/berkas nyata.
+            'nginx/sites-available', 'nginx/sites-enabled', 'parked', 'webroot', 'letsencrypt',
+        ] as $dir) {
             mkdir($this->workDir . '/' . $dir, 0777, true);
         }
 
@@ -71,6 +79,17 @@ class CliDeployServerOpsTest extends TestCase
             'UPDATE_RUN_DIR' => $this->workDir . '/update/run',
             'RAMES_SELF_UPDATE_CLASS' => FakeSelfUpdateRunner::class,
             'FAKE_SELF_UPDATE_LOG' => $this->workDir . '/self-update-calls.json',
+            // Op domain parkir: path host dari konfigurasi server ini (temp) dan
+            // reloader palsu (tanpa `docker`/Nginx host).
+            'NGINX_CONF_PATH' => $this->workDir . '/nginx/sites-available',
+            'NGINX_ENABLED_PATH' => $this->workDir . '/nginx/sites-enabled',
+            'RAMES_PARKED_NGINX_CONF_PATH' => $this->workDir . '/nginx/sites-available',
+            'RAMES_PARKED_NGINX_ENABLED_PATH' => $this->workDir . '/nginx/sites-enabled',
+            'PARKED_ROOT' => $this->workDir . '/parked',
+            'SSL_WEBROOT' => $this->workDir . '/webroot',
+            'LETSENCRYPT_PATH' => $this->workDir . '/letsencrypt',
+            'RAMES_PARKED_RELOADER_CLASS' => FakeParkedReloader::class,
+            'FAKE_PARKED_RELOAD_LOG' => $this->workDir . '/parked-reload-calls.json',
         ];
 
         [$cert, $key] = $this->makeCertPair();
@@ -108,6 +127,7 @@ class CliDeployServerOpsTest extends TestCase
         // bisa di-override lewat env) — bersihkan seperti tes CLI yang lain.
         @unlink($this->root . '/runtime/logs/deploy/' . self::SLUG . '.log');
         @unlink($this->root . '/runtime/logs/deploy/' . DeployWorkerLauncher::AGENT_UPDATE_TARGET . '.log');
+        @unlink($this->root . '/runtime/logs/deploy/' . self::PARKED_ID . '.log');
     }
 
     // ==================================================================
@@ -281,6 +301,191 @@ class CliDeployServerOpsTest extends TestCase
     }
 
     // ==================================================================
+    // parked_* (domain parkir di server agent)
+    // ==================================================================
+
+    /**
+     * Op domain parkir dikenali worker ini dan **payload-nya divalidasi lebih
+     * dulu**: tanpa metadata entri, worker gagal dengan pesan jelas dan menandai
+     * job `error` — tanpa menyentuh Nginx/certbot host ini.
+     */
+    public function testParkedOpRejectsIncompletePayloadBeforeTouchingHost(): void
+    {
+        $op = DeployWorkerLauncher::PARKED_OPS[0]; // parked_nginx_write
+        $job = $this->jobStore()->create($op, self::PARKED_ID, ['target' => self::PARKED_ID]);
+
+        $result = $this->worker(self::PARKED_ID, $op, '', ['RAMES_JOB_ID' => (string) $job['id']]);
+
+        $this->assertSame(1, $result['code'], 'payload tanpa domain/mode wajib gagal');
+
+        $stored = $this->jobStore()->find((string) $job['id']);
+        $this->assertNotNull($stored);
+        $this->assertSame('error', $stored['status']);
+        $this->assertStringContainsString('domain', (string) ($stored['error'] ?? ''));
+    }
+
+    /**
+     * Target op domain parkir wajib id entri (`pd_` + 12 hex) — bentuk lain
+     * ditolak sebelum disk disentuh (anti path traversal).
+     */
+    public function testParkedOpRejectsUnsafeTarget(): void
+    {
+        $op = DeployWorkerLauncher::PARKED_OPS[1]; // parked_nginx_remove
+        $job = $this->jobStore()->create($op, 'pd_tidakaman', ['target' => 'pd_tidakaman']);
+
+        $result = $this->worker('pd_tidakaman', $op, '', ['RAMES_JOB_ID' => (string) $job['id']]);
+
+        $this->assertSame(1, $result['code']);
+        $stored = $this->jobStore()->find((string) $job['id']);
+        $this->assertNotNull($stored);
+        $this->assertSame('error', $stored['status']);
+        $this->assertStringContainsString('pd_', (string) ($stored['error'] ?? ''));
+    }
+
+    /**
+     * Regresi fase 5c: `parked_nginx_remove` **harus** berhasil dengan payload
+     * kontraknya sendiri `{target, domain}` — tanpa `parked_mode`/redirect/HTML.
+     *
+     * Sebelum perbaikan, worker memanggil `ParkedJobPayload::entry()` untuk
+     * semua op sehingga setiap hapus gagal "mode entri parkir wajib …" dan
+     * `ParkedDomainManager::delete()` entri agent selalu menolak menghapus
+     * record ("Gagal menghapus vhost …").
+     *
+     * Bukti eksekusi nyata: vhost `_parked_{id}.conf` + symlink enabled + berkas
+     * konten yang disiapkan di sini **hilang** setelah job (jalur
+     * `ParkedNginxOps::remove()` dijalankan), reloader palsu dipanggil, dan job
+     * berstatus `done`.
+     */
+    public function testParkedRemoveDeletesVhostAndMarksJobDone(): void
+    {
+        $op = 'parked_nginx_remove';
+        $domain = 'parkir.example.test';
+        $confFile = $this->workDir . '/nginx/sites-available/_parked_' . self::PARKED_ID . '.conf';
+        $linkFile = $this->workDir . '/nginx/sites-enabled/_parked_' . self::PARKED_ID . '.conf';
+        $contentDir = $this->workDir . '/parked/' . self::PARKED_ID;
+
+        file_put_contents($confFile, "server { listen 80; server_name {$domain}; }\n");
+        $this->assertTrue(symlink($confFile, $linkFile));
+        mkdir($contentDir, 0777, true);
+        file_put_contents($contentDir . '/index.html', "<h1>Parkir</h1>\n");
+
+        $job = $this->jobStore()->create($op, self::PARKED_ID, [
+            'target' => self::PARKED_ID,
+            'domain' => $domain,
+        ]);
+
+        $result = $this->worker(self::PARKED_ID, $op, '', ['RAMES_JOB_ID' => (string) $job['id']]);
+
+        $record = $this->jobStore()->find((string) $job['id']);
+        $this->assertNotNull($record);
+        $this->assertSame('done', $record['status'], 'stderr: ' . $result['stderr'] . ' / error: ' . $record['error']);
+        $this->assertSame(0, $result['code'], 'stderr: ' . $result['stderr']);
+        $this->assertStringContainsString('dihapus', (string) $record['message']);
+
+        // Vhost + symlink + konten benar-benar dihapus oleh `ParkedNginxOps::remove()`.
+        $this->assertFileDoesNotExist($confFile);
+        $this->assertFalse(is_link($linkFile) || file_exists($linkFile), 'symlink enabled ikut dibersihkan');
+        $this->assertDirectoryDoesNotExist($contentDir);
+        // Reload Nginx host ini dipanggil (palsu di uji — tanpa `docker`).
+        $this->assertSame([['reload' => true]], $this->parkedReloadCalls());
+        // Log worker menyebut domain yang dihapus (jejak operator).
+        $log = (string) file_get_contents($this->root . '/runtime/logs/deploy/' . self::PARKED_ID . '.log');
+        $this->assertStringContainsString('parked_nginx_remove untuk ' . $domain, $log);
+    }
+
+    /**
+     * Op hapus tetap **memvalidasi** `domain`: payload `{target}` saja ditolak
+     * sebelum vhost/reloader disentuh (kontrak `ParkedJobPayload::targetOnly()`).
+     */
+    public function testParkedRemoveWithoutDomainIsRefusedBeforeTouchingHost(): void
+    {
+        $op = 'parked_nginx_remove';
+        $confFile = $this->workDir . '/nginx/sites-available/_parked_' . self::PARKED_ID . '.conf';
+        file_put_contents($confFile, "server { listen 80; }\n");
+
+        $job = $this->jobStore()->create($op, self::PARKED_ID, ['target' => self::PARKED_ID]);
+
+        $result = $this->worker(self::PARKED_ID, $op, '', ['RAMES_JOB_ID' => (string) $job['id']]);
+
+        $this->assertSame(1, $result['code']);
+        $record = $this->jobStore()->find((string) $job['id']);
+        $this->assertNotNull($record);
+        $this->assertSame('error', $record['status']);
+        $this->assertStringContainsString('domain', strtolower((string) $record['error']));
+        $this->assertSame([], $this->parkedReloadCalls(), 'payload cacat ⇒ reload tidak dipanggil');
+        $this->assertFileExists($confFile, 'vhost tidak boleh disentuh saat payload cacat');
+    }
+
+    /**
+     * Regresi fase 5c (temuan Tinggi): `parked_ssl_revoke` **tidak** menulis
+     * ulang vhost dan tidak me-reload Nginx — hanya operasi sertifikat.
+     *
+     * Kontraknya kini sama sempit dengan op hapus (`{target, domain}`), jadi
+     * job tanpa `parked_mode`/redirect tetap sah. Bukti eksekusi nyata: berkas
+     * `_parked_{id}.conf`, symlink enabled, dan berkas konten yang disiapkan di
+     * sini **tetap ada dan byte-identik** sesudah job. Sertifikat tidak ada di
+     * direktori LE temp ⇒ certbot dilewati (idempoten), job tetap `done`.
+     */
+    public function testParkedRevokeLeavesVhostIntactAndMarksJobDone(): void
+    {
+        $op = 'parked_ssl_revoke';
+        $domain = 'parkir.example.test';
+        $confFile = $this->workDir . '/nginx/sites-available/_parked_' . self::PARKED_ID . '.conf';
+        $linkFile = $this->workDir . '/nginx/sites-enabled/_parked_' . self::PARKED_ID . '.conf';
+        $contentDir = $this->workDir . '/parked/' . self::PARKED_ID;
+        $vhost = "server { listen 80; server_name {$domain}; root {$contentDir}; }\n";
+
+        file_put_contents($confFile, $vhost);
+        $this->assertTrue(symlink($confFile, $linkFile));
+        mkdir($contentDir, 0777, true);
+        file_put_contents($contentDir . '/index.html', "<h1>Parkir</h1>\n");
+
+        $job = $this->jobStore()->create($op, self::PARKED_ID, [
+            'target' => self::PARKED_ID,
+            'domain' => $domain,
+        ]);
+
+        $result = $this->worker(self::PARKED_ID, $op, '', ['RAMES_JOB_ID' => (string) $job['id']]);
+
+        $record = $this->jobStore()->find((string) $job['id']);
+        $this->assertNotNull($record);
+        $this->assertSame('done', $record['status'], 'stderr: ' . $result['stderr'] . ' / error: ' . $record['error']);
+        $this->assertSame(0, $result['code'], 'stderr: ' . $result['stderr']);
+        $this->assertStringContainsString('tidak diubah', (string) $record['message']);
+
+        // Vhost/symlink/konten TIDAK disentuh revoke (bug lama: ditulis ulang).
+        $this->assertSame($vhost, (string) file_get_contents($confFile), 'vhost byte-identik sesudah revoke');
+        $this->assertTrue(is_link($linkFile), 'symlink enabled tetap ada');
+        $this->assertFileExists($contentDir . '/index.html', 'berkas konten tidak dihapus revoke');
+        $this->assertSame([], $this->parkedReloadCalls(), 'revoke tidak mengubah config ⇒ tanpa reload');
+    }
+
+    /**
+     * Op domain parkir hanya berlaku di server agent — dashboard tidak pernah
+     * menulis vhost domain parkir (`RAMES_MODE=dashboard` ⇒ job `error`).
+     */
+    public function testParkedOpsAreRefusedOnControlPlane(): void
+    {
+        $op = 'parked_nginx_remove';
+        $job = $this->jobStore()->create($op, self::PARKED_ID, [
+            'target' => self::PARKED_ID,
+            'domain' => 'parkir.example.test',
+        ]);
+
+        $result = $this->worker(self::PARKED_ID, $op, '', [
+            'RAMES_JOB_ID' => (string) $job['id'],
+            'RAMES_MODE' => 'dashboard',
+        ]);
+
+        $this->assertSame(1, $result['code']);
+        $record = $this->jobStore()->find((string) $job['id']);
+        $this->assertNotNull($record);
+        $this->assertSame('error', $record['status']);
+        $this->assertStringContainsString('agent', strtolower((string) $record['error']));
+        $this->assertSame([], $this->parkedReloadCalls());
+    }
+
+    // ==================================================================
     // Helper
     // ==================================================================
 
@@ -333,6 +538,23 @@ class CliDeployServerOpsTest extends TestCase
     private function selfUpdateCalls(): array
     {
         $path = $this->env['FAKE_SELF_UPDATE_LOG'];
+        if (!is_file($path)) {
+            return [];
+        }
+
+        $data = json_decode((string) file_get_contents($path), true);
+
+        return is_array($data) ? $data : [];
+    }
+
+    /**
+     * Panggilan reloader Nginx palsu (`FakeParkedReloader`).
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    private function parkedReloadCalls(): array
+    {
+        $path = $this->env['FAKE_PARKED_RELOAD_LOG'];
         if (!is_file($path)) {
             return [];
         }

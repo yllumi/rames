@@ -333,6 +333,25 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         return $this->jobs->startServerJob($op, $target, $payload, $logger);
     }
 
+    /**
+     * Jalankan op tingkat server **sinkron** (job agent + polling).
+     *
+     * Dipakai aksi domain parkir fase 5c (`parked_nginx_write`,
+     * `parked_nginx_remove`, `parked_ssl_issue`, `parked_ssl_revoke`) lewat
+     * {@see AgentParkedOps}: dashboard tidak menulis Nginx/berkas konten parkir
+     * atau menjalankan certbot di host-nya sendiri.
+     *
+     * @param array<string,mixed> $payload field payload sempit op (tanpa `op`/`target`)
+     * @return array<string,mixed> rekaman job final dari agent
+     *
+     * @throws \RuntimeException op/target tidak sah atau job gagal di agent
+     * @see AgentJobRunner::serverOpJob()
+     */
+    public function runServerOp(string $op, string $target, array $payload = [], ?callable $logger = null): array
+    {
+        return $this->jobs->serverOpJob($op, $target, $payload, $logger);
+    }
+
     /** Status + potongan log baru satu job tingkat server. {@see AgentJobRunner::serverJobProgress()} */
     public function serverJobProgress(string $jobId, int $offset = 0): array
     {

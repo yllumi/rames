@@ -4,12 +4,14 @@ declare(strict_types=1);
 namespace app\controller;
 
 use app\library\Auth\AppAccess;
+use app\library\Deploy\AgentParkedOps;
+use app\library\Deploy\ServerResolver;
 use app\library\Domain\DomainFilter;
 use app\library\Domain\ParkedDomainContent;
 use app\library\Domain\ParkedDomainManager;
 use app\library\Domain\ParkedDomainValidator;
-use app\library\Nginx\NginxConfigGenerator;
-use app\library\Nginx\NginxReloader;
+use app\library\Domain\ParkedTargetPolicy;
+use app\library\Domain\ParkedVhostOps;
 use app\library\SSL\ParkedSslEnabler;
 use app\library\SSL\SslDomainRows;
 use app\library\SSL\SslErrorSummary;
@@ -17,7 +19,9 @@ use app\library\SSL\SslIssuer;
 use app\library\SSL\SslQueue;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
+use app\library\Storage\ServerStore;
 use support\Request;
+use Throwable;
 use Webman\Http\Response;
 use Webman\Http\UploadFile;
 
@@ -26,7 +30,13 @@ use Webman\Http\UploadFile;
  *
  * Domain parking adalah entitas **global, tidak terikat app**: daftar FQDN yang
  * dilayani halaman statis (`mode='html'`) atau dialihkan (`mode='redirect'`).
- * Fase 1 hanya server lokal.
+ *
+ * Fase 5c — kebijakan penempatan ({@see ParkedTargetPolicy}): dashboard adalah
+ * control plane, jadi **registrasi/perubahan wajib menunjuk server agent**
+ * (`server_id` dipilih di form; tanpa agent ⇒ ditolak dengan pesan jelas).
+ * Entri lama `server_id='local'` tetap tampil tetapi read-only: tombol/aksi
+ * tulis dinonaktifkan di view **dan** ditolak server-side; hanya hapus record
+ * yang tetap boleh.
  *
  * Controller ini **mediator tipis**:
  *  - seluruh validasi bisnis, penyimpanan metadata, penulisan berkas konten,
@@ -81,7 +91,8 @@ class DomainController
      *
      * Payload view: `rows`, `domains`, `isAdmin`, `tab`, `active`,
      * `maxHtmlBytes`, `appDomain`, `errors`, `sslSupported`, `filter`,
-     * `filterActive`.
+     * `filterActive`, `servers` (pilihan server **agent** untuk target domain
+     * parkir, proyeksi tanpa token/PEM), `hasAgent`.
      *
      * Filter `?domain=` ({@see DomainFilter}) diterapkan **setelah** otorisasi:
      * `rows` dan `domains` sama-sama disaring substring case-insensitive pada
@@ -95,6 +106,8 @@ class DomainController
         $table = $this->table();
         $filter = DomainFilter::normalize($request->get(DomainFilter::QUERY_KEY, ''));
 
+        $servers = $this->agentServers();
+
         return $this->renderView('domain/index', [
             'rows' => DomainFilter::apply($table['rows'], $filter),
             'domains' => DomainFilter::apply($table['parked'], $filter),
@@ -107,6 +120,9 @@ class DomainController
             'sslSupported' => $this->sslSupported($table['rows']),
             'filter' => $filter,
             'filterActive' => DomainFilter::isActive($filter),
+            // Tab parkir: seluruh entri baru wajib di server agent (fase 5c).
+            'servers' => $servers,
+            'hasAgent' => $servers !== [],
         ]);
     }
 
@@ -193,7 +209,8 @@ class DomainController
             if ($domain === '' && is_string($input['domain'] ?? null)) {
                 $domain = $input['domain'];
             }
-            $message = sprintf('Domain parkir %s ditambahkan.', $domain);
+            $target = $this->serverLabel((string) ($created[0]['server_id'] ?? ''));
+            $message = sprintf('Domain parkir %s ditambahkan di server %s.', $domain, $target);
             if (count($created) > 1) {
                 $message .= ' Varian www juga ditambahkan: ' . (string) ($created[1]['domain'] ?? 'www.' . $domain);
             }
@@ -398,6 +415,11 @@ class DomainController
             'html' => self::trimString($request->post('html', '')),
             'redirect_to' => self::trimString($request->post('redirect_to', '')),
             'redirect_code' => $request->post('redirect_code'),
+            // Target agent (fase 5c). Hanya create yang memakainya: server
+            // pemilik entri tidak bisa dipindah setelah dibuat. Nilai mentah
+            // diteruskan — resolusi & gerbang agent ada di `ParkedTargetPolicy`
+            // (controller tidak memvalidasi bisnis di sini).
+            'server_id' => $isEdit ? '' : self::trimString($request->post('server_id', '')),
             // Hanya create yang memakai opsi ini; manager mengabaikannya saat update.
             'add_www' => $isEdit ? false : $request->post('add_www', false),
         ];
@@ -433,6 +455,7 @@ class DomainController
             'html' => '',
             'redirect_to' => '',
             'redirect_code' => 301,
+            'server_id' => '',
             'add_www' => false,
         ];
 
@@ -443,6 +466,21 @@ class DomainController
         }
 
         $sslId = is_array($domain) ? (string) ($domain['id'] ?? '') : '';
+        // Target server (fase 5c): create bisa memilih agent; edit menampilkan
+        // server pemilik entri apa adanya (tidak bisa dipindah). Entri legacy
+        // `local` sepenuhnya read-only — view menonaktifkan input & submit,
+        // server tetap menolak walau view dilewati.
+        $servers = $this->agentServers();
+        $legacy = is_array($domain) && ParkedTargetPolicy::isLegacyLocal($domain);
+        $selectedServerId = '';
+        if ($isEdit) {
+            $selectedServerId = is_array($domain) ? ParkedTargetPolicy::serverIdOf($domain) : '';
+        } else {
+            $selectedServerId = is_string($input['server_id'] ?? null) ? trim((string) $input['server_id']) : '';
+            if ($selectedServerId === '' && $servers !== []) {
+                $selectedServerId = (string) ($servers[0]['id'] ?? '');
+            }
+        }
 
         return [
             'domain' => $domain,
@@ -453,6 +491,15 @@ class DomainController
             'maxHtmlBytes' => ParkedDomainValidator::MAX_HTML_BYTES,
             'appDomain' => (string) config('deploy.app_domain', ''),
             'wwwSuggestion' => $wwwSuggestion,
+            'servers' => $servers,
+            'hasAgent' => $servers !== [],
+            'selectedServerId' => $selectedServerId,
+            'readOnly' => $legacy,
+            'policyMessage' => $legacy
+                ? 'Domain parkir ini berada di server lokal (legacy): dashboard tidak lagi menulis vhost/SSL di '
+                    . 'host ini, jadi perubahan mode/konten & SSL dinonaktifkan. Daftarkan ulang domain di server '
+                    . 'agent, atau hapus entrinya (hapus record tetap boleh).'
+                : '',
             // Status SSL entri parkir (form edit/create). Hanya informatif —
             // aktivasi lewat route khusus admin (`/domains/parked/{id}/ssl`).
             'ssl' => [
@@ -460,7 +507,10 @@ class DomainController
                 'message' => is_array($domain) ? ($domain['ssl_message'] ?? null) : null,
                 'error' => is_array($domain) ? ($domain['ssl_error'] ?? null) : null,
                 'expires_at' => is_array($domain) ? ($domain['ssl_expires_at'] ?? null) : null,
-                'can_ssl' => $this->isAdmin(),
+                // Entri legacy `local` tidak boleh memicu penerbitan SSL
+                // (kebijakan fase 5c) — server tetap menolak lewat
+                // `ParkedSslEnabler`, ini hanya menonaktifkan kontrolnya.
+                'can_ssl' => $this->isAdmin() && !$legacy,
                 'form_url' => $sslId !== '' ? '/domains/parked/' . $sslId . '/ssl' : '',
                 'ajax_url' => $sslId !== '' ? '/api/domains/parked/' . $sslId . '/enable' : '',
             ],
@@ -635,9 +685,24 @@ class DomainController
             $id = (string) ($row['id'] ?? '');
             $app = is_array($row['app'] ?? null) ? $row['app'] : null;
 
+            $parkedLegacy = $kind === 'parked'
+                && ParkedTargetPolicy::isLegacyLocalId((string) ($row['server_id'] ?? ''));
+
             $row['can_ssl'] = $kind === 'app'
                 ? AppAccess::can('ssl', $app ?? [], $user)
-                : $isAdmin;
+                : ($isAdmin && !$parkedLegacy);
+            // Aksi **tulis** domain parkir (ubah/SSL/hapus vhost) hanya boleh di
+            // entri yang berada di server agent — entri legacy `local` read-only
+            // (kebijakan fase 5c). Server tetap sumber kebenaran; flag ini hanya
+            // untuk menonaktifkan kontrol di UI.
+            $row['can_write'] = $kind === 'app'
+                ? null
+                : ($isAdmin && !$parkedLegacy);
+            // Alasan aksi tulis nonaktif (ditampilkan di kolom Aksi) — tanpa ini
+            // UI hanya memperlihatkan "tanpa hak" yang menyesatkan.
+            $row['policy_note'] = $parkedLegacy
+                ? 'legacy lokal — read-only; hapus record tetap bisa, daftarkan ulang di server agent'
+                : '';
             $row['form_url'] = $kind === 'app'
                 ? '/ssl/' . rawurlencode($id) . '/enable'
                 : '/domains/parked/' . rawurlencode($id) . '/ssl';
@@ -647,6 +712,14 @@ class DomainController
             $row['source'] = $kind === 'app'
                 ? 'App: ' . (string) ($row['app_name'] ?? '')
                 : 'Domain parkir';
+            // Target server baris parkir (nama server, bukan id mentah). Field
+            // ini bagian kontrak baris (`server_id`/`server_label`/`can_write`/
+            // `policy_note`) yang diuji `DomainControllerTest`; tabel "Semua
+            // Domain" tidak punya kolom Target — nama server untuk tab Parkir
+            // dirender view dari peta `$servers` (`$serverLabels`).
+            if ($kind === 'parked') {
+                $row['server_label'] = $this->serverLabel((string) ($row['server_id'] ?? ''));
+            }
             // Ringkasan pendek untuk kolom Aksi (`ssl_error` utuh tetap disimpan
             // dan dibuka lewat tombol Log ⇒ modal).
             $row['ssl_error_summary'] = SslErrorSummary::short(
@@ -731,20 +804,84 @@ class DomainController
         return new ParkedSslEnabler($this->queue, $this->store());
     }
 
-    /** Manager domain parkir (seam pengujian: dependensi berpath temp). */
+    /** Manager domain parkir (seam pengujian: dependensi berpath temp + server agent palsu). */
     protected function manager(): ParkedDomainManager
     {
         return new ParkedDomainManager(
             $this->store(),
-            new AppStore(),
-            new NginxReloader(),
-            new NginxConfigGenerator(
-                (string) config('deploy.nginx_conf_path'),
-                (string) config('deploy.nginx_enabled_path')
-            ),
+            $this->appStore(),
             $this->content(),
-            new SslIssuer()
+            $this->parkedHost(),
+            $this->serverResolver()
         );
+    }
+
+    /**
+     * Transport aksi tulis domain parkir (seam pengujian: fake tanpa HTTP/Docker).
+     */
+    protected function parkedHost(): ParkedVhostOps
+    {
+        return new AgentParkedOps($this->serverResolver());
+    }
+
+    /** Registry server (seam pengujian: store berpath temp). */
+    protected function serverResolver(): ServerResolver
+    {
+        return new ServerResolver();
+    }
+
+    /**
+     * Pilihan **server agent** untuk form domain parkir.
+     *
+     * Proyeksi {@see ServerResolver::option()} dipakai apa adanya: hanya field
+     * non-rahasia (id/nama/domain/status/capabilities) — token & PEM tidak
+     * pernah masuk payload view. Server lokal tidak pernah ditawarkan (fase 5c).
+     *
+     * @return array<int,array{id:string,name:string,kind:string,domain:string,enabled:bool,status:string,capabilities:array<int,string>}>
+     */
+    protected function agentServers(): array
+    {
+        $options = [];
+        try {
+            $servers = $this->serverResolver()->all();
+        } catch (Throwable) {
+            return [];
+        }
+
+        foreach ($servers as $server) {
+            if (!is_array($server)) {
+                continue;
+            }
+            $option = ServerResolver::option($server);
+            if ($option['kind'] !== 'agent' || $option['id'] === '') {
+                continue;
+            }
+            $options[] = $option;
+        }
+
+        return $options;
+    }
+
+    /**
+     * Label server untuk kolom target (nama server; `lokal` untuk entri legacy).
+     * Tidak pernah melempar: registry rusak ⇒ tampilkan id mentah.
+     */
+    protected function serverLabel(string $serverId): string
+    {
+        $serverId = trim($serverId);
+        if ($serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            return 'lokal (legacy)';
+        }
+
+        try {
+            $server = $this->serverResolver()->resolve($serverId);
+        } catch (Throwable) {
+            return $serverId . ' (tidak terdaftar)';
+        }
+
+        $name = trim((string) ($server['name'] ?? ''));
+
+        return $name !== '' ? $name : $serverId;
     }
 
     /** Penyimpanan berkas konten HTML (seam pengujian: direktori temp). */

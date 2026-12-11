@@ -68,6 +68,15 @@ final class PlacementPolicy
         'self_update',
         'migration_push',
         'migration_pull',
+        // Op domain parkir fase 5c (`DeployWorkerLauncher::PARKED_OPS`):
+        // **bukan** aksi app — didaftarkan di sini supaya invarian "setiap mode
+        // worker terklasifikasi izin/larangan" tetap utuh (diverifikasi
+        // `PlacementPolicyTest`). Kebijakan app tidak berubah: mode ini memang
+        // tidak pernah diizinkan untuk app legacy maupun dipakai app agent.
+        'parked_nginx_write',
+        'parked_nginx_remove',
+        'parked_ssl_issue',
+        'parked_ssl_revoke',
     ];
 
     /**

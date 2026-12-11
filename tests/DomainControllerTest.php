@@ -8,12 +8,12 @@ use app\library\Deploy\ServerResolver;
 use app\library\Domain\ParkedDomainContent;
 use app\library\Domain\ParkedDomainManager;
 use app\library\Domain\ParkedDomainValidator;
-use app\library\Nginx\NginxConfigGenerator;
-use app\library\Nginx\NginxReloader;
+use app\library\Domain\ParkedVhostOps;
 use app\library\SSL\SslErrorSummary;
 use app\library\SSL\SslQueue;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
+use app\library\Storage\ServerStore;
 use app\library\Storage\SqliteDatabase;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -52,6 +52,8 @@ class DomainControllerTest extends TestCase
     private string $tmp;
     private ParkedDomainStore $parked;
     private AppStore $apps;
+    private ServerStore $servers;
+    private FakeParkedHost $host;
 
     private SslQueue $queue;
 
@@ -75,6 +77,19 @@ class DomainControllerTest extends TestCase
         $this->parked = new ParkedDomainStore($db);
         $this->apps = new AppStore($db);
         $this->queue = new SslQueue(new SqliteDatabase($db));
+        // Server agent semu: registrasi domain parkir wajib menunjuk agent
+        // (fase 5c). Server lokal (`local`) tetap ada dari migrasi skema.
+        $this->servers = new ServerStore($db);
+        $this->servers->create([
+            'id' => 'vps-1',
+            'name' => 'VPS Satu',
+            'kind' => 'agent',
+            'enabled' => true,
+            'status' => 'online',
+            'domain' => 'vps-1.example.test',
+        ]);
+        ServerResolver::forgetMemo();
+        $this->host = new FakeParkedHost();
     }
 
     protected function tearDown(): void
@@ -172,7 +187,7 @@ class DomainControllerTest extends TestCase
             'mode' => 'redirect',
             'redirect_to' => 'https://example.org',
             'redirect_code' => 301,
-            'server_id' => 'local',
+            'server_id' => 'vps-1',
         ]);
 
         $controller = $this->controller(self::ADMIN);
@@ -195,9 +210,44 @@ class DomainControllerTest extends TestCase
         $this->assertSame('parked', $vars['rows'][0]['kind']);
         $this->assertSame('parked.example.com', $vars['rows'][0]['domain']);
         $this->assertTrue($vars['rows'][0]['can_ssl']);
+        $this->assertTrue($vars['rows'][0]['can_write'], 'entri agent ⇒ aksi tulis tersedia');
+        $this->assertSame('VPS Satu', $vars['rows'][0]['server_label'], 'nama server, bukan id mentah');
+        $this->assertSame('', $vars['rows'][0]['policy_note']);
         $this->assertSame('/domains/parked/' . $vars['rows'][0]['id'] . '/ssl', $vars['rows'][0]['form_url']);
         $this->assertSame('/api/domains/parked/' . $vars['rows'][0]['id'] . '/enable', $vars['rows'][0]['ajax_url']);
         $this->assertSame('Domain parkir', $vars['rows'][0]['source']);
+
+        // Pilihan target agent ikut payload (tanpa token/PEM).
+        $this->assertTrue($vars['hasAgent']);
+        $this->assertCount(1, $vars['servers']);
+        $this->assertSame('vps-1', $vars['servers'][0]['id']);
+        $this->assertSame('agent', $vars['servers'][0]['kind']);
+        $this->assertArrayNotHasKey('token', $vars['servers'][0]);
+        $this->assertArrayNotHasKey('tls_cert_pem', $vars['servers'][0]);
+    }
+
+    /**
+     * Entri legacy `server_id='local'`: tetap tampil, tetapi aksi tulis (SSL &
+     * perubahan) ditandai nonaktif dengan alasan — hapus record tetap boleh.
+     */
+    public function testIndexMarksLegacyLocalParkedRowReadOnly(): void
+    {
+        $entry = $this->parked->create([
+            'domain' => 'legacy-parkir.example.com',
+            'mode' => 'html',
+            'server_id' => 'local',
+        ]);
+
+        $controller = $this->controller(self::ADMIN);
+        $controller->index($this->get('/domains'));
+
+        $this->assertNotNull($controller->rendered);
+        $row = $controller->rendered['vars']['rows'][0];
+        $this->assertSame((string) $entry['id'], $row['id']);
+        $this->assertSame('lokal (legacy)', $row['server_label']);
+        $this->assertFalse($row['can_ssl'], 'entri legacy tidak boleh memicu SSL');
+        $this->assertFalse($row['can_write'], 'entri legacy read-only');
+        $this->assertStringContainsString('legacy', (string) $row['policy_note']);
     }
 
     // ------------------------------------------------------------------
@@ -382,7 +432,11 @@ class DomainControllerTest extends TestCase
 
     public function testEnableParkedSpawnsWorkerAndFlashesSuccess(): void
     {
-        $entry = $this->parked->create(['domain' => 'ssl-parkir.example.com', 'mode' => 'html']);
+        $entry = $this->parked->create([
+            'domain' => 'ssl-parkir.example.com',
+            'mode' => 'html',
+            'server_id' => 'vps-1',
+        ]);
 
         $controller = $this->controller(self::ADMIN);
         $response = $controller->enableParked(
@@ -426,7 +480,11 @@ class DomainControllerTest extends TestCase
 
     public function testApiEnableParkedReturnsEnvelope(): void
     {
-        $entry = $this->parked->create(['domain' => 'api-parkir.example.com', 'mode' => 'html']);
+        $entry = $this->parked->create([
+            'domain' => 'api-parkir.example.com',
+            'mode' => 'html',
+            'server_id' => 'vps-1',
+        ]);
 
         $controller = $this->controller(self::ADMIN);
         $response = $controller->apiEnableParked(
@@ -484,6 +542,7 @@ class DomainControllerTest extends TestCase
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<h1>Segera hadir</h1>',
+            'server_id' => 'vps-1',
             'add_www' => '1',
         ]));
 
@@ -495,6 +554,7 @@ class DomainControllerTest extends TestCase
         $this->assertSame('success', $controller->flashes[0]['type']);
         $this->assertStringContainsString('parked.example.com', $controller->flashes[0]['message']);
         $this->assertStringContainsString('www.', $controller->flashes[0]['message']);
+        $this->assertStringContainsString('VPS Satu', $controller->flashes[0]['message'], 'target server disebut');
     }
 
     // ------------------------------------------------------------------
@@ -509,6 +569,7 @@ class DomainControllerTest extends TestCase
             'domain' => 'bukan_domain_valid',
             'mode' => 'html',
             'html' => '<p>x</p>',
+            'server_id' => 'vps-1',
         ]));
 
         $this->assertSame(200, $response->getStatusCode());
@@ -533,6 +594,7 @@ class DomainControllerTest extends TestCase
             'domain' => 'bukan_domain_valid',
             'mode' => 'html',
             'html' => '<p>x</p>',
+            'server_id' => 'vps-1',
         ], ['Accept' => 'application/json']));
 
         $this->assertSame(422, $response->getStatusCode());
@@ -541,6 +603,84 @@ class DomainControllerTest extends TestCase
         $payload = json_decode((string) $response->rawBody(), true);
         $this->assertSame(1, $payload['code']);
         $this->assertStringContainsString('Domain tidak valid', (string) $payload['error']);
+    }
+
+    // ------------------------------------------------------------------
+    // (c2) target server agent (fase 5c)
+    // ------------------------------------------------------------------
+
+    public function testCreateWithoutServerIdIsRejectedAndKeepsFormInput(): void
+    {
+        $controller = $this->controller(self::ADMIN);
+
+        $response = $controller->create($this->post('/domains', [
+            'domain' => 'parked.example.com',
+            'mode' => 'html',
+            'html' => '<p>x</p>',
+        ]));
+
+        $this->assertSame(200, $response->getStatusCode(), 'penolakan target dirender sebagai form');
+        $this->assertSame([], $this->parked->all(), 'tidak ada entri tersimpan tanpa target agent');
+        $this->assertSame([], $this->host->calls, 'tidak ada job ke host/agent');
+
+        $vars = $controller->rendered['vars'] ?? [];
+        $this->assertNotSame([], $vars['errors'] ?? []);
+        $this->assertStringContainsString('server agent', (string) ($vars['errors'][0] ?? ''));
+        $this->assertTrue($vars['hasAgent'] ?? false);
+        $this->assertSame('parked.example.com', $vars['input']['domain'] ?? '');
+    }
+
+    public function testCreateFormWithoutAgentServerDisablesSubmit(): void
+    {
+        $this->servers->delete('vps-1');
+        ServerResolver::forgetMemo();
+
+        $controller = $this->controller(self::ADMIN);
+        $controller->createForm($this->get('/domains/create'));
+
+        $vars = $controller->rendered['vars'] ?? [];
+        $this->assertSame([], $vars['servers'] ?? null, 'tanpa agent tidak ada pilihan server');
+        $this->assertFalse($vars['hasAgent'] ?? true);
+        $this->assertFalse($vars['readOnly'] ?? true);
+    }
+
+    public function testEditFormMarksLegacyLocalEntryReadOnly(): void
+    {
+        $entry = $this->parked->create([
+            'domain' => 'legacy-form.example.com',
+            'mode' => 'html',
+            'server_id' => 'local',
+        ]);
+
+        $controller = $this->controller(self::ADMIN);
+        $controller->editForm($this->get('/domains/' . $entry['id'] . '/edit'), (string) $entry['id']);
+
+        $vars = $controller->rendered['vars'] ?? [];
+        $this->assertTrue($vars['readOnly'] ?? false, 'entri legacy read-only');
+        $this->assertStringContainsString('server lokal (legacy)', (string) ($vars['policyMessage'] ?? ''));
+        $this->assertFalse($vars['ssl']['can_ssl'] ?? true, 'tombol SSL nonaktif untuk legacy');
+        $this->assertSame(
+            \app\library\Storage\ServerStore::LOCAL_ID,
+            $vars['selectedServerId'] ?? null,
+            'server pemilik entri ditampilkan apa adanya'
+        );
+    }
+
+    public function testEditFormShowsAgentServerOfEntry(): void
+    {
+        $entry = $this->parked->create([
+            'domain' => 'agent-form.example.com',
+            'mode' => 'html',
+            'server_id' => 'vps-1',
+        ]);
+
+        $controller = $this->controller(self::ADMIN);
+        $controller->editForm($this->get('/domains/' . $entry['id'] . '/edit'), (string) $entry['id']);
+
+        $vars = $controller->rendered['vars'] ?? [];
+        $this->assertFalse($vars['readOnly'] ?? true);
+        $this->assertSame('vps-1', $vars['selectedServerId'] ?? null);
+        $this->assertTrue($vars['ssl']['can_ssl'] ?? false);
     }
 
     // ------------------------------------------------------------------
@@ -611,7 +751,8 @@ class DomainControllerTest extends TestCase
             $this->tmp,
             $this->parked,
             $this->apps,
-            new FakeParkedReloader(),
+            $this->host,
+            $this->servers,
             $this->queue
         );
         $controller->user = $user;
@@ -725,7 +866,8 @@ class FakeDomainController extends DomainController
         private readonly string $tmp,
         private readonly ParkedDomainStore $parked,
         private readonly AppStore $apps,
-        private readonly NginxReloader $reloader,
+        private readonly FakeParkedHost $host,
+        private readonly ServerStore $servers,
         ?SslQueue $queue = null,
     ) {
         parent::__construct($queue);
@@ -763,10 +905,20 @@ class FakeDomainController extends DomainController
         return new ParkedDomainManager(
             $this->parked,
             $this->apps,
-            $this->reloader,
-            new NginxConfigGenerator($this->tmp . '/nginx/conf', $this->tmp . '/nginx/enabled'),
-            $this->content()
+            $this->content(),
+            $this->host,
+            $this->serverResolver()
         );
+    }
+
+    protected function parkedHost(): ParkedVhostOps
+    {
+        return $this->host;
+    }
+
+    protected function serverResolver(): ServerResolver
+    {
+        return new ServerResolver($this->servers);
     }
 
     protected function content(): ParkedDomainContent
@@ -788,14 +940,37 @@ class FakeDomainController extends DomainController
 /**
  * Reloader tiruan: selalu sukses, tanpa menjalankan helper container.
  */
-class FakeParkedReloader extends NginxReloader
+/**
+ * Transport aksi tulis domain parkir tiruan (pengganti job agent). Mencatat
+ * panggilan supaya tes bisa memastikan tidak ada efek samping untuk permintaan
+ * yang ditolak.
+ */
+class FakeParkedHost implements ParkedVhostOps
 {
-    public function __construct()
+    /** @var array<int,string> */
+    public array $calls = [];
+
+    public ?string $expiry = '2027-01-01T00:00:00+00:00';
+
+    public function write(array $entry, ?string $html): void
     {
+        $this->calls[] = 'write:' . (string) ($entry['domain'] ?? '');
     }
 
-    public function reload(): array
+    public function remove(array $entry): void
     {
-        return ['ok' => true, 'message' => 'Reload tiruan berhasil.', 'error' => null, 'output' => ''];
+        $this->calls[] = 'remove:' . (string) ($entry['domain'] ?? '');
+    }
+
+    public function issueSsl(array $entry, ?string $html = null): ?string
+    {
+        $this->calls[] = 'issue:' . (string) ($entry['domain'] ?? '');
+
+        return $this->expiry;
+    }
+
+    public function revokeSsl(array $entry): void
+    {
+        $this->calls[] = 'revoke:' . (string) ($entry['domain'] ?? '');
     }
 }

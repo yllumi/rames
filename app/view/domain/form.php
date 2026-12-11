@@ -13,12 +13,18 @@
  *   $active       — `'domains'`;
  *   $maxHtmlBytes — batas isi HTML (byte, default 1 MiB);
  *   $appDomain    — domain dasar dashboard (petunjuk, boleh kosong);
- *   $wwwSuggestion— saran varian `www.` (create saja; kosong = tidak tersedia).
+ *   $wwwSuggestion— saran varian `www.` (create saja; kosong = tidak tersedia);
+ *   $servers      — daftar server **agent** (proyeksi aman; target wajib create);
+ *   $hasAgent     — bool (tanpa agent ⇒ form registrasi tidak bisa dikirim);
+ *   $selectedServerId — id server agent terpilih (create) / pemilik entri (edit);
+ *   $readOnly     — bool (entri legacy `local`: seluruh input & submit nonaktif);
+ *   $policyMessage— alasan read-only siap tampil (kosong bila entri agent).
  *
  * Field yang dibaca controller: domain, mode, html, html_file,
- * redirect_to, redirect_code, add_www (create saja). Semua validasi bisnis
- * tetap di `ParkedDomainValidator`/`ParkedDomainManager`; JS di sini hanya
- * toggle tampilan, penghitung byte, dan penolakan file > batas di sisi klien.
+ * redirect_to, redirect_code, server_id (create saja), add_www (create saja).
+ * Semua validasi bisnis tetap di `ParkedDomainValidator`/`ParkedDomainManager`
+ * (target agent divalidasi `ParkedTargetPolicy`); JS di sini hanya toggle
+ * tampilan, penghitung byte, dan penolakan file > batas di sisi klien.
  */
 $isEdit = (bool) ($isEdit ?? false);
 $pageTitle = $isEdit ? 'Edit Domain Parkir' : 'Tambah Domain Parkir';
@@ -76,6 +82,26 @@ if ($redirectCode !== 301 && $redirectCode !== 302) {
     $redirectCode = 301;
 }
 $addWwwChecked = !empty($input['add_www']);
+// Target server (fase 5c) — domain parkir hanya berjalan di server agent.
+$servers = is_array($servers ?? null) ? array_values(array_filter($servers, 'is_array')) : [];
+$hasAgent = isset($hasAgent) ? (bool) $hasAgent : $servers !== [];
+$selectedServerId = is_scalar($selectedServerId ?? null) ? trim((string) $selectedServerId) : '';
+$readOnly = !empty($readOnly);
+$policyMessage = is_scalar($policyMessage ?? null) ? trim((string) $policyMessage) : '';
+if ($readOnly) {
+    $policyMessage = $policyMessage !== '' ? $policyMessage : 'Entri ini berada di server lokal (legacy) — '
+        . 'aksi tulis dinonaktifkan kebijakan.';
+}
+// Tanpa agent & bukan entri legacy: registrasi mustahil → submit dinonaktifkan.
+$cannotSubmit = $readOnly || (!$isEdit && !$hasAgent);
+$selectedServerLabel = '';
+foreach ($servers as $__serverOption) {
+    if ($__text($__serverOption['id'] ?? '') === $selectedServerId) {
+        $__optionName = $__text($__serverOption['name'] ?? '');
+        $selectedServerLabel = $__optionName !== '' ? $__optionName : $selectedServerId;
+        break;
+    }
+}
 $entryId = $__text($domain['id'] ?? ($input['id'] ?? ''));
 $action = $isEdit && $entryId !== '' ? '/domains/' . rawurlencode($entryId) : '/domains';
 $htmlBytes = strlen($html);
@@ -144,10 +170,84 @@ $breadcrumbs = [
 </div>
 <?php endif; ?>
 
+<?php if ($readOnly): ?>
+<div class="alert alert-warning" role="alert">
+  <strong>Entri legacy (read-only).</strong> <?= e($policyMessage) ?>
+</div>
+<?php elseif (!$isEdit && !$hasAgent): ?>
+<div class="alert alert-warning" role="alert">
+  <strong>Belum ada server agent.</strong> Domain parkir dijalankan di server agent (dashboard hanya
+  control plane). Tambahkan server agent di <a href="/servers">halaman Servers</a> lalu jalankan
+  <em>Test connection</em> lebih dulu.
+</div>
+<?php endif; ?>
+
 <div class="card">
   <div class="card-body">
     <form method="post" action="<?= e($action) ?>" enctype="multipart/form-data" id="domain-form">
       <?= csrf_field() ?>
+
+      <?php /* Legacy `local`: seluruh kontrol dinonaktifkan (server tetap menolak walau
+               atribut ini dilewati). `fieldset disabled` menonaktifkan semua kontrol di dalamnya. */ ?>
+      <fieldset class="border-0 p-0 m-0"<?= $readOnly ? ' disabled' : '' ?>>
+
+      <?php if (!$isEdit && $hasAgent): ?>
+      <div class="mb-4">
+        <label class="form-label" for="domain-server-id">Server tujuan</label>
+        <select class="form-select" name="server_id" id="domain-server-id" required
+                aria-describedby="domain-server-id-help">
+          <?php foreach ($servers as $__serverOption): ?>
+            <?php
+              $__optionId = $__text($__serverOption['id'] ?? '');
+              if ($__optionId === '') {
+                  continue;
+              }
+              $__optionName = $__text($__serverOption['name'] ?? '');
+              $__optionName = $__optionName !== '' ? $__optionName : $__optionId;
+              $__optionDomain = $__text($__serverOption['domain'] ?? '');
+              $__optionEnabled = !empty($__serverOption['enabled']);
+              $__optionStatus = strtolower(trim($__text($__serverOption['status'] ?? '')));
+              $__optionLabel = $__optionName . ' — agent';
+              if ($__optionDomain !== '') {
+                  $__optionLabel .= ' · ' . $__optionDomain;
+              }
+              if (!$__optionEnabled) {
+                  $__optionLabel .= ' (nonaktif)';
+              }
+            ?>
+            <option value="<?= e($__optionId) ?>"<?= $__optionId === $selectedServerId ? ' selected' : '' ?>><?= e($__optionLabel) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <div class="form-text" id="domain-server-id-help">
+          Vhost Nginx, berkas halaman, dan sertifikat SSL dibuat di server agent ini.
+          Server app tidak bisa dipindah setelah domain dibuat.
+        </div>
+        <?php foreach ($servers as $__serverOption): ?>
+          <?php
+            if (($__text($__serverOption['id'] ?? '')) !== $selectedServerId) {
+                continue;
+            }
+            $__selEnabled = !empty($__serverOption['enabled']);
+            $__selStatus = strtolower(trim($__text($__serverOption['status'] ?? '')));
+          ?>
+          <?php if (!$__selEnabled || $__selStatus !== 'online'): ?>
+            <div class="form-text text-warning-emphasis">
+              <?php if (!$__selEnabled): ?>Server ini <strong>dinonaktifkan</strong> — aktifkan dulu di halaman Servers.<?php endif; ?>
+              <?php if ($__selStatus !== 'online'): ?>Agent belum <strong>online</strong> — jalankan Test connection sebelum menyimpan.<?php endif; ?>
+            </div>
+          <?php endif; ?>
+        <?php endforeach; ?>
+      </div>
+      <?php elseif ($isEdit): ?>
+      <div class="mb-4">
+        <label class="form-label">Server</label>
+        <p class="form-text mb-0">
+          Domain parkir ini dilayani di server
+          <strong><?= e($selectedServerLabel !== '' ? $selectedServerLabel : $selectedServerId) ?></strong>.
+          Server tidak bisa dipindah — daftarkan ulang domain di server lain bila perlu.
+        </p>
+      </div>
+      <?php endif; ?>
 
       <div class="mb-4">
         <label class="form-label" for="domain-name">Domain</label>
@@ -273,9 +373,11 @@ $breadcrumbs = [
         </div>
       <?php endif; ?>
 
+      </fieldset>
+
       <div class="d-flex flex-wrap gap-2">
-        <button type="submit" class="btn btn-primary"><?= $isEdit ? 'Simpan Perubahan' : 'Tambah Domain' ?></button>
-        <a class="btn btn-outline-secondary" href="/domains">Batal</a>
+        <button type="submit" class="btn btn-primary"<?= $cannotSubmit ? ' disabled' : '' ?>><?= $isEdit ? 'Simpan Perubahan' : 'Tambah Domain' ?></button>
+        <a class="btn btn-outline-secondary" href="/domains"><?= $readOnly ? 'Kembali' : 'Batal' ?></a>
       </div>
     </form>
   </div>
@@ -301,7 +403,11 @@ $breadcrumbs = [
       <?php endif; ?>
     </dl>
 
-    <?php if ($sslFormVisible): ?>
+    <?php if ($readOnly): ?>
+      <p class="text-muted small mb-0 mt-3">
+        Akses masuk SSL untuk entri legacy dinonaktifkan — sertifikat dikelola di server agent.
+      </p>
+    <?php elseif ($sslFormVisible): ?>
       <?php /* Fallback tanpa JS: POST biasa ke route admin; status tampil di halaman Domains. */ ?>
       <form method="post" action="<?= e($sslFormUrl) ?>" class="mt-3 d-flex flex-wrap align-items-center gap-2">
         <?= csrf_field() ?>

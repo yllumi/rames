@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * Background worker deploy app.
  *
- *   php cli/deploy.php <appId> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|adopt|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update|migration_push|migration_pull] [ref] [actorId]
+ *   php cli/deploy.php <appId> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|adopt|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update|migration_push|migration_pull|parked_nginx_write|parked_nginx_remove|parked_ssl_issue|parked_ssl_revoke] [ref] [actorId]
  *
  * Untuk op **tingkat server** (`template_pull`, `self_update` — op yang tidak
  * terikat satu app) slot `appId` berisi *target*: slug template (pull) atau
@@ -71,6 +71,24 @@ declare(strict_types=1);
  * dibuat deploy target). Kedua mode tidak menyentuh compose/container/Nginx;
  * hasil mesin ditulis ke `result` rekaman job. Seam uji:
  * `RAMES_MIGRATION_VOLUMES_CLASS`, `RAMES_MIGRATION_FILES_CLASS`.
+ *
+ * Fase 5c (domain parkir di server agent): mode
+ * `parked_nginx_write|parked_nginx_remove|parked_ssl_issue|parked_ssl_revoke`
+ * **tidak terikat app** — slot `appId` berisi **id entri domain parkir** dan
+ * payload job hanya memuat metadata entri (lihat
+ * `app\library\Domain\ParkedJobPayload`): `{target, domain, parked_mode, …}`
+ * untuk op yang merender vhost (write/issue) dan **hanya** `{target, domain}`
+ * untuk `parked_nginx_remove` (hapus vhost) serta `parked_ssl_revoke` (cabut
+ * sertifikat saja — vhost tidak disentuh). Worker ini menulis/menghapus
+ * `_parked_{id}.conf` + berkas konten HTML, menerbitkan/mencabut sertifikat
+ * Let's Encrypt **di server ini**, lalu reload Nginx di sini
+ * (`app\library\Nginx\ParkedNginxOps`). Dashboard tidak lagi menulis Nginx
+ * atau menjalankan certbot host-nya sendiri untuk domain parkir; tanggal
+ * kedaluwarsa sertifikat dikembalikan lewat `result` rekaman job. Op ini
+ * ditolak di luar mode runtime agent (`RAMES_MODE=agent`). Seam uji:
+ * `RAMES_MODE` (self-update) tetap berlaku, dan reloader dapat diganti lewat
+ * `RAMES_PARKED_RELOADER_CLASS` supaya uji worker tidak menuntut `docker`/Nginx
+ * host; kelas `ParkedNginxOps` diuji langsung dengan fake penulis/reloader/issuer.
  */
 
 use app\library\Agent\AgentAdoption;
@@ -101,8 +119,8 @@ $ref = $argv[3] ?? '';
 
 // Daftar mode = satu sumber untuk `DeployWorkerLauncher::MODES` (capabilities
 // agent) — jangan menyalinnya di tempat lain.
-if ($appId === '' || !in_array($mode, ['deploy', 'rebuild', 'rollback', 'switch_branch', 'apply', 'stop', 'start', 'teardown', 'apply_env', 'apply_limits', 'apply_ports', 'adopt', 'nginx_write', 'nginx_remove', 'nginx_reload', 'ssl_issue', 'ssl_revoke', 'backup_run', 'restore', 'db_dump', 'restore_archived', 'template_pull', 'self_update', 'migration_push', 'migration_pull'], true) || (in_array($mode, ['rollback', 'switch_branch'], true) && $ref === '')) {
-    fwrite(STDERR, "Usage: php cli/deploy.php <appId|target> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|adopt|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update|migration_push|migration_pull] [ref] [actorId]\n");
+if ($appId === '' || !in_array($mode, ['deploy', 'rebuild', 'rollback', 'switch_branch', 'apply', 'stop', 'start', 'teardown', 'apply_env', 'apply_limits', 'apply_ports', 'adopt', 'nginx_write', 'nginx_remove', 'nginx_reload', 'ssl_issue', 'ssl_revoke', 'backup_run', 'restore', 'db_dump', 'restore_archived', 'template_pull', 'self_update', 'migration_push', 'migration_pull', 'parked_nginx_write', 'parked_nginx_remove', 'parked_ssl_issue', 'parked_ssl_revoke'], true) || (in_array($mode, ['rollback', 'switch_branch'], true) && $ref === '')) {
+    fwrite(STDERR, "Usage: php cli/deploy.php <appId|target> [deploy|rebuild|rollback|switch_branch|apply|stop|start|teardown|apply_env|apply_limits|apply_ports|adopt|nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke|backup_run|restore|db_dump|restore_archived|template_pull|self_update|migration_push|migration_pull|parked_nginx_write|parked_nginx_remove|parked_ssl_issue|parked_ssl_revoke] [ref] [actorId]\n");
     exit(1);
 }
 
@@ -167,7 +185,8 @@ if ($jobStore !== null && $jobId !== '') {
 // pemuatan app di store. Semuanya adalah mode nyata
 // `DeployWorkerLauncher::MODES` (capabilities agent ikut otomatis).
 // ---------------------------------------------------------------------------
-if ($mode === 'template_pull' || $mode === 'self_update' || $mode === 'restore_archived') {
+if ($mode === 'template_pull' || $mode === 'self_update' || $mode === 'restore_archived'
+    || in_array($mode, \app\library\Deploy\DeployWorkerLauncher::PARKED_OPS, true)) {
     $target = trim($appId);
     $serverOpActor = trim((string) ($argv[4] ?? ''));
 
@@ -242,6 +261,106 @@ if ($mode === 'template_pull' || $mode === 'self_update' || $mode === 'restore_a
             }
 
             $markJob(['status' => 'done', 'stage' => null, 'message' => 'Selesai', 'error' => '', 'finished_at' => date('c')]);
+            file_put_contents($logFile, '[' . date('c') . "] done\n", FILE_APPEND);
+            exit(0);
+        }
+
+        // --- parked_* (domain parkir, fase 5c) -------------------------------
+        // Aksi tulis domain parkir dijalankan DI SINI (server agent): vhost
+        // `_parked_{id}.conf`, berkas konten HTML, certbot, dan reload Nginx
+        // host ini. Payload job hanya memuat penanda (id/domain + mode/redirect/
+        // HTML untuk op yang merender vhost; op hapus cukup domain) — path
+        // berasal dari konfigurasi server ini sehingga tidak ada path traversal,
+        // dan kredensial certbot dibaca dari berkas milik server ini (tidak
+        // pernah melintas HTTP).
+        if (in_array($mode, \app\library\Deploy\DeployWorkerLauncher::PARKED_OPS, true)) {
+            // Defense-in-depth: aksi tulis domain parkir hanya bermakna di server
+            // pemilik vhost (agent). Control plane tidak pernah menulis Nginx
+            // domain parkir (entri `local` legacy read-only) — permintaan op ini
+            // di dashboard ditolak alih-alih menulis Nginx host dashboard.
+            if ((string) config('deploy.mode') !== 'agent') {
+                throw new RuntimeException(
+                    'Op domain parkir hanya berlaku di server agent (RAMES_MODE=agent); '
+                    . 'dashboard tidak menulis vhost domain parkir.'
+                );
+            }
+
+            $parkedId = \app\library\Domain\ParkedJobPayload::assertTarget($target);
+
+            // Seam uji (pola `RAMES_BACKUP_RUNNER_CLASS`): reloader pengganti
+            // supaya uji worker tidak menuntut `docker`/Nginx host. Produksi:
+            // `NginxReloader` (helper container di server ini).
+            $parkedReloader = new NginxReloader();
+            $parkedReloaderClass = trim((string) getenv('RAMES_PARKED_RELOADER_CLASS'));
+            if ($parkedReloaderClass !== '' && class_exists($parkedReloaderClass)) {
+                $candidate = new $parkedReloaderClass();
+                if ($candidate instanceof NginxReloader) {
+                    $parkedReloader = $candidate;
+                }
+            }
+
+            // Direktori Nginx host pemilik vhost: **selalu** dari konfigurasi
+            // server ini (bukan payload). `RAMES_PARKED_NGINX_*` hanya seam uji
+            // (env `.env` produksi memakai `NGINX_CONF_PATH`/`NGINX_ENABLED_PATH`
+            // yang tidak bisa ditimpa env proses) supaya uji worker memakai
+            // direktori temp, bukan `/etc/nginx` host.
+            $parkedConfPath = trim((string) getenv('RAMES_PARKED_NGINX_CONF_PATH'));
+            if ($parkedConfPath === '') {
+                $parkedConfPath = (string) config('deploy.nginx_conf_path', '/etc/nginx/sites-available');
+            }
+            $parkedEnabledPath = trim((string) getenv('RAMES_PARKED_NGINX_ENABLED_PATH'));
+            if ($parkedEnabledPath === '') {
+                $parkedEnabledPath = (string) config('deploy.nginx_enabled_path', '/etc/nginx/sites-enabled');
+            }
+
+            $parkedOps = new \app\library\Nginx\ParkedNginxOps(
+                new \app\library\Nginx\ParkedNginxConfig(
+                    new \app\library\Nginx\NginxConfigGenerator($parkedConfPath, $parkedEnabledPath)
+                ),
+                new \app\library\Domain\ParkedDomainContent(
+                    (string) config('deploy.parked_root', base_path() . '/database/parked')
+                ),
+                $parkedReloader,
+                new SslIssuer(),
+                (string) config('deploy.ssl_webroot', base_path() . '/webroot'),
+                (string) config('deploy.letsencrypt_path', '/etc/letsencrypt')
+            );
+
+            // Dua kontrak payload yang tidak saling bertentangan:
+            //  - `parked_nginx_remove`/`parked_ssl_revoke` ⇒ `{target, domain}`
+            //    saja (remove menghapus vhost, revoke hanya mencabut sertifikat;
+            //    mode/redirect/HTML tidak pernah dikirim);
+            //  - op yang merender vhost (write/issue) ⇒ dokumen entri penuh + HTML.
+            if (\app\library\Domain\ParkedJobPayload::needsEntry($mode)) {
+                $parkedEntry = \app\library\Domain\ParkedJobPayload::entry($mode, $parkedId, $jobPayload);
+                $parkedHtml = \app\library\Domain\ParkedJobPayload::html($jobPayload);
+            } else {
+                $parkedEntry = \app\library\Domain\ParkedJobPayload::targetOnly($mode, $parkedId, $jobPayload);
+                $parkedHtml = '';
+            }
+            $logServerOp('parked', 'Menjalankan ' . $mode . ' untuk ' . $parkedEntry['domain'] . ' di server ini …');
+
+            $result = match ($mode) {
+                'parked_nginx_write' => $parkedOps->write($parkedEntry, $parkedHtml),
+                'parked_nginx_remove' => $parkedOps->remove($parkedEntry),
+                'parked_ssl_issue' => $parkedOps->issueSsl($parkedEntry, $parkedHtml),
+                'parked_ssl_revoke' => $parkedOps->revoke($parkedEntry),
+                default => throw new RuntimeException('Op domain parkir tidak dikenal: ' . $mode . '.'),
+            };
+
+            $markJob([
+                'status' => 'done',
+                'stage' => null,
+                'message' => (string) ($result['message'] ?? 'Selesai'),
+                'error' => '',
+                'finished_at' => date('c'),
+                // Tanggal kedaluwarsa sertifikat (bila ada) dibaca control plane
+                // lewat `GET /jobs/{id}` → `result`.
+                'result' => is_array($result) ? array_filter(
+                    ['expires_at' => $result['expires_at'] ?? null],
+                    static fn (mixed $value): bool => $value !== null
+                ) : [],
+            ]);
             file_put_contents($logFile, '[' . date('c') . "] done\n", FILE_APPEND);
             exit(0);
         }

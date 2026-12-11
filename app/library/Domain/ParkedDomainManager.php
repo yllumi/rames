@@ -3,28 +3,33 @@ declare(strict_types=1);
 
 namespace app\library\Domain;
 
-use app\library\Nginx\NginxConfigGenerator;
-use app\library\Nginx\NginxReloader;
-use app\library\Nginx\ParkedNginxConfig;
-use app\library\SSL\SslIssuer;
+use app\library\Deploy\AgentParkedOps;
+use app\library\Deploy\ServerResolver;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
 use RuntimeException;
 use Throwable;
 
 /**
- * Orkestrasi domain parking: validasi → simpan metadata → tulis konten →
- * tulis config Nginx → reload, dengan **rollback transaksional** bila salah
- * satu tahap gagal (pola "uji dulu" ala {@see \app\library\Nginx\NginxConfigGuard}).
+ * Orkestrasi domain parking: validasi → target agent → simpan metadata → tulis
+ * konten → **tulis vhost di server agent** (job `parked_nginx_write`), dengan
+ * **rollback transaksional** bila salah satu tahap gagal.
  *
- * Mengapa rollback wajib: `NginxReloader::reload()` menjalankan `nginx -t` atas
- * SELURUH config host. Satu file `_parked_*.conf` invalid yang tertinggal di
- * disk memblokir reload Nginx seluruh host (semua app + renewal SSL ikut
- * macet). Karena itu config yang gagal diuji harus dibatalkan bersama metadata
- * dan berkas kontennya.
+ * Fase 5c — kebijakan penempatan (satu sumber:
+ * {@see ParkedTargetPolicy}): dashboard adalah control plane. Registrasi dan
+ * setiap aksi tulis domain parkir berjalan di server `kind=agent`; entri lama
+ * ber-`server_id='local'` tetap **tampil** tetapi only-read (ubah mode/konten,
+ * tulis/hapus vhost, SSL ditolak) dan **masih boleh dihapus record-nya**.
  *
- * Fase 1 hanya server lokal (`server_id='local'`); entri server lain ditolak
- * fail-fast tanpa efek samping.
+ * Mengapa rollback wajib: vhost yang tertinggal di agent untuk entri yang gagal
+ * dibuat meninggalkan config basi (dan `nginx -t` seluruh host bergantung pada
+ * config itu); metadata tanpa vhost membuat UI berbohong. Karena itu kegagalan
+ * apa pun setelah entri disimpan dibatalkan bersama berkas konten & vhost.
+ *
+ * Konten HTML disimpan di control plane (`deploy.parked_root`) sebagai salinan
+ * sumber untuk form edit, lalu **dikirim** ke agent bersama job — agent menulis
+ * salinannya sendiri di host itu (path dari konfigurasi agent, bukan dari
+ * payload).
  *
  * API (`create`/`update`/`delete`) **tidak pernah melempar** — selalu
  * mengembalikan array dengan kunci `ok`, `error`, `reloaded`, `rolled_back`
@@ -32,56 +37,52 @@ use Throwable;
  * penyebab + tindakan perbaikan. Bila rollback gagal, `error` memuat
  * `PERINGATAN: rollback gagal: …`.
  *
- * instance & tanpa state lintas-request — semua dependensi disuntikkan
- * (`ParkedDomainStore`, `AppStore`, `NginxReloader`, `NginxConfigGenerator`,
- * `ParkedDomainContent`, `SslIssuer` opsional) sehingga aman untuk worker
- * Webman persistent dan dapat diganti fake di tes.
+ * Instance tanpa state lintas-request: semua dependensi disuntikkan
+ * (`ParkedDomainStore`, `AppStore`, `ParkedDomainContent`, `ParkedVhostOps`,
+ * `ServerResolver` opsional) sehingga aman untuk worker Webman persistent dan
+ * dapat diganti fake di tes.
  */
 final class ParkedDomainManager
 {
     private const MODE_HTML = 'html';
     private const MODE_REDIRECT = 'redirect';
-    private const LOCAL_SERVER = 'local';
-
-    /** Pesan baku fase 1 (dipakai create/update/delete). */
-    public const LOCAL_ONLY_MESSAGE = 'Fase 1 hanya mendukung server lokal.';
-
-    private readonly ParkedNginxConfig $config;
 
     /**
-     * @param SslIssuer|null $issuer pemanggil `revoke()` best-effort saat domain
-     *        berganti/dihapus. `null` = tanpa revoke (tes lama & pemanggil yang
-     *        tidak mengelola sertifikat); runtime mengirim `new SslIssuer()`
-     *        (`DomainController::manager()`).
+     * @param ParkedVhostOps|null $host transport aksi tulis ke server agent
+     *                                  (null ⇒ {@see AgentParkedOps})
+     * @param ServerResolver|null $servers registry server (seam uji)
      */
     public function __construct(
         private readonly ParkedDomainStore $store,
         private readonly AppStore $apps,
-        private readonly NginxReloader $reloader,
-        private readonly NginxConfigGenerator $nginxWriter,
         private readonly ParkedDomainContent $content,
-        private readonly ?SslIssuer $issuer = null,
+        private readonly ?ParkedVhostOps $host = null,
+        private readonly ?ServerResolver $servers = null,
     ) {
-        $this->config = new ParkedNginxConfig($nginxWriter);
     }
 
     /**
      * Buat 1–2 entri parkir (opsi `add_www` membuat entri kedua dengan isi
-     * identik tetapi id/direktori sendiri).
+     * identik tetapi id/direktori sendiri) di server agent terpilih.
      *
-     * Urutan: validasi & keunikan → prasyarat direktori (mode html) →
-     * simpan entri → tulis konten → tulis config tiap entri → reload SEKALI.
-     * Gagal di tahap mana pun setelah entri disimpan ⇒ rollback (hapus config
-     * yang sempat ditulis, hapus direktori konten, hapus entri).
+     * Urutan: validasi target agent (**tanpa server_id kosong/local**) →
+     * validasi & keunikan → prasyarat direktori (mode html) → simpan entri →
+     * tulis salinan konten → tulis vhost (+konten) di server agent. Gagal di
+     * tahap mana pun setelah entri disimpan ⇒ rollback (hapus vhost yang sempat
+     * ditulis, hapus berkas konten, hapus entri).
      *
      * @param array<string,mixed> $input
      * @return array{ok:bool,error:string,created:array<int,array<string,mixed>>,reloaded:bool,rolled_back:bool}
      */
     public function create(array $input, string $actorId = ''): array
     {
-        $serverId = trim(is_scalar($input['server_id'] ?? null) ? (string) $input['server_id'] : self::LOCAL_SERVER);
-        if ($serverId !== '' && $serverId !== self::LOCAL_SERVER) {
-            return $this->createFailure(self::LOCAL_ONLY_MESSAGE);
+        $serverId = trim(is_scalar($input['server_id'] ?? null) ? (string) $input['server_id'] : '');
+        try {
+            // Gerbang kebijakan SEBELUM efek samping apa pun: target wajib
+            // server agent yang dikenal (server_id kosong/local ditolak).
+            $this->assertCreateTarget($serverId);
+        } catch (Throwable $e) {
+            return $this->createFailure($e->getMessage());
         }
 
         try {
@@ -116,13 +117,12 @@ final class ParkedDomainManager
             return $this->createFailure($e->getMessage());
         }
 
-        $webroot = $this->webroot();
         /** @var array<int,array<string,mixed>> $created */
         $created = [];
         /** @var array<int,string> $contentIds */
         $contentIds = [];
-        /** @var array<int,string> $configIds */
-        $configIds = [];
+        /** @var array<int,array<string,mixed>> $hostEntries */
+        $hostEntries = [];
         $stage = 'menyimpan entri domain parkir';
 
         try {
@@ -132,7 +132,7 @@ final class ParkedDomainManager
                     'mode' => $payload['mode'],
                     'redirect_to' => $payload['redirect_to'],
                     'redirect_code' => $payload['redirect_code'],
-                    'server_id' => self::LOCAL_SERVER,
+                    'server_id' => $serverId,
                     'created_by' => trim($actorId),
                     // State SSL selalu ada sejak entri dibuat: satu bentuk data
                     // untuk UI/worker, tanpa perlu menebak kunci yang hilang.
@@ -153,31 +153,13 @@ final class ParkedDomainManager
                 }
             }
 
-            $stage = 'menulis config Nginx';
+            $stage = 'menulis vhost di server agent';
             foreach ($created as $entry) {
-                $id = (string) ($entry['id'] ?? '');
-                $configIds[] = $id;
-                $this->config->write($entry, $this->content->dirFor($id), $webroot, $this->letsencryptPath());
-            }
-
-            $stage = 'reload Nginx';
-            $reload = $this->runReload();
-            if (!$reload['ok']) {
-                $rollback = $this->rollbackCreate($created, $configIds, $contentIds);
-
-                return [
-                    'ok' => false,
-                    'error' => $this->withRollbackWarning(
-                        'Config Nginx ditolak: ' . $reload['error'] . ' — domain parkir tidak dibuat.',
-                        $rollback
-                    ),
-                    'created' => [],
-                    'reloaded' => false,
-                    'rolled_back' => $rollback['rolled_back'],
-                ];
+                $hostEntries[] = $entry;
+                $this->host()->write($entry, $payload['mode'] === self::MODE_HTML ? (string) $payload['html'] : null);
             }
         } catch (Throwable $e) {
-            $rollback = $this->rollbackCreate($created, $configIds, $contentIds);
+            $rollback = $this->rollbackCreate($created, $hostEntries, $contentIds);
 
             return [
                 'ok' => false,
@@ -201,19 +183,24 @@ final class ParkedDomainManager
     }
 
     /**
-     * Ubah satu entri (domain/mode/isi). `add_www` **diabaikan** di sini —
-     * menambah/menghapus varian www dilakukan lewat create/delete terpisah
-     * agar semantik "entri kedua" tidak berubah diam-diam.
+     * Ubah satu entri (domain/mode/isi) — dijalankan di server agent pemiliknya.
+     *
+     * `add_www` **diabaikan** di sini: menambah/menghapus varian www dilakukan
+     * lewat create/delete terpisah agar semantik "entri kedua" tidak berubah
+     * diam-diam.
      *
      * Urutan: snapshot entri + konten lama → persist → tulis konten baru
-     * (mode html) → tulis config → reload. Gagal ⇒ pulihkan entri, pulihkan
-     * konten lama (atau buang konten baru), tulis ulang config lama, JANGAN
-     * reload. Bila mode berubah html → redirect, konten lama dihapus hanya
-     * SETELAH reload sukses.
+     * (mode html) → tulis vhost di agent. Gagal ⇒ pulihkan entri, pulihkan
+     * konten lama (atau buang konten baru), tulis ulang vhost lama di agent
+     * (best-effort). Bila mode berubah html → redirect, salinan konten lama
+     * dihapus hanya SETELAH sukses (berkas di agent menjadi tak terpakai dan
+     * dibersihkan saat entri dihapus).
      *
      * Rename domain (dibandingkan case-insensitive) me-reset state `ssl_*`
-     * karena sertifikat terikat domain lama, lalu me-revoke sertifikat lama
-     * best-effort setelah sukses (butuh `$issuer`); kegagalan revoke hanya
+     * karena sertifikat terikat domain lama, lalu mencabut sertifikat lama
+     * **di agent** best-effort setelah vhost domain **baru** ditulis; revoke
+     * hanya menyentuh sertifikat (vhost tidak ditulis ulang), sehingga
+     * `server_name` di agent tetap domain baru. Kegagalan revoke hanya
      * menambah `PERINGATAN` di `error` dengan `ok=true`. Rollback memulihkan
      * seluruh snapshot termasuk field `ssl_*`.
      *
@@ -232,8 +219,12 @@ final class ParkedDomainManager
                 'Entri domain parkir tidak ditemukan: ' . $id . '. Muat ulang halaman lalu coba lagi.'
             );
         }
-        if ($this->isNonLocal($entry, $input)) {
-            return $this->updateFailure(self::LOCAL_ONLY_MESSAGE);
+
+        // Gerbang kebijakan: entri legacy server lokal tidak boleh diubah.
+        try {
+            ParkedTargetPolicy::assertWritable($entry, 'parked_nginx_write');
+        } catch (Throwable $e) {
+            return $this->updateFailure($e->getMessage());
         }
 
         try {
@@ -289,22 +280,8 @@ final class ParkedDomainManager
                 $contentWritten = true;
             }
 
-            $stage = 'menulis config Nginx';
-            $this->config->write($updated, $this->content->dirFor($id), $this->webroot(), $this->letsencryptPath());
-
-            $stage = 'reload Nginx';
-            $reload = $this->runReload();
-            if (!$reload['ok']) {
-                return $this->rollbackUpdate(
-                    $id,
-                    $entry,
-                    $oldMode,
-                    $oldHtml,
-                    $payload['mode'],
-                    $contentWritten,
-                    'Config Nginx ditolak: ' . $reload['error'] . ' — perubahan dibatalkan.'
-                );
-            }
+            $stage = 'menulis vhost di server agent';
+            $this->host()->write($updated, $payload['mode'] === self::MODE_HTML ? (string) $payload['html'] : null);
         } catch (Throwable $e) {
             return $this->rollbackUpdate(
                 $id,
@@ -322,7 +299,8 @@ final class ParkedDomainManager
             try {
                 $this->content->remove($id);
             } catch (Throwable $e) {
-                $notes[] = 'Catatan: perubahan tersimpan, tetapi konten HTML lama gagal dihapus: ' . $e->getMessage();
+                $notes[] = 'Catatan: perubahan tersimpan, tetapi salinan konten HTML lama gagal dihapus: '
+                    . $e->getMessage();
             }
         }
 
@@ -346,10 +324,18 @@ final class ParkedDomainManager
     }
 
     /**
-     * Hapus satu entri: hapus metadata → hapus config → reload. Gagal ⇒
-     * pulihkan entri + tulis ulang config lama (tanpa reload). Sukses ⇒ hapus
-     * direktori konten best-effort (kegagalannya hanya catatan di `error`,
-     * tidak membatalkan).
+     * Hapus satu entri.
+     *
+     * Dua jalur (kebijakan fase 5c):
+     *  - entri **agent**: hapus vhost + konten **di server agent** lebih dulu
+     *    (fail ⇒ record tidak dihapus sehingga state tetap konsisten), baru
+     *    hapus record + salinan konten lokal, lalu revoke sertifikat
+     *    best-effort — revoke hanya menyentuh sertifikat, jadi vhost yang sudah
+     *    dihapus **tidak** dihidupkan kembali;
+     *  - entri **legacy `local`**: hanya record-nya yang dihapus (hapus record
+     *    tetap boleh) — vhost di host dashboard dibiarkan apa adanya karena
+     *    dashboard tidak lagi menulis Nginx; hasil `error` memuat catatan
+     *    eksplisit agar operator tahu.
      *
      * @return array{ok:bool,error:string,reloaded:bool,rolled_back:bool}
      */
@@ -365,58 +351,60 @@ final class ParkedDomainManager
                 'Entri domain parkir tidak ditemukan: ' . $id . '. Mungkin sudah dihapus — muat ulang halaman.'
             );
         }
-        if ($this->isNonLocal($entry, [])) {
-            return $this->deleteFailure(self::LOCAL_ONLY_MESSAGE);
-        }
 
-        $webroot = $this->webroot();
+        $legacy = ParkedTargetPolicy::isLegacyLocal($entry);
+
+        if (!$legacy) {
+            try {
+                // Vhost di agent harus hilang lebih dulu: bila gagal, record
+                // dipertahankan supaya UI tetap menampilkan entri yang masih
+                // dilayani Nginx.
+                $this->host()->remove($entry);
+            } catch (Throwable $e) {
+                return $this->deleteFailure(
+                    'Gagal menghapus vhost domain parkir di server agent: ' . $e->getMessage()
+                    . ' — entri belum dihapus (perbaiki penyebabnya lalu ulangi).'
+                );
+            }
+        }
 
         try {
             $this->store->delete($id);
-            $this->config->remove($id);
-            $reload = $this->runReload();
-            if (!$reload['ok']) {
-                throw new RuntimeException('Config Nginx ditolak: ' . $reload['error']);
-            }
         } catch (Throwable $e) {
-            $warnings = [];
-
-            try {
-                $this->store->create($entry);
-            } catch (Throwable $restoreError) {
-                $warnings[] = 'PERINGATAN: rollback gagal: ' . $restoreError->getMessage();
+            if (!$legacy) {
+                // Kembalikan vhost yang sudah dihapus supaya entri yang tetap
+                // ada di store tidak kehilangan vhost-nya.
+                try {
+                    $this->host()->write($entry, $this->htmlSnapshot($id, $entry));
+                } catch (Throwable $restoreError) {
+                    return $this->deleteFailure(
+                        'Gagal menghapus entri domain parkir: ' . $e->getMessage()
+                        . ' — PERINGATAN: vhost di server agent gagal ditulis ulang: '
+                        . $restoreError->getMessage()
+                    );
+                }
             }
 
-            try {
-                // Selalu tulis ulang config lama: config mungkin sudah dihapus
-                // sebelum reload ditolak.
-                $this->config->write($entry, $this->content->dirFor($id), $webroot, $this->letsencryptPath());
-            } catch (Throwable $writeError) {
-                $warnings[] = 'config lama gagal ditulis ulang: ' . $writeError->getMessage()
-                    . ' (periksa/terapkan ulang secara manual)';
-            }
-
-            return [
-                'ok' => false,
-                'error' => $this->withWarnings(
-                    'Gagal menghapus domain parkir: ' . $e->getMessage() . ' — entri dipulihkan.',
-                    $warnings
-                ),
-                'reloaded' => false,
-                'rolled_back' => !$this->hasRollbackFailure($warnings),
-            ];
+            return $this->deleteFailure('Gagal menghapus entri domain parkir: ' . $e->getMessage());
         }
 
         $notes = [];
         try {
             $this->content->remove($id);
         } catch (Throwable $e) {
-            $notes[] = 'Catatan: entri & config terhapus, tetapi konten HTML gagal dibersihkan: ' . $e->getMessage();
+            $notes[] = 'Catatan: entri terhapus, tetapi salinan konten HTML lokal gagal dibersihkan: '
+                . $e->getMessage();
         }
 
-        // Revoke best-effort SETELAH penghapusan sukses (termasuk reload):
-        // kegagalan revoke tidak boleh mengembalikan entri/config yang sudah
-        // bersih — cukup peringatan di `error` dengan `ok=true`.
+        if ($legacy) {
+            $notes[] = 'Catatan: vhost Nginx entri legacy ini TIDAK dihapus (dashboard tidak lagi menulis Nginx '
+                . 'di host ini) — hapus manual dari host bila domain sudah tidak dipakai.';
+        }
+
+        // Revoke best-effort SETELAH penghapusan sukses: kegagalan revoke tidak
+        // boleh mengembalikan record yang sudah bersih. Entri legacy dilewati
+        // oleh `revokeCertificate()` dengan catatan (aksi SSL di host dashboard
+        // dilarang kebijakan).
         $warning = $this->revokeCertificate($entry);
         if ($warning !== '') {
             $notes[] = $warning;
@@ -428,6 +416,34 @@ final class ParkedDomainManager
             'reloaded' => true,
             'rolled_back' => false,
         ];
+    }
+
+    // ==================================================================
+    // Target & kebijakan
+    // ==================================================================
+
+    /**
+     * Validasi target registrasi: `server_id` wajib menunjuk server
+     * `kind=agent` yang terdaftar.
+     *
+     * @throws RuntimeException server kosong/tidak dikenal/non-agent
+     */
+    private function assertCreateTarget(string $serverId): void
+    {
+        if (trim($serverId) === '') {
+            ParkedTargetPolicy::assertCreatableTarget(null, 'menambah domain parkir');
+        }
+
+        $server = ($this->servers ?? new ServerResolver())->resolve($serverId);
+        ParkedTargetPolicy::assertCreatableTarget($server, 'menambah domain parkir');
+    }
+
+    /**
+     * Transport aksi tulis (default: job ke server agent).
+     */
+    private function host(): ParkedVhostOps
+    {
+        return $this->host ?? new AgentParkedOps($this->servers);
     }
 
     // ==================================================================
@@ -503,23 +519,23 @@ final class ParkedDomainManager
     // ==================================================================
 
     /**
-     * Batalkan efek create: config → konten → entri (urutan terbalik dari
+     * Batalkan efek create: vhost agent → konten → entri (urutan terbalik dari
      * penulisan). Semua langkah best-effort; kegagalan dikumpulkan.
      *
      * @param array<int,array<string,mixed>> $created
-     * @param array<int,string>              $configIds
+     * @param array<int,array<string,mixed>> $hostEntries entri yang vhost-nya mungkin sudah ditulis
      * @param array<int,string>              $contentIds
      * @return array{rolled_back:bool,error:string}
      */
-    private function rollbackCreate(array $created, array $configIds, array $contentIds): array
+    private function rollbackCreate(array $created, array $hostEntries, array $contentIds): array
     {
         $errors = [];
 
-        foreach (array_reverse($configIds) as $id) {
+        foreach (array_reverse($hostEntries) as $entry) {
             try {
-                $this->config->remove($id);
+                $this->host()->remove($entry);
             } catch (Throwable $e) {
-                $errors[] = 'hapus config ' . $id . ': ' . $e->getMessage();
+                $errors[] = 'hapus vhost ' . ParkedTargetPolicy::label($entry) . ' di server agent: ' . $e->getMessage();
             }
         }
 
@@ -552,7 +568,7 @@ final class ParkedDomainManager
 
     /**
      * Pulihkan state setelah update gagal: entri lama → konten lama (atau buang
-     * konten baru) → config lama. Reload TIDAK dipanggil.
+     * konten baru) → vhost lama di agent (best-effort).
      *
      * @param array<string,mixed> $old
      * @return array{ok:bool,error:string,domain:?array<string,mixed>,reloaded:bool,rolled_back:bool}
@@ -596,9 +612,9 @@ final class ParkedDomainManager
         }
 
         try {
-            $this->config->write($old, $this->content->dirFor($id), $this->webroot(), $this->letsencryptPath());
+            $this->host()->write($old, $oldMode === self::MODE_HTML ? $oldHtml : null);
         } catch (Throwable $e) {
-            $warnings[] = 'config lama gagal ditulis ulang: ' . $e->getMessage()
+            $warnings[] = 'vhost lama gagal ditulis ulang di server agent: ' . $e->getMessage()
                 . ' (periksa/terapkan ulang secara manual)';
         }
 
@@ -616,117 +632,57 @@ final class ParkedDomainManager
     // ==================================================================
 
     /**
-     * Jalankan `reload()` (berisi `nginx -t` + reload) tanpa exception bocor.
-     *
-     * @return array{ok:bool,error:string}
-     */
-    private function runReload(): array
-    {
-        try {
-            $result = $this->reloader->reload();
-        } catch (Throwable $e) {
-            return ['ok' => false, 'error' => $e->getMessage()];
-        }
-
-        if (($result['ok'] ?? false) === true) {
-            return ['ok' => true, 'error' => ''];
-        }
-
-        $error = trim((string) ($result['error'] ?? ''));
-
-        return ['ok' => false, 'error' => $error !== '' ? $error : 'nginx menolak config baru'];
-    }
-
-    /**
-     * Webroot HTTP-01 — sama dengan yang dipakai config app. Tidak pernah
-     * melempar (manager tidak boleh membocorkan exception), termasuk saat
-     * helper runtime (`config()`/`base_path()`) belum tersedia.
-     */
-    private function webroot(): string
-    {
-        try {
-            $value = config('deploy.ssl_webroot', base_path() . '/webroot');
-            if (is_string($value) && trim($value) !== '') {
-                return $value;
-            }
-        } catch (Throwable) {
-            // jatuh ke fallback di bawah
-        }
-
-        $base = defined('BASE_PATH') ? (string) BASE_PATH : dirname(__DIR__, 3);
-
-        return $base . '/webroot';
-    }
-
-    /**
-     * Direktori Let's Encrypt untuk config SSL domain parkir. Tidak pernah
-     * melempar (manager tidak boleh membocorkan exception), termasuk saat
-     * helper runtime (`config()`) belum tersedia.
-     */
-    private function letsencryptPath(): string
-    {
-        try {
-            $value = config('deploy.letsencrypt_path', '/etc/letsencrypt');
-            if (is_string($value) && trim($value) !== '') {
-                return $value;
-            }
-        } catch (Throwable) {
-            // jatuh ke fallback di bawah
-        }
-
-        return '/etc/letsencrypt';
-    }
-
-    /**
-     * Entri milik server non-lokal (fase 1 ditolak) — dicek dari metadata
-     * tersimpan maupun input yang mencoba memindahkannya.
+     * Salinan konten HTML di control plane untuk satu entri (mode html);
+     * `null` bila tidak ada.
      *
      * @param array<string,mixed> $entry
-     * @param array<string,mixed> $input
      */
-    private function isNonLocal(array $entry, array $input): bool
+    private function htmlSnapshot(string $id, array $entry): ?string
     {
-        $stored = trim(is_scalar($entry['server_id'] ?? null) ? (string) $entry['server_id'] : '');
-        if ($stored !== '' && $stored !== self::LOCAL_SERVER) {
-            return true;
+        $mode = strtolower(trim(is_scalar($entry['mode'] ?? null) ? (string) $entry['mode'] : ''));
+        if ($mode !== self::MODE_HTML) {
+            return null;
         }
 
-        $requested = trim(is_scalar($input['server_id'] ?? null) ? (string) $input['server_id'] : '');
-
-        return $requested !== '' && $requested !== self::LOCAL_SERVER;
+        try {
+            return $this->content->read($id);
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**
-     * Revoke sertifikat domain dari snapshot entri — **best-effort**: tidak
-     * pernah melempar. Dipanggil setelah operasi sukses (rename/delete) dan
-     * hanya bila issuer disuntikkan.
+     * Revoke sertifikat domain dari snapshot entri **di server agent** —
+     * best-effort: tidak pernah melempar. Hanya dijalankan bila entri berstatus
+     * `active` (tanpa `active` tidak ada sertifikat yang dikelola dashboard).
      *
-     * Revoke dijalankan saat entri berstatus `active` **atau** sertifikat
-     * domain masih ada di disk (status bisa saja belum tersinkron, mis. entri
-     * lama sebelum state SSL ditambahkan).
+     * Revoke adalah operasi **sertifikat** saja: implementasi host tidak boleh
+     * menulis/menghapus vhost, jadi urutan pemanggil tetap sah — `delete()`
+     * sudah menghapus vhost sebelum revoke, dan rename sudah menulis vhost
+     * dengan domain baru.
+     *
+     * Entri legacy `local` dilewati: aksi tulis/SSL di host dashboard dilarang
+     * kebijakan (sertifikat lama dibiarkan sampai operator membersihkannya).
      *
      * @param array<string,mixed> $entry snapshot entri (domain lama untuk rename)
      * @return string peringatan berawalan `PERINGATAN:`, atau '' bila sukses/tidak perlu
      */
     private function revokeCertificate(array $entry): string
     {
-        if ($this->issuer === null) {
+        $status = strtolower(trim(is_scalar($entry['ssl_status'] ?? null) ? (string) $entry['ssl_status'] : ''));
+        if ($status !== 'active') {
             return '';
         }
 
-        $domain = strtolower(trim(is_scalar($entry['domain'] ?? null) ? (string) $entry['domain'] : ''));
-        if ($domain === '') {
-            return '';
+        if (ParkedTargetPolicy::isLegacyLocal($entry)) {
+            return 'Catatan: sertifikat entri legacy tidak dicabut (aksi SSL di host dashboard dilarang kebijakan).';
         }
 
         try {
-            $status = strtolower(trim(is_scalar($entry['ssl_status'] ?? null) ? (string) $entry['ssl_status'] : ''));
-            if ($status !== 'active' && !$this->issuer->certExists($domain)) {
-                return '';
-            }
-            $this->issuer->revoke($domain);
+            $this->host()->revokeSsl($entry);
         } catch (Throwable $e) {
-            return 'PERINGATAN: revoke sertifikat lama ' . $domain . ' gagal: ' . $e->getMessage();
+            return 'PERINGATAN: revoke sertifikat lama ' . ParkedTargetPolicy::label($entry)
+                . ' gagal: ' . $e->getMessage();
         }
 
         return '';
@@ -752,20 +708,6 @@ final class ParkedDomainManager
     private function withWarnings(string $error, array $warnings): string
     {
         return $warnings === [] ? $error : $error . ' — ' . implode('; ', $warnings);
-    }
-
-    /**
-     * @param array<int,string> $warnings
-     */
-    private function hasRollbackFailure(array $warnings): bool
-    {
-        foreach ($warnings as $warning) {
-            if (str_contains($warning, 'PERINGATAN: rollback gagal')) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**

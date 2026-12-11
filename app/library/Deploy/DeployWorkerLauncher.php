@@ -111,6 +111,14 @@ final class DeployWorkerLauncher
      *  - `migration_pull` — worker **di server tujuan** memulihkan snapshot yang
      *    sama ke volume/berkas yang **sudah dibuat deploy target**. Tidak membuat
      *    volume, tidak men-start container, tidak menulis compose.
+     *
+     * Fase 5c (domain parkir di server agent): `parked_nginx_write|parked_nginx_remove|
+     * parked_ssl_issue|parked_ssl_revoke` — worker **di server agent** menulis /
+     * menghapus vhost `_parked_{id}.conf` (+ berkas konten HTML) dan/atau
+     * menerbitkan/mencabut sertifikat Let's Encrypt server itu, lalu reload Nginx
+     * di sana. Dashboard tidak lagi menulis Nginx/certbot host-nya sendiri untuk
+     * domain parkir; kontrol penempatan ada di
+     * {@see \app\library\Domain\ParkedTargetPolicy} (bukan di kelas ini).
      */
     public const MODES = [
         'deploy',
@@ -138,6 +146,10 @@ final class DeployWorkerLauncher
         'self_update',
         'migration_push',
         'migration_pull',
+        'parked_nginx_write',
+        'parked_nginx_remove',
+        'parked_ssl_issue',
+        'parked_ssl_revoke',
     ];
 
     /**
@@ -151,7 +163,12 @@ final class DeployWorkerLauncher
      *    supaya bentuk argv/rekaman job seragam);
      *  - `restore_archived`: target = **nama volume arsip** (tanpa app; payload
      *    membawa `snapshot` + `target_name`). Volume arsip memang sudah tidak
-     *    punya app, jadi op ini tidak boleh menuntut proyeksi app.
+     *    punya app, jadi op ini tidak boleh menuntut proyeksi app;
+     *  - `parked_*` (fase 5c — domain parkir di server agent): target = **id
+     *    entri domain parkir** (`pd_` + 12 heksadesimal). Bentuk payload
+     *    (domain/mode/redirect/HTML) divalidasi satu pintu di
+     *    {@see \app\library\Domain\ParkedJobPayload}; lihat juga
+     *    {@see self::PARKED_OPS}.
      *
      * Karena semuanya tetap mode `cli/deploy.php` yang nyata, daftar ini bagian
      * dari {@see self::MODES} ⇒ otomatis ikut `AgentJobController::OPS` dan
@@ -159,7 +176,36 @@ final class DeployWorkerLauncher
      *
      * @var array<int,string>
      */
-    public const SERVER_OPS = ['template_pull', 'self_update', 'restore_archived'];
+    public const SERVER_OPS = [
+        'template_pull',
+        'self_update',
+        'restore_archived',
+        'parked_nginx_write',
+        'parked_nginx_remove',
+        'parked_ssl_issue',
+        'parked_ssl_revoke',
+    ];
+
+    /**
+     * Op **domain parkir** (fase 5c) — subset {@see self::SERVER_OPS} yang
+     * menjalankan tulis/hapus vhost & penerbitan/pencabutan sertifikat domain
+     * parkir **di server agent** (dashboard = control plane: `Nginx`/`certbot`
+     * host dashboard tidak pernah disentuh lagi).
+     *
+     * Target tiap op = id entri (`pd_` + 12 hex) sehingga agent menurunkan nama
+     * berkas `_parked_{id}.conf` dari id itu sendiri (tidak ada path dari
+     * pemanggil ⇒ tidak ada path traversal). Daftar ini juga dipakai
+     * {@see \app\library\Domain\ParkedTargetPolicy} sebagai aksi tulis yang
+     * wajib berjalan di agent (jangan menyalin daftarnya di tempat lain).
+     *
+     * @var array<int,string>
+     */
+    public const PARKED_OPS = [
+        'parked_nginx_write',
+        'parked_nginx_remove',
+        'parked_ssl_issue',
+        'parked_ssl_revoke',
+    ];
 
     /** Op tingkat server untuk **self-update agen** (nama op job di agent). */
     public const AGENT_UPDATE_OP = 'self_update';

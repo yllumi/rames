@@ -11,9 +11,15 @@ declare(strict_types=1);
  * tidak terblokir certbot. Worker hanya merakit dependensi + pelaporan progres:
  * seluruh alur penerbitan ada di {@see \app\library\SSL\ParkedSslIssuer}.
  *
+ * Fase 5c: penerbitan dijalankan **di server agent** pemilik entri sebagai job
+ * `parked_ssl_issue` ({@see AgentParkedOps}); worker ini tidak pernah
+ * menjalankan certbot atau menulis Nginx di host dashboard. Entri legacy
+ * `server_id='local'` digagalkan dengan pesan kebijakan (status `failed`),
+ * bukan dilewati diam-diam.
+ *
  * Status yang ditulis ke store (sumber kebenaran UI):
  *   - selama berjalan: `ssl_status='pending'`, `ssl_stage`, `ssl_message`;
- *   - sukses: `active` + `ssl_expires_at` (oleh `ParkedSslIssuer`);
+ *   - sukses: `active` + `ssl_expires_at` dari hasil job agent (oleh `ParkedSslIssuer`);
  *   - gagal: `failed` + `ssl_error` (oleh `ParkedSslIssuer`).
  * Logger TIDAK dipanggil setelah status final — logger selalu mengeset
  * `pending` dan akan menimpa `active` (pola sama dengan `cli/ssl.php`).
@@ -22,12 +28,9 @@ declare(strict_types=1);
  * env/secret).
  */
 
+use app\library\Deploy\AgentParkedOps;
 use app\library\Domain\ParkedDomainContent;
-use app\library\Nginx\NginxConfigGenerator;
-use app\library\Nginx\NginxReloader;
-use app\library\Nginx\ParkedNginxConfig;
 use app\library\SSL\ParkedSslIssuer;
-use app\library\SSL\SslIssuer;
 use app\library\Storage\ParkedDomainStore;
 
 if (PHP_SAPI !== 'cli') {
@@ -54,15 +57,12 @@ $logFile = $logDir . '/parked-' . ($safeId === null || $safeId === '' ? 'invalid
 
 /** @var ParkedDomainStore $store */
 $store = new ParkedDomainStore();
-$webroot = (string) config('deploy.ssl_webroot', base_path() . '/webroot');
-$letsencryptPath = (string) config('deploy.letsencrypt_path', '/etc/letsencrypt');
+// Path webroot/Let's Encrypt milik **server agent** (dipakai di sana), bukan
+// milik control plane: di sini hanya dibaca akar konten HTML sebagai salinan
+// yang dikirim bersama job agar berkas di agent ikut tersinkron.
 $parkedRoot = (string) config('deploy.parked_root', base_path() . '/database/parked');
 
 $content = new ParkedDomainContent($parkedRoot);
-$nginx = new ParkedNginxConfig(new NginxConfigGenerator(
-    (string) config('deploy.nginx_conf_path', '/etc/nginx/sites-available'),
-    (string) config('deploy.nginx_enabled_path', '/etc/nginx/sites-enabled')
-));
 
 /** @var callable(string,string):void $logger */
 $logger = function (string $stage, string $message) use ($store, $parkedId, $logFile): void {
@@ -89,15 +89,9 @@ $logger = function (string $stage, string $message) use ($store, $parkedId, $log
 };
 
 try {
-    $service = new ParkedSslIssuer(
-        $store,
-        $content,
-        $nginx,
-        new NginxReloader(),
-        new SslIssuer(),
-        $webroot,
-        $letsencryptPath
-    );
+    // Penerbitan berjalan di **server agent** pemilik entri (job
+    // `parked_ssl_issue`): control plane hanya mengorkestrasi & mencatat status.
+    $service = new ParkedSslIssuer($store, new AgentParkedOps(), $content);
 
     $result = $service->issue($parkedId, $logger);
 

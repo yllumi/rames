@@ -10,7 +10,9 @@
  *                   app_name, source, role(serve|redirect|parkir), is_custom,
  *                   mode, ssl_status, ssl_message, ssl_expires_at, ssl_error,
  *                   ssl_error_summary (ringkasan pendek untuk kolom Aksi),
- *                   can_ssl, form_url, ajax_url (tanpa objek app);
+ *                   can_ssl, form_url, ajax_url (tanpa objek app); baris
+ *                   parkir juga membawa `server_id`, `server_label`, dan
+ *                   `can_write` (false = entri legacy read-only);
  *   $domains      — entri parkir untuk tab CRUD (`[]` untuk non-admin);
  *   $isAdmin      — bool;
  *   $tab          — `all`|`parking` (non-admin selalu `all`);
@@ -20,7 +22,10 @@
  *   $errors       — array pesan galat siap tampil;
  *   $sslSupported — bool (ada domain publik ⇒ Let's Encrypt bisa dipakai);
  *   $filter       — kata kunci filter efektif (trim + lowercase, boleh kosong);
- *   $filterActive — bool (filter `?domain=` sedang aktif).
+ *   $filterActive — bool (filter `?domain=` sedang aktif);
+ *   $servers      — daftar server **agent** untuk target domain parkir
+ *                   (proyeksi aman: id/nama/domain/status/capabilities);
+ *   $hasAgent     — bool (ada server agent ⇒ registrasi domain parkir mungkin).
  *
  * View hanya merender. Menyembunyikan tab/aksi bukan pengamanan: controller
  * tetap menyaring baris app (`AppAccess::visible()`), membuang baris parkir
@@ -76,6 +81,20 @@ $maxHtmlLabel = $maxHtmlBytes === 1048576
 $filter = is_scalar($filter ?? null) ? trim((string) $filter) : '';
 $filterActive = isset($filterActive) ? (bool) $filterActive : $filter !== '';
 $filterSuffix = $filter !== '' ? '&' . rawurlencode('domain') . '=' . rawurlencode($filter) : '';
+
+// Server **agent** (target domain parkir, fase 5c). Peta id → nama untuk kolom
+// "Target"; server lokal tidak pernah menjadi target (entri `local` = legacy).
+$servers = is_array($servers ?? null) ? array_values(array_filter($servers, 'is_array')) : [];
+$hasAgent = isset($hasAgent) ? (bool) $hasAgent : $servers !== [];
+$serverLabels = [];
+foreach ($servers as $__serverOption) {
+    $__serverId = $__text($__serverOption['id'] ?? '');
+    if ($__serverId === '') {
+        continue;
+    }
+    $__serverName = $__text($__serverOption['name'] ?? '');
+    $serverLabels[$__serverId] = $__serverName !== '' ? $__serverName : $__serverId;
+}
 
 // Tab aktif: non-admin tidak pernah mendapat tab parkir (payload pun kosong).
 $tab = is_scalar($tab ?? null) ? (string) $tab : 'all';
@@ -280,6 +299,8 @@ $breadcrumbs = [
                 }
                 $__expires = trim($__text($__row['ssl_expires_at'] ?? ''));
                 $__canSsl = !empty($__row['can_ssl']);
+                // Alasan aksi tulis nonaktif (mis. entri parkir legacy `local`).
+                $__policyNote = trim($__text($__row['policy_note'] ?? ''));
                 $__formUrl = $__text($__row['form_url'] ?? '');
                 $__ajaxUrl = $__text($__row['ajax_url'] ?? '');
                 $__noteState = $__st === 'pending' || $__st === 'active';
@@ -288,7 +309,7 @@ $breadcrumbs = [
                 $__formVisible = $__canSsl && $sslSupported && !$__noteState
                     && $__formUrl !== '' && $__ajaxUrl !== '';
                 $__dashVisible = $__canSsl && !$sslSupported && !$__noteState;
-                $__noHakVisible = !$__canSsl && !$__noteState;
+                $__noHakVisible = !$__canSsl && !$__noteState && $__policyNote === '';
                 $__errorVisible = $__canSsl && $sslSupported && $__st === 'failed' && $__error !== '';
               ?>
               <tr data-ssl-row
@@ -320,6 +341,9 @@ $breadcrumbs = [
                 </td>
                 <td class="text-end text-nowrap">
                   <?php /* Catatan & penanda non-form — default tersembunyi, JS yang menampilkan. */ ?>
+                  <?php if ($__policyNote !== ''): ?>
+                    <span class="text-muted small d-block mb-1" data-policy-note><?= e($__policyNote) ?></span>
+                  <?php endif; ?>
                   <span class="text-muted small<?= $__noHakVisible ? '' : ' d-none' ?>" data-ssl-nohak="ability">tanpa hak</span>
                   <span class="text-muted small<?= $__dashVisible ? '' : ' d-none' ?>" data-ssl-nohak="unsupported">&mdash;</span>
                   <span class="text-muted small<?= $__st === 'pending' ? '' : ' d-none' ?>" data-ssl-note="pending"><?= e($__pendingNote) ?></span>
@@ -383,12 +407,26 @@ $breadcrumbs = [
     <div>
       <h2 id="domains-parking-heading" class="h5 mb-1">Domain Parkir</h2>
       <p class="text-muted small mb-0">
-        FQDN di luar app: halaman statis (maksimum <?= e($maxHtmlLabel) ?>) atau redirect 301/302.
+        FQDN di luar app: halaman statis (maksimum <?= e($maxHtmlLabel) ?>) atau redirect 301/302,
+        dilayani di <strong>server agent</strong> yang dipilih.
         Status &amp; aktivasi SSL dikelola di tab <a href="/domains?tab=all">Semua Domain</a>.
       </p>
     </div>
-    <a class="btn btn-primary" href="/domains/create">+ Tambah Domain</a>
+    <?php if ($hasAgent): ?>
+      <a class="btn btn-primary" href="/domains/create">+ Tambah Domain</a>
+    <?php else: ?>
+      <a class="btn btn-primary disabled" href="/domains/create" aria-disabled="true" tabindex="-1">+ Tambah Domain</a>
+    <?php endif; ?>
   </div>
+
+  <?php if (!$hasAgent): ?>
+    <div class="alert alert-warning" role="alert">
+      <strong>Belum ada server agent.</strong>
+      Domain parkir dijalankan di server agent (dashboard hanya control plane), jadi registrasi baru
+      belum bisa dilakukan. Tambahkan server agent di <a href="/servers">halaman Servers</a> lalu jalankan
+      <em>Test connection</em> lebih dulu.
+    </div>
+  <?php endif; ?>
 
   <?php if ($appDomain !== ''): ?>
     <p class="small text-muted">
@@ -428,6 +466,7 @@ $breadcrumbs = [
           <thead>
             <tr>
               <th scope="col">Domain</th>
+              <th scope="col">Server</th>
               <th scope="col">Mode</th>
               <th scope="col">Tujuan</th>
               <th scope="col">Kode</th>
@@ -450,10 +489,30 @@ $breadcrumbs = [
                 if ($__parkedSsl === '') {
                     $__parkedSsl = 'disabled';
                 }
+                // Target server (fase 5c): entri `local`/kosong = legacy
+                // read-only — semua aksi tulis dinonaktifkan di sini dan tetap
+                // ditolak server (`ParkedTargetPolicy`).
+                $__serverId = $__text($__domain['server_id'] ?? '');
+                $__legacy = $__serverId === '' || $__serverId === \app\library\Storage\ServerStore::LOCAL_ID;
+                $__serverName = $__legacy
+                    ? 'lokal (legacy)'
+                    : ($serverLabels[$__serverId] ?? $__serverId);
+                // Konfirmasi hapus berbeda untuk legacy: vhost host dashboard
+                // tidak ikut dihapus (dashboard tidak lagi menulis Nginx).
+                $__deleteConfirm = $__legacy
+                    ? 'Hapus entri domain parkir legacy ini? Record dihapus, vhost Nginx di host dashboard TIDAK '
+                        . 'ikut dihapus (bersihkan manual bila perlu).'
+                    : 'Hapus domain parkir ini? Berkas konten dan config Nginx-nya di server agent ikut dihapus.';
               ?>
               <tr data-domain-row>
                 <td>
                   <span class="mono text-break"><?= e($__name !== '' ? $__name : '-') ?></span>
+                </td>
+                <td class="small">
+                  <span class="text-break"><?= e($__serverName) ?></span>
+                  <?php if ($__legacy): ?>
+                    <span class="badge badge-stopped d-block mt-1">read-only</span>
+                  <?php endif; ?>
                 </td>
                 <td>
                   <span class="badge <?= $__isRedirect ? 'badge-deploying' : 'badge-running text-uppercase' ?>">
@@ -485,9 +544,15 @@ $breadcrumbs = [
                 </td>
                 <td class="text-end text-nowrap">
                   <?php if ($__id !== ''): ?>
-                    <a class="btn btn-outline-secondary btn-sm" href="/domains/<?= e(rawurlencode($__id)) ?>/edit">Edit</a>
+                    <?php if ($__legacy): ?>
+                      <?php /* Entri legacy: ubah mode/konten & SSL dilarang kebijakan.
+                               Hapus record tetap boleh (vhost host lama dibersihkan manual). */ ?>
+                      <span class="text-muted small d-block mb-1">aksi tulis nonaktif — pindahkan ke server agent</span>
+                    <?php else: ?>
+                      <a class="btn btn-outline-secondary btn-sm" href="/domains/<?= e(rawurlencode($__id)) ?>/edit">Edit</a>
+                    <?php endif; ?>
                     <form method="post" action="/domains/<?= e(rawurlencode($__id)) ?>/delete" class="d-inline"
-                          onsubmit="return confirm('Hapus domain parkir ini? Halaman/berkas konten dan config Nginx-nya ikut dihapus.');">
+                          onsubmit="return confirm(<?= e(json_encode($__deleteConfirm, JSON_UNESCAPED_UNICODE) ?: "''") ?>);">
                       <?= csrf_field() ?>
                       <button type="submit" class="btn btn-outline-danger btn-sm"
                               aria-label="Hapus domain parkir <?= e($__name !== '' ? $__name : $__id) ?>">Hapus</button>

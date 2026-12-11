@@ -105,6 +105,10 @@ final class SslDomainRows
      * satu template. `app_id`/`app_name` sengaja string kosong (bukan null):
      * view lama memakai `e($row['app_id'])` dan JSON tetap bertipe stabil.
      *
+     * `server_id` (fase 5c) diteruskan apa adanya: `''`/`local` = entri legacy
+     * read-only, selain itu id server agent pemilik entri. Label & gerbang
+     * aksi tulis dihitung controller (kelas ini tanpa I/O registry).
+     *
      * @param array<int,array<string,mixed>> $parked
      * @return array<int,array<string,mixed>>
      */
@@ -121,6 +125,10 @@ final class SslDomainRows
                 'kind' => 'parked',
                 'id' => (string) ($entry['id'] ?? ''),
                 'domain' => (string) ($entry['domain'] ?? ''),
+                // Server pemilik entri (fase 5c): `''`/`local` = entri legacy
+                // read-only; selain itu id server agent (label disediakan
+                // controller — kelas ini tanpa I/O registry).
+                'server_id' => (string) ($entry['server_id'] ?? ''),
                 'app_id' => '',
                 'app_name' => '',
                 'is_custom' => false,

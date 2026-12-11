@@ -17,6 +17,7 @@ use app\library\Deploy\DeployerFactory;
 use app\library\Deploy\DeployLog;
 use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\ResourceLimits;
+use app\library\Domain\ParkedJobPayload;
 use app\library\Relocate\MigrationRepo;
 use app\library\Storage\AppStore;
 use app\library\Template\TemplateCatalog;
@@ -97,12 +98,14 @@ use Webman\Http\Response;
  *      `{code:1}` — tidak pernah mengaku sukses.
  *
  * **Op tingkat server** ({@see self::SERVER_OPS}, F4 lanjutan) memakai endpoint
- * yang sama tetapi tanpa app: payload memuat `target` (slug template / `agent`),
- * bukan `app`. Karena itu langkah 2–3 (proyeksi app & materialisasi artefak)
- * tidak berlaku; yang tetap: validasi op, preflight op di library
+ * yang sama tetapi tanpa app: payload memuat `target` (slug template / `agent` /
+ * nama volume arsip / **id entri domain parkir**), bukan `app`. Karena itu
+ * langkah 2–3 (proyeksi app & materialisasi artefak) tidak berlaku; yang tetap:
+ * validasi op, preflight op di library
  * (`template_pull` ⇒ {@see TemplatePullService::preflight()}; `self_update` ⇒
- * gerbang kompatibilitas {@see AgentVersionGate::assertControlPlaneCompatibleWithAgent()}),
- * pencatatan job, spawn worker, dan `log_offset`.
+ * gerbang kompatibilitas {@see AgentVersionGate::assertControlPlaneCompatibleWithAgent()};
+ * `parked_*` ⇒ {@see ParkedJobPayload}), pencatatan job, spawn worker, dan
+ * `log_offset`.
  *
  * **Op `adopt`** (fase 3 relokasi) memakai jalur yang sama, tetapi **tidak**
  * mematerialisasi artefak: app-nya sudah berjalan di server ini (dulu dashboard)
@@ -214,13 +217,34 @@ class AgentJobController
     /**
      * Op **tingkat server** (F4 lanjutan): tidak terikat satu app, jadi payload
      * membawa `target` (bukan `app`) — slug template untuk `template_pull`,
-     * `agent` untuk `self_update`, nama volume arsip untuk `restore_archived`
+     * `agent` untuk `self_update`, nama volume arsip untuk `restore_archived`,
+     * dan **id entri domain parkir** untuk `parked_*`
      * ({@see DeployWorkerLauncher::SERVER_OPS}, satu sumber). Semuanya tetap op
      * job normal: dicatat di {@see AgentJobStore}, diluncurkan
      * {@see DeployWorkerLauncher}, dan log-nya dibaca `GET /jobs/{id}/log`
      * (kunci log = target).
      */
     public const SERVER_OPS = DeployWorkerLauncher::SERVER_OPS;
+
+    /**
+     * Op **domain parkir** (fase 5c) — subset {@see self::SERVER_OPS} yang
+     * menulis/menghapus vhost & mengelola sertifikat domain parkir di server
+     * ini ({@see DeployWorkerLauncher::PARKED_OPS}, satu sumber daftar).
+     *
+     * Kontrak payload-nya sempit & satu pintu di
+     * {@see \app\library\Domain\ParkedJobPayload}: `target` = id entri
+     * (`pd_` + 12 hex) dan metadata entri (domain/mode/redirect/HTML) — tanpa
+     * path filesystem dan tanpa kredensial (agent membaca kredensial certbot
+     * miliknya sendiri).
+     */
+    public const PARKED_OPS = DeployWorkerLauncher::PARKED_OPS;
+
+    /**
+     * Op domain parkir yang melaporkan hasil mesin (`result.expires_at` tanggal
+     * kedaluwarsa sertifikat) — control plane mencatatnya ke store supaya UI
+     * menampilkan tanggal sebenarnya dari server agent.
+     */
+    public const PARKED_RESULT_OPS = ['parked_ssl_issue'];
 
     /** Bentuk `target` yang boleh masuk argv/log (anti path traversal). */
     private const TARGET_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/';
@@ -275,8 +299,14 @@ class AgentJobController
      * semuanya bukan kredensial. `target_name` = nama volume BARU pada
      * `restore_archived` (nama volume, bukan kredensial). Token/PEM tetap tidak
      * pernah masuk rekaman job.
+     *
+     * Fase 5c (domain parkir): `parked_mode`/`parked_redirect_to`/
+     * `parked_redirect_code`/`parked_ssl_active`/`parked_html` — metadata entri
+     * parkir yang dijalankan agent (konten halaman statis **bukan** kredensial;
+     * nilainya divalidasi {@see \app\library\Domain\ParkedJobPayload} sebelum
+     * dicatat).
      */
-    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files', 'include_volumes', 'include_app_dir'];
+    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files', 'include_volumes', 'include_app_dir', 'parked_mode', 'parked_redirect_to', 'parked_redirect_code', 'parked_ssl_active', 'parked_html'];
 
     /**
      * Op data F4 (plan §4.1): backup/restore/dump volume dijalankan di server
@@ -662,6 +692,13 @@ class AgentJobController
         $actorId = is_string($payload['actor_id'] ?? null) ? trim($payload['actor_id']) : '';
         $jobPayload = ['target' => $target];
 
+        if (in_array($op, self::PARKED_OPS, true)) {
+            // Op domain parkir (fase 5c): target = id entri (`pd_` + 12 hex),
+            // payload = metadata entri yang divalidasi satu pintu
+            // (`ParkedJobPayload`). Tanpa path filesystem & tanpa kredensial.
+            return $this->createParkedServerJob($op, $target, $payload, $actorId);
+        }
+
         if ($op === 'restore_archived') {
             // Dua penanda saja (`snapshot`, `target_name`) — bentuknya divalidasi
             // library yang sama dengan jalur lokal (`ResticRunner` /
@@ -725,6 +762,88 @@ class AgentJobController
         }
 
         return $this->launchServerJob($op, $target, $jobPayload, $actorId);
+    }
+
+    /**
+     * Cabang {@see self::createServerJob()} untuk op **domain parkir**
+     * (`parked_nginx_write|parked_nginx_remove|parked_ssl_issue|parked_ssl_revoke`).
+     *
+     * Kontrak payload (satu pintu {@see ParkedJobPayload}; hanya penanda, tanpa
+     * path/kredensial) — **satu bentuk per op, tanpa syarat yang bertentangan**:
+     *  - `target` — id entri (`pd_` + 12 hex), wajib untuk semua op. Agent
+     *    menurunkan nama berkas `_parked_{id}.conf` dan direktori konten dari
+     *    id ini, jadi bentuknya wajib sah sebelum apa pun disimpan;
+     *  - `parked_nginx_write`/`parked_ssl_issue` ⇒ `domain` + `parked_mode`
+     *    (`html|redirect`), `parked_redirect_to` + `parked_redirect_code` (mode
+     *    redirect), `parked_ssl_active` (bool), dan `parked_html` (opsional,
+     *    ≤ 1 MiB — hanya diteruskan bila ada), yaitu hasil
+     *    {@see ParkedJobPayload::entry()};
+     *  - `parked_nginx_remove`/`parked_ssl_revoke` ⇒ **hanya** `target` +
+     *    `domain` yang tervalidasi ({@see ParkedJobPayload::targetOnly()}).
+     *    Mode/redirect/HTML tidak pernah diminta karena agent tidak merender
+     *    vhost: remove hanya menghapusnya, revoke hanya mencabut sertifikat.
+     *
+     * Semua tolak ⇒ **400** `invalid_request` dengan pesan statis (tidak
+     * menggemakan nilai payload).
+     *
+     * @param array<string,mixed> $payload payload mentah `POST /jobs`
+     */
+    private function createParkedServerJob(string $op, string $target, array $payload, string $actorId): Response
+    {
+        try {
+            $parkedId = ParkedJobPayload::assertTarget($target);
+        } catch (\Throwable) {
+            return $this->error(
+                '`target` op domain parkir wajib id entri ("pd_" + 12 karakter heksadesimal).',
+                'invalid_request',
+                400
+            );
+        }
+
+        $jobPayload = ['target' => $parkedId];
+
+        if (!ParkedJobPayload::needsEntry($op)) {
+            // `parked_nginx_remove`/`parked_ssl_revoke`: `{target, domain}` —
+            // domain tetap wajib (log/jejak operator menyebut vhost/sertifikat
+            // mana yang diproses) tetapi mode/redirect/HTML tidak diminta.
+            try {
+                $targetOnly = ParkedJobPayload::targetOnly($op, $parkedId, $payload);
+            } catch (\Throwable) {
+                return $this->error(
+                    'Payload op domain parkir tanpa render vhost tidak sah (domain wajib FQDN).',
+                    'invalid_request',
+                    400
+                );
+            }
+
+            $jobPayload['domain'] = $targetOnly['domain'];
+
+            return $this->launchServerJob($op, $parkedId, $jobPayload, $actorId);
+        }
+
+        try {
+            $entry = ParkedJobPayload::entry($op, $parkedId, $payload);
+            $html = ParkedJobPayload::html($payload);
+        } catch (\Throwable) {
+            return $this->error(
+                'Payload op domain parkir tidak sah (domain/mode/redirect/HTML).',
+                'invalid_request',
+                400
+            );
+        }
+
+        $jobPayload['domain'] = $entry['domain'];
+        $jobPayload[ParkedJobPayload::MODE_FIELD] = $entry['mode'];
+        if ($entry['mode'] === 'redirect') {
+            $jobPayload[ParkedJobPayload::REDIRECT_TO_FIELD] = (string) $entry['redirect_to'];
+            $jobPayload[ParkedJobPayload::REDIRECT_CODE_FIELD] = (int) $entry['redirect_code'];
+        }
+        $jobPayload[ParkedJobPayload::SSL_ACTIVE_FIELD] = $entry['ssl_status'] === 'active';
+        if ($html !== '') {
+            $jobPayload[ParkedJobPayload::HTML_FIELD] = $html;
+        }
+
+        return $this->launchServerJob($op, $parkedId, $jobPayload, $actorId);
     }
 
     /**
@@ -1357,6 +1476,19 @@ class AgentJobController
             'finished_at' => (string) ($job['finished_at'] ?? ''),
         ];
 
+        // Op domain parkir (fase 5c): `domain` penanda job ikut respons supaya
+        // operator/control plane bisa mencocokkan job dengan vhost yang
+        // ditulis/dihapus tanpa membaca rekaman mentah. Hanya field itu yang
+        // diekspos — payload lain (redirect/HTML) tetap internal rekaman job.
+        if (in_array($out['op'], self::PARKED_OPS, true)) {
+            $domain = is_scalar($job['payload']['domain'] ?? null)
+                ? trim((string) $job['payload']['domain'])
+                : '';
+            if ($domain !== '') {
+                $out['domain'] = $domain;
+            }
+        }
+
         // Hasil mesin op migrasi (snapshot volume/berkas) WAJIB diteruskan:
         // control plane (`AgentJobRunner::dataJob()` → `AgentMigrationOps`)
         // membacanya dari respons ini. Tanpa `result`, `localize`/`migrate`
@@ -1366,6 +1498,14 @@ class AgentJobController
         // lain tidak berubah. Isi `result` ditulis worker dan hanya memuat
         // status/paths relatif/id snapshot/nama volume (tanpa `payload`).
         if (in_array($out['op'], self::MIGRATION_OPS, true) && is_array($job['result'] ?? null)) {
+            $out['result'] = $job['result'];
+        }
+
+        // Op domain parkir yang melaporkan hasil mesin (fase 5c): tanggal
+        // kedaluwarsa sertifikat yang benar-benar terbit **di server ini**.
+        // Control plane (`AgentParkedOps::issueSsl()`) mencatatnya ke store
+        // supaya UI menampilkan tanggal nyata, bukan tebakan.
+        if (in_array($out['op'], self::PARKED_RESULT_OPS, true) && is_array($job['result'] ?? null)) {
             $out['result'] = $job['result'];
         }
 

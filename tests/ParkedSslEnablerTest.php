@@ -25,6 +25,9 @@ use Tests\Support\StoreDbFiles;
  */
 class ParkedSslEnablerTest extends TestCase
 {
+    /** Id server agent semu — enabler hanya menggerbangi entri legacy. */
+    private const AGENT = 'vps-1';
+
     private string $file;
     private ParkedDomainStore $store;
     private SslQueue $queue;
@@ -58,7 +61,7 @@ class ParkedSslEnablerTest extends TestCase
 
     public function testSuccessMarksEntryPendingAndReportsSuccess(): void
     {
-        $entry = $this->store->create(['domain' => 'ssl-parkir.example.com', 'mode' => 'html']);
+        $entry = $this->store->create(['domain' => 'ssl-parkir.example.com', 'mode' => 'html', 'server_id' => self::AGENT]);
 
         $result = $this->enabler()->enable($entry['id']);
 
@@ -87,7 +90,7 @@ class ParkedSslEnablerTest extends TestCase
 
     public function testEnqueueFailureMarksEntryFailedAndReportsError(): void
     {
-        $entry = $this->store->create(['domain' => 'ssl-gagal.example.com', 'mode' => 'html']);
+        $entry = $this->store->create(['domain' => 'ssl-gagal.example.com', 'mode' => 'html', 'server_id' => self::AGENT]);
 
         $result = $this->enabler(false)->enable($entry['id']);
 
@@ -110,6 +113,7 @@ class ParkedSslEnablerTest extends TestCase
             'domain' => 'ssl-aktif.example.com',
             'mode' => 'html',
             'ssl_status' => 'active',
+            'server_id' => self::AGENT,
         ]);
         $before = $this->store->find($entry['id']);
 
@@ -130,6 +134,7 @@ class ParkedSslEnablerTest extends TestCase
             'mode' => 'html',
             'ssl_status' => 'pending',
             'ssl_stage' => 'dns',
+            'server_id' => self::AGENT,
         ]);
         $before = $this->store->find($entry['id']);
 
@@ -144,7 +149,7 @@ class ParkedSslEnablerTest extends TestCase
 
     public function testNonPublicDomainIsRejectedWithoutEnqueue(): void
     {
-        $entry = $this->store->create(['domain' => 'parkir.local', 'mode' => 'html']);
+        $entry = $this->store->create(['domain' => 'parkir.local', 'mode' => 'html', 'server_id' => self::AGENT]);
         $before = $this->store->find($entry['id']);
 
         $result = $this->enabler()->enable($entry['id']);
@@ -154,6 +159,28 @@ class ParkedSslEnablerTest extends TestCase
         $this->assertSame('rejected', $result['status']);
         $this->assertSame('error', $result['flash']);
         $this->assertStringContainsString('bukan domain publik', (string) $result['error']);
+        $this->assertSame($before, $this->store->find($entry['id']), 'state tidak boleh berubah');
+    }
+
+    /**
+     * Entri legacy `server_id='local'`: penerbitan ditolak kebijakan **sebelum**
+     * status `pending`/enqueue (tidak ada job yang pasti gagal di antrean).
+     */
+    public function testLegacyLocalEntryIsRejectedByPolicyWithoutEnqueue(): void
+    {
+        $entry = $this->store->create([
+            'domain' => 'legacy-parkir.example.com',
+            'mode' => 'html',
+            'server_id' => \app\library\Storage\ServerStore::LOCAL_ID,
+        ]);
+        $before = $this->store->find($entry['id']);
+
+        $result = $this->enabler()->enable($entry['id']);
+
+        $this->assertSame(0, $this->queue->queueSize(), 'entri legacy tidak boleh masuk antrean');
+        $this->assertFalse($result['ok']);
+        $this->assertSame('rejected', $result['status']);
+        $this->assertStringContainsString('server lokal (legacy)', (string) $result['error']);
         $this->assertSame($before, $this->store->find($entry['id']), 'state tidak boleh berubah');
     }
 

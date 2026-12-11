@@ -3,13 +3,15 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use app\library\Deploy\ServerResolver;
 use app\library\Domain\ParkedDomainContent;
 use app\library\Domain\ParkedDomainManager;
-use app\library\Nginx\NginxConfigGenerator;
-use app\library\Nginx\NginxReloader;
-use app\library\SSL\SslIssuer;
+use app\library\Domain\ParkedTargetPolicy;
+use app\library\Domain\ParkedVhostOps;
 use app\library\Storage\AppStore;
 use app\library\Storage\ParkedDomainStore;
+use app\library\Storage\ServerStore;
+use app\library\Storage\SqliteDatabase;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Tests\Support\StoreDbFiles;
@@ -24,132 +26,145 @@ if (!function_exists('app_subdomain_of')) {
 }
 
 /**
- * Reloader fake — hasil bisa diatur per-tes, tanpa menyentuh Docker/Nginx host.
+ * Transport aksi tulis **palsu** (menggantikan job agent): mencatat setiap
+ * panggilan, tanpa HTTP/Docker/Nginx/certbot.
  */
-class ParkedFakeReloader extends NginxReloader
+final class ParkedFakeHost implements ParkedVhostOps
 {
-    public int $calls = 0;
+    public const OP_WRITE = 'write';
+    public const OP_REMOVE = 'remove';
+    public const OP_ISSUE = 'issue';
+    public const OP_REVOKE = 'revoke';
 
-    /** @var array<string,mixed> */
-    public array $result = ['ok' => true, 'error' => null];
+    /** @var array<int,array{op:string,domain:string,html:?string,ssl_status:string}> */
+    public array $calls = [];
 
-    public function __construct()
-    {
-        // Sengaja tidak memanggil parent::__construct — reload() di-override.
-    }
+    /** Galat yang dilempar per op (simulasi agent gagal). */
+    public ?RuntimeException $writeError = null;
 
-    public function reload(): array
-    {
-        $this->calls++;
+    public ?RuntimeException $removeError = null;
 
-        return $this->result;
-    }
-}
-
-/**
- * Penulis config yang bisa dipaksa gagal pada pemanggilan ke-N (simulasi disk
- * penuh / direktori hilang) tanpa menyentuh config Nginx host nyata.
- */
-class ParkedTestWriter extends NginxConfigGenerator
-{
-    public int $calls = 0;
-
-    public ?int $failOnCall = null;
-
-    public function write(string $name, string $content): void
-    {
-        $this->calls++;
-        if ($this->failOnCall !== null && $this->calls === $this->failOnCall) {
-            throw new RuntimeException('simulasi gagal tulis config (test)');
-        }
-
-        parent::write($name, $content);
-    }
-}
-
-/**
- * Issuer SSL fake — mencatat revoke tanpa menyentuh certbot/disk.
- * Konstruktor induk sengaja dilewati (butuh `config()` runtime).
- */
-class ParkedFakeSslIssuer extends SslIssuer
-{
-    /** @var array<int,string> */
-    public array $revoked = [];
-
-    public int $certExistsCalls = 0;
-
-    public bool $certExistsResult = false;
+    public ?RuntimeException $issueError = null;
 
     public ?RuntimeException $revokeError = null;
 
-    public function __construct()
+    public ?string $expiry = '2027-01-01T00:00:00+00:00';
+
+    public function write(array $entry, ?string $html): void
     {
-        // Sengaja tidak memanggil parent::__construct — method di-override.
+        $this->record(self::OP_WRITE, $entry, $html);
+        if ($this->writeError !== null) {
+            throw $this->writeError;
+        }
     }
 
-    public function revoke(string $domain): void
+    public function remove(array $entry): void
     {
+        $this->record(self::OP_REMOVE, $entry, null);
+        if ($this->removeError !== null) {
+            throw $this->removeError;
+        }
+    }
+
+    public function issueSsl(array $entry, ?string $html = null): ?string
+    {
+        $this->record(self::OP_ISSUE, $entry, $html);
+        if ($this->issueError !== null) {
+            throw $this->issueError;
+        }
+
+        return $this->expiry;
+    }
+
+    public function revokeSsl(array $entry): void
+    {
+        $this->record(self::OP_REVOKE, $entry, null);
         if ($this->revokeError !== null) {
             throw $this->revokeError;
         }
-        $this->revoked[] = $domain;
     }
 
-    public function certExists(string $domain): bool
+    /**
+     * @return array<int,array{op:string,domain:string,html:?string,ssl_status:string}>
+     */
+    public function ops(string $op): array
     {
-        $this->certExistsCalls++;
+        return array_values(array_filter($this->calls, static fn (array $call): bool => $call['op'] === $op));
+    }
 
-        return $this->certExistsResult;
+    /**
+     * @param array<string,mixed> $entry
+     */
+    private function record(string $op, array $entry, ?string $html): void
+    {
+        $this->calls[] = [
+            'op' => $op,
+            'domain' => strtolower((string) ($entry['domain'] ?? '')),
+            'html' => $html,
+            'ssl_status' => (string) ($entry['ssl_status'] ?? ''),
+        ];
     }
 }
 
 /**
- * Test orkestrasi domain parking: create/update/delete dengan rollback
- * transaksional (store + konten + config) dan reload tepat sekali.
+ * Test orkestrasi domain parking (fase 5c): create/update/delete **di server
+ * agent** dengan rollback transaksional, plus gerbang kebijakan penempatan.
  *
- * Semua data di direktori/berkas temp — `database/`, `apps/`, dan
- * `nginx-status/` nyata tidak disentuh.
+ * Yang dikunci:
+ *  - registrasi wajib `server_id` server `kind=agent` (kosong/local/non-agent
+ *    ditolak **tanpa** efek samping);
+ *  - aksi tulis untuk entri legacy `server_id='local'` ditolak, sedangkan hapus
+ *    record tetap boleh (tanpa menyentuh host mana pun);
+ *  - kegagalan di server agent memicu rollback penuh (store + konten + vhost);
+ *  - entri agent tetap berfungsi normal (write/remove/revoke lewat transport).
+ *
+ * Semua data di direktori/berkas temp — `database/`, `apps/`, `nginx-status/`
+ * nyata tidak disentuh dan tidak ada HTTP/Docker/Nginx/certbot.
  */
 class ParkedDomainManagerTest extends TestCase
 {
+    private const AGENT = 'vps-1';
+
     private string $base;
-    private string $conf;
-    private string $enabled;
-    private string $root;
     private string $db;
-    private ParkedFakeReloader $reloader;
-    private ParkedTestWriter $writer;
     private ParkedDomainContent $content;
     private ParkedDomainStore $store;
     private AppStore $apps;
+    private ServerStore $servers;
+    private ParkedFakeHost $host;
     private ParkedDomainManager $manager;
 
     protected function setUp(): void
     {
         $this->base = sys_get_temp_dir() . '/rames-parked-manager-' . bin2hex(random_bytes(4));
-        $this->conf = $this->base . '/sites-available';
-        $this->enabled = $this->base . '/sites-enabled';
-        $this->root = $this->base . '/parked';
         $this->db = $this->base . '/rames.sqlite';
-        mkdir($this->conf, 0775, true);
-        mkdir($this->enabled, 0775, true);
+        mkdir($this->base . '/parked', 0775, true);
 
-        $this->reloader = new ParkedFakeReloader();
-        $this->writer = new ParkedTestWriter($this->conf, $this->enabled);
-        $this->content = new ParkedDomainContent($this->root);
+        SqliteDatabase::reset();
+        ServerResolver::forgetMemo();
+
+        $this->content = new ParkedDomainContent($this->base . '/parked');
         $this->store = new ParkedDomainStore($this->db);
         $this->apps = new AppStore($this->db);
-        $this->manager = new ParkedDomainManager(
-            $this->store,
-            $this->apps,
-            $this->reloader,
-            $this->writer,
-            $this->content
-        );
+        $this->servers = new ServerStore($this->db);
+        $this->servers->create([
+            'id' => self::AGENT,
+            'name' => 'VPS Satu',
+            'kind' => 'agent',
+            'enabled' => true,
+            'status' => 'online',
+            'domain' => 'vps-1.example.test',
+        ]);
+        ServerResolver::forgetMemo();
+
+        $this->host = new ParkedFakeHost();
+        $this->manager = $this->managerWith($this->host);
     }
 
     protected function tearDown(): void
     {
+        SqliteDatabase::reset();
+        ServerResolver::forgetMemo();
         StoreDbFiles::remove($this->db);
         self::rmTree($this->base);
     }
@@ -158,36 +173,40 @@ class ParkedDomainManagerTest extends TestCase
     // CREATE
     // ==================================================================
 
-    public function testCreateHtmlWritesEntryContentConfigAndReloadsOnce(): void
+    public function testCreateHtmlWritesEntryContentAndVhostOnAgent(): void
     {
         $result = $this->manager->create([
             'domain' => 'Parked.Example.COM.',
             'mode' => 'html',
             'html' => '<h1>Halo</h1>',
+            'server_id' => self::AGENT,
         ], 'user-1');
 
         $this->assertTrue($result['ok'], $result['error']);
         $this->assertTrue($result['reloaded']);
         $this->assertFalse($result['rolled_back']);
         $this->assertCount(1, $result['created']);
-        $this->assertSame(1, $this->reloader->calls);
 
         $entry = $result['created'][0];
         $id = (string) $entry['id'];
         $this->assertSame('parked.example.com', $entry['domain']);
         $this->assertSame('html', $entry['mode']);
-        $this->assertSame('local', $entry['server_id']);
+        $this->assertSame(self::AGENT, $entry['server_id'], 'target agent disimpan apa adanya');
         $this->assertSame('user-1', $entry['created_by']);
 
         $stored = $this->store->find($id);
         $this->assertNotNull($stored);
-        $this->assertSame('parked.example.com', $stored['domain']);
-        $this->assertSame('<h1>Halo</h1>', $this->content->read($id));
-        $this->assertConfigContains($id, 'root ' . $this->root . '/' . $id . ';');
-        $this->assertEnabled($id);
+        $this->assertSame(self::AGENT, $stored['server_id']);
+        $this->assertSame('<h1>Halo</h1>', $this->content->read($id), 'salinan konten untuk form edit');
+
+        $writes = $this->host->ops(ParkedFakeHost::OP_WRITE);
+        $this->assertCount(1, $writes);
+        $this->assertSame('parked.example.com', $writes[0]['domain']);
+        $this->assertSame('<h1>Halo</h1>', $writes[0]['html']);
+        $this->assertSame('disabled', $writes[0]['ssl_status']);
     }
 
-    public function testCreateRedirectWritesConfigWithoutContentDirectory(): void
+    public function testCreateRedirectSendsNoHtmlToAgent(): void
     {
         $result = $this->manager->create([
             'domain' => 'lama.example.com',
@@ -195,10 +214,10 @@ class ParkedDomainManagerTest extends TestCase
             'redirect_to' => 'https://baru.example.com',
             'redirect_code' => '302',
             'html' => '<p>diabaikan</p>',
+            'server_id' => self::AGENT,
         ]);
 
         $this->assertTrue($result['ok'], $result['error']);
-        $this->assertSame(1, $this->reloader->calls);
 
         $entry = $result['created'][0];
         $id = (string) $entry['id'];
@@ -206,39 +225,43 @@ class ParkedDomainManagerTest extends TestCase
         $this->assertSame('https://baru.example.com', $entry['redirect_to']);
         $this->assertSame(302, $entry['redirect_code']);
         $this->assertNull($this->content->read($id), 'mode redirect tidak menulis berkas konten');
-        $this->assertDirectoryDoesNotExist($this->content->dirFor($id));
-        $this->assertConfigContains($id, 'return 302 https://baru.example.com$request_uri;');
+
+        $writes = $this->host->ops(ParkedFakeHost::OP_WRITE);
+        $this->assertCount(1, $writes);
+        $this->assertNull($writes[0]['html'], 'mode redirect tidak mengirim konten');
     }
 
-    public function testCreateAddWwwMakesSecondEntryWithOwnContent(): void
+    public function testCreateAddWwwPushesBothEntriesToAgent(): void
     {
         $result = $this->manager->create([
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<h1>Halo www</h1>',
             'add_www' => '1',
+            'server_id' => self::AGENT,
         ]);
 
         $this->assertTrue($result['ok'], $result['error']);
         $this->assertCount(2, $result['created']);
-        $this->assertSame(1, $this->reloader->calls);
         $this->assertSame(2, count($this->store->all()));
 
-        $domains = array_map(
-            static fn (array $row): string => (string) $row['domain'],
-            $this->store->all()
-        );
+        $domains = array_map(static fn (array $row): string => (string) $row['domain'], $this->store->all());
         sort($domains);
         $this->assertSame(['parked.example.com', 'www.parked.example.com'], $domains);
 
-        $ids = [];
+        $pushed = array_map(static fn (array $call): string => $call['domain'], $this->host->ops(ParkedFakeHost::OP_WRITE));
+        sort($pushed);
+        $this->assertSame(['parked.example.com', 'www.parked.example.com'], $pushed);
+
         foreach ($result['created'] as $entry) {
-            $id = (string) $entry['id'];
-            $ids[] = $id;
-            $this->assertSame('<h1>Halo www</h1>', $this->content->read($id));
-            $this->assertFileExists($this->conf . '/_parked_' . $id . '.conf');
+            $this->assertSame('<h1>Halo www</h1>', $this->content->read((string) $entry['id']));
+            $this->assertSame(self::AGENT, $entry['server_id']);
         }
-        $this->assertNotSame($ids[0], $ids[1], 'www = entri terpisah, bukan entri yang sama');
+        $this->assertNotSame(
+            (string) $result['created'][0]['id'],
+            (string) $result['created'][1]['id'],
+            'www = entri terpisah, bukan entri yang sama'
+        );
     }
 
     public function testCreateStoresDisabledSslStateForHtmlAndRedirect(): void
@@ -247,6 +270,7 @@ class ParkedDomainManagerTest extends TestCase
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<h1>Halo</h1>',
+            'server_id' => self::AGENT,
         ]);
         $this->assertTrue($html['ok'], $html['error']);
 
@@ -254,6 +278,7 @@ class ParkedDomainManagerTest extends TestCase
             'domain' => 'redirect.example.com',
             'mode' => 'redirect',
             'redirect_to' => 'https://tujuan.example',
+            'server_id' => self::AGENT,
         ]);
         $this->assertTrue($redirect['ok'], $redirect['error']);
 
@@ -274,26 +299,28 @@ class ParkedDomainManagerTest extends TestCase
         }
     }
 
-    public function testCreateReloadFailureRollsBackStoreContentAndConfig(): void
+    public function testCreateVhostFailureRollsBackStoreContentAndHost(): void
     {
-        $this->reloader->result = ['ok' => false, 'error' => 'emerg: host not found'];
+        $this->host->writeError = new RuntimeException('agent menolak config: emerg host not found');
 
         $result = $this->manager->create([
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<h1>Halo</h1>',
+            'server_id' => self::AGENT,
         ]);
 
         $this->assertFalse($result['ok']);
         $this->assertFalse($result['reloaded']);
-        $this->assertTrue($result['rolled_back'], $result['error']);
         $this->assertStringContainsString('host not found', $result['error']);
         $this->assertSame([], $result['created']);
-        $this->assertSame(1, $this->reloader->calls);
-        $this->assertSame([], $this->store->all());
-        $this->assertSame([], glob($this->conf . '/_parked_*.conf') ?: []);
-        $this->assertSame([], glob($this->enabled . '/_parked_*.conf') ?: []);
-        $this->assertSame([], glob($this->root . '/pd_*') ?: []);
+        $this->assertSame([], $this->store->all(), 'entri harus dibatalkan');
+        $this->assertSame([], glob($this->base . '/parked/pd_*') ?: [], 'konten harus dibatalkan');
+        $this->assertCount(
+            1,
+            $this->host->ops(ParkedFakeHost::OP_REMOVE),
+            'rollback membersihkan vhost yang sempat ditulis di agent'
+        );
     }
 
     public function testCreateDuplicateDomainHasNoSideEffects(): void
@@ -302,20 +329,21 @@ class ParkedDomainManagerTest extends TestCase
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<h1>Halo</h1>',
+            'server_id' => self::AGENT,
         ]);
         $this->assertTrue($first['ok'], $first['error']);
-        $writerCalls = $this->writer->calls;
+        $hostCalls = $this->host->calls;
 
         $second = $this->manager->create([
             'domain' => 'PARKED.example.com',
             'mode' => 'html',
             'html' => '<h1>Lain</h1>',
+            'server_id' => self::AGENT,
         ]);
 
         $this->assertFalse($second['ok']);
         $this->assertStringContainsString('sudah terparkir', $second['error']);
-        $this->assertSame(1, $this->reloader->calls, 'tidak boleh reload untuk permintaan yang ditolak');
-        $this->assertSame($writerCalls, $this->writer->calls);
+        $this->assertSame($hostCalls, $this->host->calls, 'permintaan ditolak tidak boleh menyentuh agent');
         $this->assertCount(1, $this->store->all());
     }
 
@@ -326,35 +354,65 @@ class ParkedDomainManagerTest extends TestCase
             ['domain' => 'parked.example.com', 'mode' => '', 'html' => '<p>x</p>'],
             ['domain' => 'parked.example.com', 'mode' => 'html', 'html' => '   '],
             ['domain' => 'parked.example.com', 'mode' => 'redirect', 'redirect_to' => 'javascript:alert(1)'],
-            ['domain' => 'parked.example.com', 'mode' => 'redirect', 'redirect_to' => 'https://ok.example', 'redirect_code' => 308],
+            [
+                'domain' => 'parked.example.com',
+                'mode' => 'redirect',
+                'redirect_to' => 'https://ok.example',
+                'redirect_code' => 308,
+            ],
         ];
 
         foreach ($cases as $input) {
-            $result = $this->manager->create($input);
+            $result = $this->manager->create($input + ['server_id' => self::AGENT]);
             $this->assertFalse($result['ok'], 'input harus ditolak: ' . json_encode($input));
             $this->assertNotSame('', $result['error']);
         }
 
-        $this->assertSame(0, $this->reloader->calls);
-        $this->assertSame(0, $this->writer->calls);
+        $this->assertSame([], $this->host->calls);
         $this->assertSame([], $this->store->all());
-        $this->assertDirectoryDoesNotExist($this->root);
+        $this->assertDirectoryDoesNotExist($this->base . '/parked/pd_');
     }
 
-    public function testCreateNonLocalServerRejectedWithoutSideEffects(): void
+    /**
+     * Target registrasi wajib server agent: `server_id` kosong, `local`, server
+     * non-agent, dan server tak dikenal ditolak **sebelum** efek samping.
+     */
+    public function testCreateRequiresAgentServerTarget(): void
     {
-        $result = $this->manager->create([
+        $this->insertServer('lokal-lain', 'local');
+        $this->insertServer('lampau', 'legacy');
+
+        $cases = [
+            'kosong' => '',
+            'local' => ServerStore::LOCAL_ID,
+            'non-agent' => 'lampau',
+            'tidak dikenal' => 'tidak-ada',
+        ];
+
+        foreach ($cases as $label => $serverId) {
+            $result = $this->manager->create([
+                'domain' => 'parked.example.com',
+                'mode' => 'html',
+                'html' => '<p>x</p>',
+                'server_id' => $serverId,
+            ]);
+
+            $this->assertFalse($result['ok'], 'server_id ' . $label . ' harus ditolak');
+            $this->assertNotSame('', $result['error']);
+            $this->assertSame([], $result['created']);
+        }
+
+        // Pesan untuk target kosong menyebut cara memperbaikinya.
+        $empty = $this->manager->create([
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<p>x</p>',
-            'server_id' => 'agent-1',
         ]);
+        $this->assertStringContainsString('server agent', $empty['error']);
 
-        $this->assertFalse($result['ok']);
-        $this->assertSame(ParkedDomainManager::LOCAL_ONLY_MESSAGE, $result['error']);
-        $this->assertSame(0, $this->reloader->calls);
-        $this->assertSame(0, $this->writer->calls);
+        $this->assertSame([], $this->host->calls, 'tidak boleh ada job ke agent untuk target yang ditolak');
         $this->assertSame([], $this->store->all());
+        $this->assertDirectoryDoesNotExist($this->base . '/parked/pd_');
     }
 
     public function testCreateAddWwwRejectsWwwPrefixedDomain(): void
@@ -364,12 +422,13 @@ class ParkedDomainManagerTest extends TestCase
             'mode' => 'html',
             'html' => '<p>x</p>',
             'add_www' => true,
+            'server_id' => self::AGENT,
         ]);
 
         $this->assertFalse($result['ok']);
         $this->assertStringContainsString('berawalan "www."', $result['error']);
         $this->assertSame([], $this->store->all());
-        $this->assertSame(0, $this->writer->calls);
+        $this->assertSame([], $this->host->calls);
     }
 
     public function testCreateAddWwwFailsWhenWwwVariantAlreadyParked(): void
@@ -378,22 +437,23 @@ class ParkedDomainManagerTest extends TestCase
             'domain' => 'www.parked.example.com',
             'mode' => 'redirect',
             'redirect_to' => 'https://tujuan.example',
+            'server_id' => self::AGENT,
         ]);
         $this->assertTrue($existing['ok'], $existing['error']);
-        $writerCalls = $this->writer->calls;
+        $hostCalls = $this->host->calls;
 
         $result = $this->manager->create([
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<p>x</p>',
             'add_www' => 'on',
+            'server_id' => self::AGENT,
         ]);
 
         $this->assertFalse($result['ok']);
         $this->assertStringContainsString('www.parked.example.com', $result['error']);
         $this->assertCount(1, $this->store->all(), 'domain utama tidak boleh tersimpan bila www bentrok');
-        $this->assertSame($writerCalls, $this->writer->calls);
-        $this->assertSame(1, $this->reloader->calls);
+        $this->assertSame($hostCalls, $this->host->calls);
     }
 
     // ==================================================================
@@ -413,17 +473,15 @@ class ParkedDomainManagerTest extends TestCase
         ]);
 
         $this->assertTrue($result['ok'], $result['error']);
-        $this->assertSame(2, $this->reloader->calls);
         $this->assertNotNull($result['domain']);
         $this->assertSame('redirect', $result['domain']['mode']);
         $this->assertSame(302, $result['domain']['redirect_code']);
         $this->assertSame('https://tujuan.example', $result['domain']['redirect_to']);
         $this->assertDirectoryDoesNotExist($this->content->dirFor($id), 'konten html lama dihapus setelah sukses');
-        $this->assertConfigContains($id, 'return 302 https://tujuan.example$request_uri;');
-        $this->assertStringNotContainsString(
-            'root ' . $this->root . '/' . $id . ';',
-            (string) file_get_contents($this->conf . '/_parked_' . $id . '.conf')
-        );
+
+        $writes = $this->host->ops(ParkedFakeHost::OP_WRITE);
+        $this->assertCount(2, $writes, 'create + update');
+        $this->assertNull($writes[1]['html'], 'update ke redirect tidak mengirim konten');
     }
 
     public function testUpdateSameDomainPreservesSslState(): void
@@ -438,15 +496,14 @@ class ParkedDomainManagerTest extends TestCase
             'ssl_expires_at' => '2026-12-01T00:00:00+00:00',
         ]);
 
-        $issuer = new ParkedFakeSslIssuer();
-        $result = $this->managerWithIssuer($issuer)->update($id, [
+        $result = $this->manager->update($id, [
             'domain' => 'parked.example.com',
             'mode' => 'html',
             'html' => '<h1>Baru</h1>',
         ]);
 
         $this->assertTrue($result['ok'], $result['error']);
-        $this->assertSame([], $issuer->revoked, 'domain sama ⇒ sertifikat tidak boleh di-revoke');
+        $this->assertSame([], $this->host->ops(ParkedFakeHost::OP_REVOKE), 'domain sama ⇒ tanpa revoke');
         $this->assertNotNull($result['domain']);
         $this->assertSame('active', $result['domain']['ssl_status']);
         $this->assertSame('2026-12-01T00:00:00+00:00', $result['domain']['ssl_expires_at']);
@@ -456,10 +513,12 @@ class ParkedDomainManagerTest extends TestCase
         $this->assertSame('active', $stored['ssl_status']);
         $this->assertSame('issued', $stored['ssl_stage']);
         $this->assertSame('Sertifikat terbit', $stored['ssl_message']);
-        $this->assertSame('2026-12-01T00:00:00+00:00', $stored['ssl_expires_at']);
+
+        $writes = $this->host->ops(ParkedFakeHost::OP_WRITE);
+        $this->assertSame('active', $writes[1]['ssl_status'], 'vhost 443 ikut disegarkan di agent');
     }
 
-    public function testUpdateRenameResetsSslStateAndRevokesOldDomain(): void
+    public function testUpdateRenameResetsSslStateAndRevokesOldDomainOnAgent(): void
     {
         $created = $this->createHtml('lama.example.com', '<h1>Lama</h1>');
         $id = (string) $created['id'];
@@ -471,8 +530,7 @@ class ParkedDomainManagerTest extends TestCase
             'ssl_expires_at' => '2026-12-01T00:00:00+00:00',
         ]);
 
-        $issuer = new ParkedFakeSslIssuer();
-        $result = $this->managerWithIssuer($issuer)->update($id, [
+        $result = $this->manager->update($id, [
             'domain' => 'baru.example.com',
             'mode' => 'html',
             'html' => '<h1>Baru</h1>',
@@ -480,7 +538,10 @@ class ParkedDomainManagerTest extends TestCase
 
         $this->assertTrue($result['ok'], $result['error']);
         $this->assertSame('', $result['error']);
-        $this->assertSame(['lama.example.com'], $issuer->revoked, 'revoke domain lama tepat sekali');
+
+        $revokes = $this->host->ops(ParkedFakeHost::OP_REVOKE);
+        $this->assertCount(1, $revokes, 'revoke domain lama tepat sekali');
+        $this->assertSame('lama.example.com', $revokes[0]['domain']);
 
         $stored = $this->store->find($id);
         $this->assertNotNull($stored);
@@ -491,9 +552,8 @@ class ParkedDomainManagerTest extends TestCase
             $this->assertNull($stored[$key], $key . ' harus di-reset saat rename');
         }
 
-        $config = (string) file_get_contents($this->conf . '/_parked_' . $id . '.conf');
-        $this->assertStringContainsString('server_name baru.example.com;', $config);
-        $this->assertStringNotContainsString('lama.example.com', $config);
+        $writes = $this->host->ops(ParkedFakeHost::OP_WRITE);
+        $this->assertSame('baru.example.com', $writes[1]['domain']);
     }
 
     public function testUpdateRenameRevokeFailureKeepsChangeAndWarns(): void
@@ -501,11 +561,9 @@ class ParkedDomainManagerTest extends TestCase
         $created = $this->createHtml('lama.example.com', '<h1>Lama</h1>');
         $id = (string) $created['id'];
         $this->seedSsl($id, ['ssl_status' => 'active']);
+        $this->host->revokeError = new RuntimeException('certbot revoke gagal (test)');
 
-        $issuer = new ParkedFakeSslIssuer();
-        $issuer->revokeError = new RuntimeException('certbot revoke gagal (test)');
-
-        $result = $this->managerWithIssuer($issuer)->update($id, [
+        $result = $this->manager->update($id, [
             'domain' => 'baru.example.com',
             'mode' => 'html',
             'html' => '<h1>Baru</h1>',
@@ -520,45 +578,13 @@ class ParkedDomainManagerTest extends TestCase
         $this->assertNotNull($stored);
         $this->assertSame('baru.example.com', $stored['domain']);
         $this->assertSame('disabled', $stored['ssl_status']);
-        $this->assertConfigContains($id, 'server_name baru.example.com;');
     }
 
-    public function testUpdateRenameReloadFailureRestoresSslStateWithoutRevoke(): void
-    {
-        $created = $this->createHtml('lama.example.com', '<h1>Lama</h1>');
-        $id = (string) $created['id'];
-        $this->seedSsl($id, [
-            'ssl_status' => 'active',
-            'ssl_stage' => 'issued',
-            'ssl_expires_at' => '2026-12-01T00:00:00+00:00',
-        ]);
-        $this->reloader->result = ['ok' => false, 'error' => 'nginx menolak config'];
-
-        $issuer = new ParkedFakeSslIssuer();
-        $result = $this->managerWithIssuer($issuer)->update($id, [
-            'domain' => 'baru.example.com',
-            'mode' => 'html',
-            'html' => '<h1>Baru</h1>',
-        ]);
-
-        $this->assertFalse($result['ok']);
-        $this->assertTrue($result['rolled_back'], $result['error']);
-        $this->assertSame([], $issuer->revoked, 'rollback ⇒ domain lama tidak boleh di-revoke');
-
-        $stored = $this->store->find($id);
-        $this->assertNotNull($stored);
-        $this->assertSame('lama.example.com', $stored['domain']);
-        $this->assertSame('active', $stored['ssl_status']);
-        $this->assertSame('issued', $stored['ssl_stage']);
-        $this->assertSame('2026-12-01T00:00:00+00:00', $stored['ssl_expires_at']);
-        $this->assertConfigContains($id, 'server_name lama.example.com;');
-    }
-
-    public function testUpdateReloadFailureRestoresOldEntryAndContent(): void
+    public function testUpdateVhostFailureRestoresEntryContentAndOldVhost(): void
     {
         $created = $this->createHtml('parked.example.com', '<h1>Lama</h1>');
         $id = (string) $created['id'];
-        $this->reloader->result = ['ok' => false, 'error' => 'nginx menolak config'];
+        $this->host->writeError = new RuntimeException('agent menolak config');
 
         $result = $this->manager->update($id, [
             'domain' => 'parked.example.com',
@@ -572,82 +598,78 @@ class ParkedDomainManagerTest extends TestCase
         $this->assertStringContainsString('dibatalkan', $result['error']);
         $this->assertSame('<h1>Lama</h1>', $this->content->read($id), 'konten lama harus dipulihkan');
         $this->assertSame('html', $this->store->find($id)['mode']);
-        $this->assertConfigContains($id, 'root ' . $this->root . '/' . $id . ';');
-        $this->assertSame(2, $this->reloader->calls);
+
+        // write gagal dicatat, lalu write lama dicoba ulang pada rollback
+        // (best-effort): create → update (gagal) → rollback.
+        $writes = $this->host->ops(ParkedFakeHost::OP_WRITE);
+        $this->assertCount(3, $writes);
+        $this->assertSame('<h1>Baru</h1>', $writes[1]['html']);
+        $this->assertSame('<h1>Lama</h1>', $writes[2]['html']);
     }
 
-    public function testUpdateConfigWriteFailureRestoresOldContent(): void
+    public function testUpdateRenameFailureRestoresSslStateWithoutRevoke(): void
     {
-        $created = $this->createHtml('parked.example.com', '<h1>Lama</h1>');
+        $created = $this->createHtml('lama.example.com', '<h1>Lama</h1>');
         $id = (string) $created['id'];
+        $this->seedSsl($id, [
+            'ssl_status' => 'active',
+            'ssl_stage' => 'issued',
+            'ssl_expires_at' => '2026-12-01T00:00:00+00:00',
+        ]);
+        $this->host->writeError = new RuntimeException('agent menolak config');
 
-        $this->writer->failOnCall = 2; // create=1, config update=2 (gagal), rollback=3
         $result = $this->manager->update($id, [
-            'domain' => 'parked.example.com',
+            'domain' => 'baru.example.com',
             'mode' => 'html',
             'html' => '<h1>Baru</h1>',
         ]);
 
         $this->assertFalse($result['ok']);
-        $this->assertFalse($result['reloaded'], 'reload tidak boleh dipanggil bila config gagal ditulis');
         $this->assertTrue($result['rolled_back'], $result['error']);
-        $this->assertStringContainsString('simulasi gagal tulis config', $result['error']);
-        $this->assertSame('<h1>Lama</h1>', $this->content->read($id), 'konten lama harus pulih');
-        $this->assertSame(1, $this->reloader->calls);
-        $this->assertSame(3, $this->writer->calls, 'config lama harus ditulis ulang saat rollback');
-        $this->assertConfigContains($id, 'root ' . $this->root . '/' . $id . ';');
+        $this->assertSame([], $this->host->ops(ParkedFakeHost::OP_REVOKE), 'rollback ⇒ tidak boleh revoke');
+
+        $stored = $this->store->find($id);
+        $this->assertNotNull($stored);
+        $this->assertSame('lama.example.com', $stored['domain']);
+        $this->assertSame('active', $stored['ssl_status']);
+        $this->assertSame('2026-12-01T00:00:00+00:00', $stored['ssl_expires_at']);
     }
 
-    public function testUpdateHtmlToRedirectRollbackRestoresContentAndConfig(): void
-    {
-        $created = $this->createHtml('parked.example.com', '<h1>Lama</h1>');
-        $id = (string) $created['id'];
-        $this->reloader->result = ['ok' => false, 'error' => 'config invalid'];
-
-        $result = $this->manager->update($id, [
-            'domain' => 'parked.example.com',
-            'mode' => 'redirect',
-            'redirect_to' => 'https://tujuan.example',
-        ]);
-
-        $this->assertFalse($result['ok']);
-        $this->assertTrue($result['rolled_back'], $result['error']);
-        $this->assertSame('html', $this->store->find($id)['mode']);
-        $this->assertSame('<h1>Lama</h1>', $this->content->read($id));
-        $this->assertConfigContains($id, 'root ' . $this->root . '/' . $id . ';');
-        $this->assertStringNotContainsString(
-            'return 301',
-            (string) file_get_contents($this->conf . '/_parked_' . $id . '.conf')
-        );
-    }
-
-    public function testUpdateNonLocalEntryRejected(): void
+    /**
+     * Entri legacy `server_id='local'`: semua aksi tulis ditolak kebijakan,
+     * tanpa efek samping (store, konten, maupun job ke agent).
+     */
+    public function testUpdateLegacyLocalEntryIsRejectedWithoutSideEffects(): void
     {
         $entry = $this->store->create([
-            'domain' => 'parked.example.com',
+            'domain' => 'legacy.example.com',
             'mode' => 'html',
-            'server_id' => 'agent-7',
+            'server_id' => ServerStore::LOCAL_ID,
+            'ssl_status' => 'active',
         ]);
+        $id = (string) $entry['id'];
 
-        $result = $this->manager->update((string) $entry['id'], [
+        $result = $this->manager->update($id, [
             'domain' => 'baru.example.com',
             'mode' => 'html',
             'html' => '<p>x</p>',
         ]);
 
         $this->assertFalse($result['ok']);
-        $this->assertSame(ParkedDomainManager::LOCAL_ONLY_MESSAGE, $result['error']);
-        $stored = $this->store->find((string) $entry['id']);
-        $this->assertSame('parked.example.com', $stored['domain']);
-        $this->assertSame(0, $this->writer->calls);
-        $this->assertSame(0, $this->reloader->calls);
+        $this->assertStringContainsString('server lokal (legacy)', $result['error']);
+        $this->assertStringContainsString('hapus record tetap boleh', $result['error']);
+        $this->assertSame([], $this->host->calls);
+
+        $stored = $this->store->find($id);
+        $this->assertNotNull($stored);
+        $this->assertSame('legacy.example.com', $stored['domain']);
     }
 
     // ==================================================================
     // DELETE
     // ==================================================================
 
-    public function testDeleteSuccessRemovesConfigAndContent(): void
+    public function testDeleteRemovesVhostOnAgentAndRecord(): void
     {
         $created = $this->createHtml('parked.example.com', '<h1>Halo</h1>');
         $id = (string) $created['id'];
@@ -657,118 +679,93 @@ class ParkedDomainManagerTest extends TestCase
         $this->assertTrue($result['ok'], $result['error']);
         $this->assertTrue($result['reloaded']);
         $this->assertFalse($result['rolled_back']);
-        $this->assertSame(2, $this->reloader->calls);
         $this->assertNull($this->store->find($id));
-        $this->assertFileDoesNotExist($this->conf . '/_parked_' . $id . '.conf');
-        $this->assertFalse(is_link($this->enabled . '/_parked_' . $id . '.conf'));
         $this->assertDirectoryDoesNotExist($this->content->dirFor($id));
+
+        $removes = $this->host->ops(ParkedFakeHost::OP_REMOVE);
+        $this->assertCount(1, $removes);
+        $this->assertSame('parked.example.com', $removes[0]['domain']);
     }
 
-    public function testDeleteActiveSslEntryRevokesCertificate(): void
+    public function testDeleteActiveSslEntryRevokesCertificateOnAgent(): void
     {
         $created = $this->createHtml('parked.example.com', '<h1>Halo</h1>');
         $id = (string) $created['id'];
         $this->seedSsl($id, ['ssl_status' => 'active', 'ssl_expires_at' => '2026-12-01T00:00:00+00:00']);
 
-        $issuer = new ParkedFakeSslIssuer();
-        $result = $this->managerWithIssuer($issuer)->delete($id);
+        $result = $this->manager->delete($id);
 
         $this->assertTrue($result['ok'], $result['error']);
         $this->assertSame('', $result['error']);
-        $this->assertSame(['parked.example.com'], $issuer->revoked);
+        $revokes = $this->host->ops(ParkedFakeHost::OP_REVOKE);
+        $this->assertCount(1, $revokes);
+        $this->assertSame('parked.example.com', $revokes[0]['domain']);
         $this->assertNull($this->store->find($id));
-        $this->assertFileDoesNotExist($this->conf . '/_parked_' . $id . '.conf');
     }
 
-    public function testDeleteRevokesWhenCertificateExistsDespiteInactiveState(): void
+    public function testDeleteSkipsRevokeWhenSslNeverActive(): void
     {
         $created = $this->createHtml('parked.example.com', '<h1>Halo</h1>');
         $id = (string) $created['id'];
 
-        $issuer = new ParkedFakeSslIssuer();
-        $issuer->certExistsResult = true;
-        $result = $this->managerWithIssuer($issuer)->delete($id);
+        $result = $this->manager->delete($id);
 
         $this->assertTrue($result['ok'], $result['error']);
-        $this->assertSame(['parked.example.com'], $issuer->revoked);
-        $this->assertSame(1, $issuer->certExistsCalls);
+        $this->assertSame([], $this->host->ops(ParkedFakeHost::OP_REVOKE));
     }
 
-    public function testDeleteSslRevokeFailureKeepsDeletionAndWarns(): void
+    public function testDeleteRevokeFailureKeepsDeletionAndWarns(): void
     {
         $created = $this->createHtml('parked.example.com', '<h1>Halo</h1>');
         $id = (string) $created['id'];
         $this->seedSsl($id, ['ssl_status' => 'active']);
+        $this->host->revokeError = new RuntimeException('certbot revoke gagal (test)');
 
-        $issuer = new ParkedFakeSslIssuer();
-        $issuer->revokeError = new RuntimeException('certbot revoke gagal (test)');
-        $result = $this->managerWithIssuer($issuer)->delete($id);
+        $result = $this->manager->delete($id);
 
         $this->assertTrue($result['ok'], 'kegagalan revoke tidak membatalkan penghapusan');
         $this->assertStringContainsString('PERINGATAN', $result['error']);
         $this->assertStringContainsString('parked.example.com', $result['error']);
         $this->assertNull($this->store->find($id));
-        $this->assertFileDoesNotExist($this->conf . '/_parked_' . $id . '.conf');
     }
 
-    public function testDeleteReloadFailureDoesNotRevokeAndRestoresEntry(): void
+    public function testDeleteVhostFailureKeepsRecord(): void
     {
         $created = $this->createHtml('parked.example.com', '<h1>Halo</h1>');
         $id = (string) $created['id'];
-        $this->seedSsl($id, [
-            'ssl_status' => 'active',
-            'ssl_stage' => 'issued',
-            'ssl_expires_at' => '2026-12-01T00:00:00+00:00',
-        ]);
-        $this->reloader->result = ['ok' => false, 'error' => 'nginx menolak config'];
-
-        $issuer = new ParkedFakeSslIssuer();
-        $result = $this->managerWithIssuer($issuer)->delete($id);
-
-        $this->assertFalse($result['ok']);
-        $this->assertTrue($result['rolled_back'], $result['error']);
-        $this->assertSame([], $issuer->revoked, 'reload gagal ⇒ tidak boleh revoke');
-
-        $stored = $this->store->find($id);
-        $this->assertNotNull($stored, 'entri harus dipulihkan');
-        $this->assertSame('active', $stored['ssl_status']);
-        $this->assertSame('2026-12-01T00:00:00+00:00', $stored['ssl_expires_at']);
-        $this->assertConfigContains($id, 'server_name parked.example.com;');
-    }
-
-    public function testDeleteReloadFailureRestoresEntryAndConfig(): void
-    {
-        $created = $this->createHtml('parked.example.com', '<h1>Halo</h1>');
-        $id = (string) $created['id'];
-        $this->reloader->result = ['ok' => false, 'error' => 'nginx menolak config'];
+        $this->host->removeError = new RuntimeException('agent tidak terjangkau');
 
         $result = $this->manager->delete($id);
 
         $this->assertFalse($result['ok']);
-        $this->assertFalse($result['reloaded']);
-        $this->assertTrue($result['rolled_back'], $result['error']);
-        $this->assertStringContainsString('nginx menolak config', $result['error']);
-        $this->assertNotNull($this->store->find($id), 'entri harus dipulihkan');
-        $this->assertConfigContains($id, 'root ' . $this->root . '/' . $id . ';');
+        $this->assertStringContainsString('agent tidak terjangkau', $result['error']);
+        $this->assertNotNull($this->store->find($id), 'record dipertahankan selama vhost masih ada');
         $this->assertSame('<h1>Halo</h1>', $this->content->read($id));
-        $this->assertSame(2, $this->reloader->calls);
     }
 
-    public function testDeleteNonLocalEntryRejected(): void
+    /**
+     * Legacy `local`: **hapus record tetap boleh** — tanpa job ke agent, dengan
+     * catatan bahwa vhost host dashboard tidak ikut dihapus.
+     */
+    public function testDeleteLegacyLocalEntryRemovesRecordWithoutTouchingHost(): void
     {
         $entry = $this->store->create([
-            'domain' => 'parked.example.com',
-            'mode' => 'redirect',
-            'redirect_to' => 'https://tujuan.example',
-            'server_id' => 'agent-7',
+            'domain' => 'legacy.example.com',
+            'mode' => 'html',
+            'server_id' => ServerStore::LOCAL_ID,
+            'ssl_status' => 'active',
         ]);
+        $id = (string) $entry['id'];
+        $this->content->write($id, '<h1>legacy</h1>');
 
-        $result = $this->manager->delete((string) $entry['id']);
+        $result = $this->manager->delete($id);
 
-        $this->assertFalse($result['ok']);
-        $this->assertSame(ParkedDomainManager::LOCAL_ONLY_MESSAGE, $result['error']);
-        $this->assertNotNull($this->store->find((string) $entry['id']));
-        $this->assertSame(0, $this->reloader->calls);
+        $this->assertTrue($result['ok'], $result['error']);
+        $this->assertNull($this->store->find($id));
+        $this->assertDirectoryDoesNotExist($this->content->dirFor($id));
+        $this->assertSame([], $this->host->calls, 'entri legacy tidak boleh menyentuh host/agent');
+        $this->assertStringContainsString('TIDAK dihapus', $result['error']);
+        $this->assertStringContainsString('sertifikat entri legacy tidak dicabut', $result['error']);
     }
 
     public function testDeleteUnknownEntryReportsClearError(): void
@@ -777,7 +774,7 @@ class ParkedDomainManagerTest extends TestCase
 
         $this->assertFalse($result['ok']);
         $this->assertStringContainsString('tidak ditemukan', $result['error']);
-        $this->assertSame(0, $this->reloader->calls);
+        $this->assertSame([], $this->host->calls);
     }
 
     // ==================================================================
@@ -789,30 +786,43 @@ class ParkedDomainManagerTest extends TestCase
      */
     private function createHtml(string $domain, string $html): array
     {
-        $result = $this->manager->create(['domain' => $domain, 'mode' => 'html', 'html' => $html]);
+        $result = $this->manager->create([
+            'domain' => $domain,
+            'mode' => 'html',
+            'html' => $html,
+            'server_id' => self::AGENT,
+        ]);
         $this->assertTrue($result['ok'], $result['error']);
 
         return $result['created'][0];
     }
 
-    /**
-     * Manager dengan issuer fake (parameter baru opsional, paling akhir).
-     */
-    private function managerWithIssuer(SslIssuer $issuer): ParkedDomainManager
+    private function managerWith(ParkedVhostOps $host): ParkedDomainManager
     {
         return new ParkedDomainManager(
             $this->store,
             $this->apps,
-            $this->reloader,
-            $this->writer,
             $this->content,
-            $issuer
+            $host,
+            new ServerResolver($this->servers)
         );
+    }
+
+    private function insertServer(string $id, string $kind): void
+    {
+        $this->servers->create([
+            'id' => $id,
+            'name' => $id,
+            'kind' => $kind,
+            'enabled' => true,
+            'status' => 'online',
+        ]);
+        ServerResolver::forgetMemo();
     }
 
     /**
      * Tulis state SSL langsung ke store (mensimulasikan worker SSL yang sudah
-     * menerbitkan sertifikat).
+     * menerbitkan sertifikat di agent).
      *
      * @param array<string,mixed> $fields
      */
@@ -823,21 +833,6 @@ class ParkedDomainManagerTest extends TestCase
                 $row[$key] = $value;
             }
         });
-    }
-
-    private function assertConfigContains(string $id, string $needle): void
-    {
-        $path = $this->conf . '/_parked_' . $id . '.conf';
-        $this->assertFileExists($path);
-        $this->assertStringContainsString($needle, (string) file_get_contents($path));
-    }
-
-    private function assertEnabled(string $id): void
-    {
-        $file = $this->conf . '/_parked_' . $id . '.conf';
-        $link = $this->enabled . '/_parked_' . $id . '.conf';
-        $this->assertTrue(is_link($link), 'config harus di-symlink ke sites-enabled');
-        $this->assertSame($file, readlink($link));
     }
 
     private static function rmTree(string $path): void

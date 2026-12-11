@@ -170,6 +170,62 @@ final class AgentJobRunner extends AgentService
         return $this->postJob($op, $body, $target, $logger);
     }
 
+    /**
+     * Jalankan op tingkat server **sinkron**: kirim job, polling sampai
+     * `done`/`error`, kembalikan rekaman job final (termasuk `result` bila op
+     * melaporkannya).
+     *
+     * Dipakai aksi domain parkir fase 5c (`parked_nginx_write` dkk.) —
+     * tulis/hapus vhost cepat, sedangkan penerbitan sertifikat panjang
+     * dijalankan dari worker `cli/parked-ssl.php` (bukan dari request HTTP).
+     *
+     * Fail-fast: op di luar {@see DeployWorkerLauncher::SERVER_OPS}, target
+     * yang tidak sah, dan agen yang **sudah** melaporkan `capabilities` tanpa
+     * op ini (versi lama) ditolak sebelum satu pun panggilan HTTP.
+     *
+     * @param array<string,mixed> $payload field payload sempit op (tanpa `op`/`target`)
+     * @return array<string,mixed> rekaman job final dari agent
+     *
+     * @throws RuntimeException op/target tidak sah atau job gagal di agent
+     * @throws AgentError       gerbang versi/kapabilitas agen menolak op ini
+     */
+    public function serverOpJob(string $op, string $target, array $payload = [], ?callable $logger = null): array
+    {
+        $op = trim($op);
+        if (!in_array($op, DeployWorkerLauncher::SERVER_OPS, true)) {
+            throw new RuntimeException(
+                $this->label() . ': op "' . $op . '" bukan op tingkat server yang dikenal ('
+                . implode('|', DeployWorkerLauncher::SERVER_OPS) . ').'
+            );
+        }
+
+        $target = trim($target);
+        if (preg_match(AgentContext::ID_PATTERN, $target) !== 1) {
+            throw new RuntimeException($this->label() . ': target op tingkat server tidak sah.');
+        }
+
+        AgentVersionGate::assertCompatible($this->ctx->server, $op);
+
+        $body = $payload;
+        $body['op'] = $op;
+        $body['target'] = $target;
+
+        $data = $this->ctx->client->post('/jobs', $body);
+        $jobId = trim((string) ($data['job_id'] ?? $data['data']['job_id'] ?? ''));
+        if (preg_match(AgentContext::ID_PATTERN, $jobId) !== 1) {
+            throw AgentError::badResponse(
+                $this->label() . ': agent tidak mengembalikan `job_id` yang valid untuk op `' . $op . '`.'
+            );
+        }
+
+        $offset = $this->initialOffset($data, $target, $logger);
+        if ($logger !== null) {
+            $logger('agent', "Job `{$op}` dikirim ke {$this->label()} (job {$jobId}, target {$target}).");
+        }
+
+        return $this->pollJob($jobId, $op, $offset, $logger);
+    }
+
     /** Kirim satu job ke agent, kembalikan id + offset log awal (dipakai `AgentBackupOps`). */
     public function postJob(string $op, array $body, string $logKey, ?callable $logger): array
     {

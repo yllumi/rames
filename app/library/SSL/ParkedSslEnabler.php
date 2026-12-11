@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace app\library\SSL;
 
+use app\library\Domain\ParkedTargetPolicy;
 use app\library\Storage\ParkedDomainStore;
 use Throwable;
 
@@ -14,15 +15,20 @@ use Throwable;
  * Controller hanya memanggil {@see self::enable()} lalu memetakan hasilnya ke
  * flash/JSON; seluruh validasi & efek samping ada di sini:
  *   1. entri parkir harus ada;
- *   2. domain harus publik (`SslIssuer::isPublicDomain`) — domain `.local`/IP
+ *   2. **kebijakan penempatan**: entri legacy `server_id='local'` ditolak
+ *      (dashboard tidak lagi menerbitkan sertifikat di host ini —
+ *      {@see ParkedTargetPolicy::assertWritable()});
+ *   3. domain harus publik (`SslIssuer::isPublicDomain`) — domain `.local`/IP
  *      tidak bisa menerima sertifikat Let's Encrypt;
- *   3. status `active`/`pending` tidak diproses ulang (info, bukan error);
- *   4. status entri diset `pending` + `ssl_stage='queued'` **sebelum** enqueue;
- *   5. permintaan masuk antrean SSL global (`ssl_jobs`); gagal enqueue ⇒ status
+ *   4. status `active`/`pending` tidak diproses ulang (info, bukan error);
+ *   5. status entri diset `pending` + `ssl_stage='queued'` **sebelum** enqueue;
+ *   6. permintaan masuk antrean SSL global (`ssl_jobs`); gagal enqueue ⇒ status
  *      `failed` + `ssl_error` (tombol Retry muncul).
  *
  * Sertifikat TIDAK diterbitkan di sini dan tidak paralel: antrean menjalankan
  * satu job pada satu waktu (certbot lock global + rate limit Let's Encrypt).
+ * Worker antrean (`cli/parked-ssl.php`) menjalankan penerbitan **di server
+ * agent** pemilik entri ({@see ParkedSslIssuer} → `parked_ssl_issue`).
  *
  * Seam uji `?SslQueue $queue` menggantikan antrean nyata (basis data temp)
  * sehingga tes tidak pernah menjalankan certbot. Store bisa disuntikkan agar
@@ -56,6 +62,17 @@ final class ParkedSslEnabler
         }
 
         $domain = strtolower(trim((string) ($entry['domain'] ?? '')));
+
+        // Gerbang kebijakan fase 5c: entri legacy server lokal tidak boleh
+        // menerbitkan/memperbarui sertifikat (dashboard tidak lagi menjalankan
+        // certbot atau menulis Nginx). Ditolak SEBELUM status `pending`/enqueue
+        // supaya tidak ada job yang pasti gagal di antrean.
+        try {
+            ParkedTargetPolicy::assertWritable($entry, 'parked_ssl_issue');
+        } catch (Throwable $e) {
+            return $this->rejected($e->getMessage(), 'rejected', $domain);
+        }
+
         if (!SslIssuer::isPublicDomain($domain)) {
             return $this->rejected(
                 "Domain {$domain} bukan domain publik — SSL otomatis tidak didukung (mis. TLD .local).",

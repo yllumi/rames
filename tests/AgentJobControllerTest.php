@@ -11,6 +11,7 @@ use app\library\Agent\AgentJobStore;
 use app\library\Deploy\DeployCanceller;
 use app\library\Deploy\DeployLog;
 use app\library\Deploy\DeployWorkerLauncher;
+use app\library\Domain\ParkedJobPayload;
 use app\library\Git\GitService;
 use app\library\Storage\AppStore;
 use app\library\Storage\ServerStore;
@@ -647,6 +648,149 @@ class AgentJobControllerTest extends TestCase
         $this->assertSame([], $this->jobs->all(), 'payload cacat tidak boleh mencatat job');
     }
 
+    /**
+     * Op domain parkir (fase 5c) menolak payload cacat **sebelum** job dicatat:
+     * target wajib id entri (`pd_` + 12 hex) dan metadata entri wajib sah.
+     * Rekaman job tidak boleh memuat nilai mentah payload.
+     */
+    public function testParkedOpsAreRejectedWhenPayloadIsIncomplete(): void
+    {
+        $cases = [
+            'tanpa target' => ['op' => 'parked_nginx_write'],
+            'target bukan id entri' => ['op' => 'parked_nginx_write', 'target' => '..%2fetc'],
+            'tanpa domain' => ['op' => 'parked_nginx_write', 'target' => 'pd_0123456789ab'],
+            'mode tak dikenal' => [
+                'op' => 'parked_nginx_write',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'parkir.example.test',
+                'parked_mode' => 'pwn',
+            ],
+            'redirect tanpa target' => [
+                'op' => 'parked_nginx_write',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'parkir.example.test',
+                'parked_mode' => 'redirect',
+            ],
+            'redirect code tak sah' => [
+                'op' => 'parked_ssl_issue',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'parkir.example.test',
+                'parked_mode' => 'redirect',
+                'parked_redirect_to' => 'https://ok.example',
+                'parked_redirect_code' => 308,
+            ],
+            'domain tak sah' => [
+                'op' => 'parked_ssl_revoke',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'bukan domain',
+            ],
+            // Op hapus juga wajib domain (kontrak `{target, domain}`) — tanpa
+            // domain agent tidak tahu vhost mana yang dilaporkan dihapus.
+            'hapus tanpa domain' => [
+                'op' => 'parked_nginx_remove',
+                'target' => 'pd_0123456789ab',
+            ],
+            'hapus domain tak sah' => [
+                'op' => 'parked_nginx_remove',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'https://bukan-fqdn/path',
+            ],
+        ];
+
+        foreach ($cases as $label => $payload) {
+            [$status, , $body, $raw] = $this->decode($this->controller->create(
+                $this->request('POST', '/jobs', json_encode($payload))
+            ));
+
+            $this->assertSame(400, $status, $label);
+            $this->assertSame(1, $body['code'], $label);
+            $this->assertSame('invalid_request', $body['reason'], $label);
+            $this->assertStringNotContainsString('agt_rahasia', $raw);
+        }
+
+        $this->assertSame([], $this->spawned, 'payload cacat tidak boleh meluncurkan worker');
+        $this->assertSame([], $this->jobs->all(), 'payload cacat tidak boleh mencatat job');
+    }
+
+    /**
+     * Regresi fase 5c: `parked_nginx_remove` **hanya** butuh `{domain}` (tanpa
+     * `parked_mode`/redirect/HTML) — domain tervalidasi wajib **ikut tercatat**
+     * di rekaman job, bukan dibuang.
+     *
+     * Sebelum perbaikan, controller menyimpan `{target}` saja; worker agent lalu
+     * memanggil `ParkedJobPayload::entry()` tanpa mode & gagal, sehingga
+     * `ParkedDomainManager::delete()` entri agent selalu menolak menghapus
+     * vhost. Domain dinormalisasi (`Parkir.Example.Test.` ⇒
+     * `parkir.example.test`) sebelum masuk rekaman/respons.
+     */
+    public function testParkedRemoveRecordsValidatedDomainAndReportsIt(): void
+    {
+        [$status, , $body] = $this->decode($this->controller->create(
+            $this->request('POST', '/jobs', json_encode([
+                'op' => 'parked_nginx_remove',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'Parkir.Example.Test.',
+            ]))
+        ));
+
+        $this->assertSame(200, $status, json_encode($body));
+        $jobId = (string) ($body['job_id'] ?? '');
+        $this->assertNotSame('', $jobId);
+
+        $record = $this->jobs->find($jobId);
+        $this->assertNotNull($record);
+        $this->assertSame(
+            ['target' => 'pd_0123456789ab', 'domain' => 'parkir.example.test'],
+            $record['payload'],
+            'payload op hapus = target + domain tervalidasi (tanpa mode/redirect/HTML)'
+        );
+
+        // `GET /jobs/{id}` memuat domain sah yang akan/sudah dihapus.
+        [$status, , $shown] = $this->decode($this->controller->show($this->request('GET', '/jobs/' . $jobId), $jobId));
+        $this->assertSame(200, $status);
+        $this->assertSame('parked_nginx_remove', $shown['job']['op']);
+        $this->assertSame('parkir.example.test', $shown['job']['domain']);
+
+        $this->assertCount(1, $this->spawned, 'worker agent tetap diluncurkan untuk op hapus');
+    }
+
+    /**
+     * Regresi fase 5c (temuan Tinggi): `parked_ssl_revoke` kini berbagi kontrak
+     * sempit `{target, domain}` dengan op hapus — agent **tidak** merender vhost
+     * saat revoke, jadi metadata mode/redirect tidak pernah dituntut.
+     *
+     * Sebelum perbaikan, controller menyimpan `parked_mode`/`parked_ssl_active`
+     * untuk revoke karena `ParkedJobPayload::entry()` dipakai — membuat revoke
+     * bergantung pada metadata render yang tidak relevan (dan agent menulis
+     * ulang vhost: vhost basi setelah delete, `server_name` lama setelah rename).
+     */
+    public function testParkedRevokeRecordsOnlyTargetAndDomain(): void
+    {
+        [$status, , $body] = $this->decode($this->controller->create(
+            $this->request('POST', '/jobs', json_encode([
+                'op' => 'parked_ssl_revoke',
+                'target' => 'pd_0123456789ab',
+                'domain' => 'Parkir.Example.Test.',
+            ]))
+        ));
+
+        $this->assertSame(200, $status, json_encode($body));
+        $jobId = (string) ($body['job_id'] ?? '');
+        $this->assertNotSame('', $jobId);
+
+        $record = $this->jobs->find($jobId);
+        $this->assertNotNull($record);
+        $this->assertSame('parked_ssl_revoke', $record['op']);
+        $this->assertSame(
+            ['target' => 'pd_0123456789ab', 'domain' => 'parkir.example.test'],
+            $record['payload'],
+            'payload revoke = target + domain tervalidasi (tanpa mode/redirect/SSL-active)'
+        );
+        $this->assertArrayNotHasKey('parked_mode', $record['payload']);
+        $this->assertArrayNotHasKey('parked_ssl_active', $record['payload']);
+        $this->assertCount(1, $this->spawned, 'worker agent diluncurkan untuk op revoke');
+    }
+
     public function testSelfUpdateIsRefusedWhenControlPlaneIsTooOld(): void
     {
         [$status, , $body] = $this->decode($this->controller->create($this->request('POST', '/jobs', json_encode([
@@ -960,7 +1104,9 @@ class AgentJobControllerTest extends TestCase
                 // (tidak ada proyeksi app/artefak).
                 $payload = [
                     'op' => $op,
-                    'target' => $op === 'template_pull' ? self::TEMPLATE_SLUG : ($op === 'restore_archived' ? 'demo_data' : 'agent'),
+                    'target' => $op === 'template_pull'
+                        ? self::TEMPLATE_SLUG
+                        : ($op === 'restore_archived' ? 'demo_data' : 'agent'),
                 ];
                 if ($op === 'self_update') {
                     $payload['update_mode'] = 'update';
@@ -969,6 +1115,22 @@ class AgentJobControllerTest extends TestCase
                 if ($op === 'restore_archived') {
                     $payload['snapshot'] = 'abcdef12';
                     $payload['target_name'] = 'demo_data_restored';
+                }
+                if (in_array($op, AgentJobController::PARKED_OPS, true)) {
+                    // Op domain parkir (fase 5c): target = id entri, payload =
+                    // `{target, domain}` untuk op tanpa render vhost
+                    // (remove/revoke) atau metadata entri lengkap untuk op yang
+                    // merender vhost (write/issue) — satu pintu
+                    // `ParkedJobPayload::needsEntry()`.
+                    $payload['target'] = 'pd_0123456789ab';
+                    $payload['domain'] = 'parkir.example.test';
+                    if (ParkedJobPayload::needsEntry($op)) {
+                        $payload['parked_mode'] = 'html';
+                        $payload['parked_ssl_active'] = false;
+                    }
+                    if ($op === 'parked_nginx_write' || $op === 'parked_ssl_issue') {
+                        $payload['parked_html'] = '<h1>Parkir</h1>';
+                    }
                 }
             } else {
                 $payload = [
