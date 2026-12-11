@@ -645,7 +645,7 @@ Finalize/penghapusan sumber otomatis **belum ada**. Setelah verifikasi data + DN
 
 ### Konsolidasi app dari agent ke local (host yang sama)
 
-Fitur `localize` (SPECS §8m.17, alur §5.49): mengubah app milik server **agent** yang berjalan di **Docker daemon yang sama** dengan dashboard menjadi app `local` — setara app baru dashboard. Named volume **tidak dipindahkan**: nama project compose tidak berubah, sehingga volume lama otomatis dipakai deploy lokal. Yang di-snapshot hanya **berkas bind**. Downtime terjadwal; volume **tidak pernah** dihapus.
+Fitur `localize` (SPECS §8m.17, alur §5.49): mengubah app milik server **agent** yang berjalan di **Docker daemon yang sama** dengan dashboard menjadi app `local` — setara app baru dashboard. Named volume **tidak dipindahkan**: nama project compose tidak berubah, sehingga volume lama otomatis dipakai deploy lokal. Berkas yang dipindahkan adalah **seluruh direktori app** (`include_app_dir=true`; `.git` dikecualikan, `node_modules`/`.next`/`vendor` ikut) — bukan hanya daftar bind, karena root app agent berbeda dari root app lokal meski host/daemon sama. Downtime terjadwal; volume **tidak pernah** dihapus.
 
 **Kapan dipakai.** Setelah dashboard dipulihkan ke server C sementara server lama (A) masih menjalankan container app di **host yang sama** (pola [Restore dashboard ke server baru](#restore-dashboard-ke-server-baru-relokasi) + [claim](#jadikan-server-lama-a-agent-lalu-claim-app-nya)): claim hanya menyelaraskan record, container/volume tetap di A. `localize` memindahkan app itu ke scope `local` **tanpa** menyalin volume. Untuk app di host **berbeda**, gunakan [migrate](#memindahkan-app-antar-server-beserta-data).
 
@@ -653,9 +653,13 @@ Fitur `localize` (SPECS §8m.17, alur §5.49): mengubah app milik server **agent
 
 - Dashboard dan agent berbagi Docker Engine. `localize` membuktikannya lewat (a) nama container project lokal == `containers[].container_name` state agent, dan (b) nama volume project lokal == `GET /volumes?project=` agent. Tidak terbukti ⇒ app ditolak **tanpa efek samping**.
 - Server agent aktif (`enabled`), `base_url` sah, dan **Test connection** sudah dijalankan setelah upgrade terakhir — dukungan op `migration_push`/`migration_pull` dibaca dari capability registry (`migration_push`), bukan ditebak.
+- **Versi agent mendukung `include_app_dir` (WAJIB).** `localize` mengirim `include_app_dir=true` pada push (seluruh direktori app). Field ini **belum punya gate kapabilitas/versi** — Test connection hanya membuktikan op `migration_push` ada. Agent lama mengabaikannya dan menjalankan mode bind-only; hasilnya `files.status=skipped`/snapshot kosong dan `LocalizeService::assertFilesTransferred()` **fail-fast tepat setelah push** dengan pesan **"Agent &lt;id&gt; melewati pengiriman berkas app (status: skipped) — agent kemungkinan masih versi lama (belum mendukung include_app_dir)…"** — app agent di-start kembali, tidak ada switch/pull/deploy. Perbarui agent + jalankan **Test connection**, lalu uji satu app dulu. **Jangan menormalkan `skipped`** sebagai hasil wajar.
 - Repo migrasi dashboard terkonfigurasi (`RESTIC_MIGRATION_REPOSITORY` + passphrase, lihat [migrate](#memindahkan-app-antar-server-beserta-data) langkah 1–2) dan agent memakai repo/passphrase miliknya sendiri.
+- **Ukuran snapshot**: seluruh direktori app ikut (`.git` dikecualikan; `node_modules`/`.next`/`vendor` **ikut**). Pastikan ruang repo migrasi & waktu push/pull memadai — pertimbangkan membersihkan artefak build sebelum menjalankan `localize` pada app besar.
 - App managed (`origin` bukan `folder`/`imported`), tidak sibuk (`status=deploying`, `stage=migration|localizing`), dan tidak bentrok nama app/domain/prefix container di scope `local`.
-- Tidak ada bind di luar direktori app — diperiksa saat push; bila ada, push gagal **sebelum** switch dan app agent di-start kembali.
+- Tidak ada bind di luar direktori app — diperiksa saat push (berlaku juga pada mode direktori penuh); bila ada, push gagal **sebelum** switch dan app agent di-start kembali.
+
+**0. Setelah memperbarui agent (sekali per server).** Recreate/upgrade agent, lalu jalankan **Test connection** di halaman server supaya capability `migration_push`/`migration_pull` terbaca ulang. Belum ada penanda `include_app_dir` di `capabilities`, jadi bukti praktisnya adalah hasil langkah 2: push harus `status=ok` dengan `paths=[""]` dan `snapshot` terisi; bila agent masih lama, `localize` berhenti dengan pesan **"agent kemungkinan masih versi lama …"** (lihat prasyarat).
 
 **1. Dry-run (bukti same-host + rencana port, tanpa tulis/hapus).**
 
@@ -673,7 +677,7 @@ Periksa keluaran: daftar `container` dan `volume` yang dibuktikan sama, rencana 
 docker exec rames-webman php cli/relocate.php localize --server=<server_id>
 ```
 
-Urutan internal: stop app di agent → `migration_push` **files-only** → pindah `server_id=local` (`status=unknown`, `stage=localizing`, `containers=[]`, `host_ports` dihapus; metadata domain/SSL/env/limits/prefix dipertahankan) → hapus container sumber **tanpa volume** → pull berkas ke direktori app lokal → alokasi host port dari rentang server `local` + tulis override → deploy lokal (vhost baru) → verifikasi `running` + tarik state → remap entri backup ke scope `local`.
+Urutan internal: stop app di agent → `migration_push` **files-only + seluruh direktori app** (`include_volumes=false, include_app_dir=true`) → pindah `server_id=local` (`status=unknown`, `stage=localizing`, `containers=[]`, `host_ports` dihapus; metadata domain/SSL/env/limits/prefix dipertahankan) → hapus container sumber **tanpa volume** → pull berkas (`include_app_dir=true`: `--target /`, `--include /data`, tanpa `--delete`) ke direktori app lokal → alokasi host port dari rentang server `local` + tulis override → deploy lokal (vhost baru) → verifikasi `running` + tarik state → remap entri backup ke scope `local`.
 
 Exit code: **0** sukses/`--dry-run` (app `skipped` bukan kegagalan), **1** bila ada app `failed` (termasuk yang sudah di-rollback), **2** untuk masalah konfigurasi (tanpa `--server`, server tak dikenal/bukan agent/`local`, capability belum dilaporkan, repo migrasi belum dikonfigurasi, setup lock gagal).
 
@@ -681,16 +685,16 @@ Exit code: **0** sukses/`--dry-run` (app `skipped` bukan kegagalan), **1** bila 
 
 - CLI mencetak `status: done`, container, dan port (`41100→80`); warning `host_ports disesuaikan …` berarti vhost mungkin perlu ditulis ulang/reload.
 - Dashboard: app berstatus `running`, server **Lokal**, domain/SSL masih sama seperti sebelumnya.
-- Uji data: isi database/unggahan app (volume lama), berkas bind di direktori app (`apps/<nama>/…`), dan log deploy lokal.
+- Uji data: isi database/unggahan app (volume lama), berkas direktori app (`apps/<nama>/…` — `docker-compose.yml`/base compose **wajib ada** setelah pull; `.git` tidak ikut), dan log deploy lokal. Bandingkan daftar berkas dengan direktori app di server agent bila perlu.
 - Uji HTTP: `curl -H 'Host: <domain>' http://127.0.0.1:<host_port>/` (DNS belum berubah) atau buka domain setelah DNS mengarah ke host ini.
 - Backup: entri seleksi/riwayat volume app kini memakai kunci scope `local` (nama volume tanpa prefiks `{serverId}::`). Bila ada warning `target_exists`/`app_mismatch`, entri lama **tidak** ditimpa — tinjau manual di `/backups`.
 - Rekaman: `runtime/relocate/localize/<runId>.json` + `.log`.
 
-**4. Bila gagal.** Kegagalan **sebelum** switch: app agent di-start kembali, record utuh. Kegagalan **setelah** switch: rollback — `server_id` kembali, state + `host_ports` asli dipulihkan, container lokal dihapus **tanpa volume**, agent di-deploy + di-start, state agent ditarik. Direktori app lokal **tidak** dihapus (pada host yang sama ia bisa berisi data bind app agent).
+**4. Bila gagal.** Kegagalan **saat push** (termasuk fail-fast `skipped`/snapshot kosong dari agent lama): app agent di-start kembali, record `error` tanpa switch (`rolled_back=false`). Kegagalan **sebelum** switch lainnya: app agent di-start kembali, record utuh. Kegagalan **setelah** switch (termasuk fail-fast pull `skipped`): rollback — `server_id` kembali, state + `host_ports` asli dipulihkan, container lokal dihapus **tanpa volume**, agent di-deploy + di-start, state agent ditarik. Direktori app lokal **tidak** dihapus (pada host yang sama ia bisa berisi data bind app agent).
 
 **5. Setelah semua app dilokalkan.** Proyeksi/artefak app di sisi agent tidak dibersihkan otomatis (finalize belum ada), dan repo migrasi mungkin memuat snapshot berkas sisa. Bila agent akan dipensiunkan, bersihkan proyeksi/artefaknya secara manual — **jangan** menghapus volume project di host itu sampai app `local` terbukti sehat dan backup terbaru ada.
 
-> **DILARANG** menjalankan `docker compose down -v` atau `docker volume rm` pada project app kapan pun selama/setelah `localize`. Volume itu **bukan** salinan — ia satu-satunya data app dan dipakai ulang project lokal. Snapshot migrasi `localize` hanya berisi berkas bind.
+> **DILARANG** menjalankan `docker compose down -v` atau `docker volume rm` pada project app kapan pun selama/setelah `localize`. Volume itu **bukan** salinan — ia satu-satunya data app dan dipakai ulang project lokal. Snapshot migrasi `localize` hanya berisi **berkas direktori app** (`include_app_dir=true`), **bukan** isi named volume.
 
 ### Menyatukan repo restic ke satu zone/prefix
 
