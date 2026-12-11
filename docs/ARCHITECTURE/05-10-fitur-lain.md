@@ -42,7 +42,9 @@ Tiga jalur pasca-create (simpan/import/upload) berbagi satu sumber data (`apps.j
 
 ## 5.38 Domain Parking (halaman `/domains`)
 
-Entitas **global di luar app**: FQDN yang tidak punya container dan tidak lewat deploy. Satu entri = satu `server_name` Nginx entah menyajikan **halaman statis** (`mode=html`) atau **redirect** (`mode=redirect`, 301/302). Sejak penggabungan, `/domains` adalah **satu halaman domain + SSL** dengan dua tab: **Semua Domain** (tabel app + parkir + aksi SSL) dan **Domain Parkir** (CRUD). Spesifikasi produk & batasan fase 1: `SPECS.md` §8j.
+Entitas **global di luar app**: FQDN yang tidak punya container dan tidak lewat deploy. Satu entri = satu `server_name` Nginx entah menyajikan **halaman statis** (`mode=html`) atau **redirect** (`mode=redirect`, 301/302). Sejak penggabungan, `/domains` adalah **satu halaman domain + SSL** dengan dua tab: **Semua Domain** (tabel app + parkir + aksi SSL) dan **Domain Parkir** (CRUD). Spesifikasi produk: `SPECS.md` §8j; penempatan per server agent (Fase 5c) dirinci di §5.38a/§5.52.
+
+**Kebijakan Fase 5c**: registrasi/perubahan domain parkir **wajib** menunjuk server `kind=agent` (`server_id` dipilih di form create; tidak bisa dipindah setelah dibuat). Entri lama `server_id='local'` tetap tampil tetapi **read-only** — hanya hapus record yang diizinkan. Dashboard tidak lagi menulis vhost/konten atau menjalankan certbot di host-nya sendiri untuk entri mana pun.
 
 **Alur end-to-end** (`app/controller/DomainController.php`):
 
@@ -51,51 +53,78 @@ GET /domains / GET /api/domains/status            # terbuka semua user login
   → table(): AppAccess::visible(AppStore->all())   # baris app yang boleh dilihat
              + (isAdmin ? ParkedDomainStore->all() : [])   # baris parkir admin-only
   → SslDomainRows::appRows()/parkedRows() → decorateRows()
-       # can_ssl (AppAccess::can('ssl') | admin), form_url, ajax_url, source; objek `app` DIBUANG
+       # can_ssl, can_write, server_label, policy_note, form_url, ajax_url, source; objek `app` DIBUANG
   → DomainFilter::apply(rows|parked, ?domain=)   # filter SETELAH otorisasi (kedua tab)
   → view domain/index: rows, domains, isAdmin, tab(all|parking), active,
                        maxHtmlBytes, appDomain, errors, sslSupported,
-                       filter, filterActive
+                       filter, filterActive, servers, hasAgent
 
 POST /domains* / POST /domains/parked/{id}/ssl     # admin-only
   → DomainController::guard()            # non-admin ⇒ 404 SEBELUM I/O
-  → [create/update] inputFrom() + applyHtmlUpload()   # html_file menimpa textarea
+  → [create/update] inputFrom() + applyHtmlUpload()   # html_file menimpa textarea; create + server_id
   → ParkedDomainManager::create()/update()/delete()
+       ├─ ParkedTargetPolicy             # target wajib agent; entri legacy read-only (delete record tetap boleh)
        ├─ normalizeInput()               # ParkedDomainValidator: domain/mode/html/redirect(+code)
        ├─ assertDomainAvailable()        # AppStore + ParkedDomainStore: konflik dua arah (SPECS §8j.5)
-       ├─ ParkedDomainContent::ensureWritable()/write()/remove()   # {PARKED_ROOT}/{id}/index.html
+       ├─ ParkedDomainContent::write()   # SALINAN control plane {PARKED_ROOT}/{id}/index.html (sumber form edit)
        ├─ ParkedDomainStore::create()/update()/delete()            # tabel parked_domains (termasuk ssl_*)
-       ├─ ParkedNginxConfig::write()/remove()                      # _parked_{id}.conf + symlink
-       └─ NginxReloader::reload()        # `nginx -t` seluruh host + reload, TEPAT SEKALI
-  → sukses: flash + redirect /domains | gagal validasi: form ulang (200) / JSON 422 (AJAX)
+       └─ AgentParkedOps::write()/remove()/issueSsl()/revokeSsl()  # job agent (ParkedVhostOps)
+            → AgentDeployer::runServerOp() → POST /jobs server agent
+                 → worker cli/deploy.php mode parked_nginx_write|parked_nginx_remove|parked_ssl_issue|parked_ssl_revoke
+                      → ParkedNginxOps: vhost _parked_{id}.conf + konten + reload HOST AGENT (revoke: cert-only, tanpa vhost/reload)
+  → sukses: flash + redirect /domains | gagal validasi: form ulang (200) / JSON 422 (AJAX); gagal job ⇒ rollback
 
 POST /domains/parked/{id}/ssl | POST /api/domains/parked/{id}/enable
-  → ParkedSslEnabler::enable($id)        # validasi + status pending/queued SEBELUM enqueue
+  → ParkedSslEnabler::enable($id)        # gerbang legacy + validasi + status pending/queued SEBELUM enqueue
        → SslQueue::enqueueParked()       # job ssl_jobs (dedupe per entri+domain)
   → proses ssl-queue (dashboard-only, 1 job sekaligus — §5.44)
        → SslQueueWorker: php cli/parked-ssl.php {id}   # sinkron via ProcessRunner
-            → ParkedSslIssuer::issue($id)  # certbot / reconcile → active|failed
-            → ParkedNginxConfig::write()   # blok 443 (bila cert ada) → NginxReloader::reload()
+            → ParkedSslIssuer::issue($id)  # gerbang legacy → job agent parked_ssl_issue → active|failed
+            → AgentParkedOps::issueSsl()   # certbot + vhost 443 + reload DI SERVER AGENT
+            → ssl_expires_at dari result.expires_at job → UI
 ```
 
-- **Controller = mediator tipis**: tanpa logika bisnis & **tanpa property state** lintas-request (worker persistent). Dependensi dibangun per pemanggilan lewat seam `store()`/`content()`/`manager()`/`parkedSslEnabler()`/`isAdmin()`/`renderView()`, sehingga tes menyuntik store SQLite temp + direktori konten temp + spawn palsu.
+- **Controller = mediator tipis**: tanpa logika bisnis & **tanpa property state** lintas-request (worker persistent). Dependensi dibangun per pemanggilan lewat seam `store()`/`content()`/`manager()`/`parkedSslEnabler()`/`parkedHost()`/`serverResolver()`/`agentServers()`/`isAdmin()`/`renderView()`, sehingga tes menyuntik store SQLite temp + direktori konten temp + fake `ParkedVhostOps` (tanpa HTTP/Docker) + spawn palsu.
 - **Akses & tab**: `index()`/`apiStatus()` **tidak** memanggil `guard()` — terbuka semua user login; baris app disaring `AppAccess::visible()`, baris parkir `[]` untuk non-admin, dan `tab()` memaksa `all` untuk non-admin. Method pengelolaan (`createForm/create/editForm/update/delete/enableParked/apiEnableParked`) memanggil `guard()`/cek admin **pertama** ⇒ non-admin `response('', 404)` (bukan 403, keberadaan pengelolaan tidak bocor); entri tidak ada ⇒ `notFound()` sebelum manager.
 - **Baris tabel "Semua Domain"** (`SslDomainRows`, §4.3): app tanpa host port dilewati; **satu baris per domain** — tanpa `custom_domain` ⇒ alias (`serve`, slot `alias:<domain>`, `is_alias`) lalu subdomain (`serve`, slot `ssl`); dengan `custom_domain` ⇒ domain utama (`serve`, slot `custom_ssl`) lalu tiap alias (`serve`, slot `alias:<domain>`) lalu subdomain (`redirect`, slot `ssl`, urutan dikunci). Baris parkir ⇒ `kind='parked'`, `role='parkir'`. `decorateRows()` menambah `can_ssl` (`AppAccess::can('ssl', …)` untuk app, admin untuk parkir), `form_url` (`/ssl/{id}/enable` | `/domains/parked/{id}/ssl`), `ajax_url` (`/api/ssl/{id}/enable` | `/api/domains/parked/{id}/enable`), `source`, lalu **membuang objek `app`** (payload view/JSON tidak memuat dokumen app mentah).
 - **Otorisasi view bukan pengaman**: menyembunyikan tab/tombol hanya lapisan kedua — server tetap menyaring baris & menolak aksi (404). Jangan pernah mengandalkan `$isAdmin` di view.
 - **Kontrak view**:
-  - `domain/index`: `rows` (baris terdekorasi), `domains` (entri parkir untuk tab CRUD; `[]` non-admin), `isAdmin`, `tab` (`all|parking`), `active='domains'`, `maxHtmlBytes`, `appDomain` (petunjuk contoh), `errors`, `sslSupported`, `filter` (kata kunci `?domain=` efektif), `filterActive` (`DomainFilter::isActive()`).
-  - `domain/form`: `domain` (null = create), `input` (`domain,mode,html,redirect_to,redirect_code,add_www`; edit = seluruh field entri + `html` dari berkas konten), `errors`, `isEdit`, `active`, `maxHtmlBytes`, `appDomain`, `wwwSuggestion` (`ParkedDomainValidator::suggestedWwwVariant()`, hanya create), `ssl` (`status/message/error/expires_at/can_ssl/form_url/ajax_url`; hanya informatif — aktivasi lewat route khusus admin).
-- **Create** urutannya: validasi + keunikan (tanpa efek samping) → `ensureWritable()` (mode html) → simpan entri → tulis konten → tulis config tiap entri → reload **sekali** (dua entri `add_www` = dua config, satu reload). Gagal di tahap mana pun setelah entri tersimpan ⇒ `rollbackCreate()`: hapus config (urutan terbalik) → hapus direktori konten → hapus entri.
-- **Update**: snapshot entri + konten lama → `store->update()` → tulis konten baru → tulis config → reload. Gagal ⇒ `rollbackUpdate()`: pulihkan entri, pulihkan konten lama (atau buang konten baru bila mode lama `redirect`), tulis ulang config lama, **tanpa reload**. Perubahan `html → redirect` menghapus konten lama **hanya setelah** reload sukses (kegagalan = catatan pada `error`, bukan rollback). **Rename domain** me-reset seluruh `ssl_*` (cert terikat nama lama) dan me-revoke cert lama best-effort setelah sukses; `delete()` juga me-revoke best-effort.
-- **Delete**: hapus metadata → hapus config → reload; gagal ⇒ buat ulang entri + tulis ulang config lama (tanpa reload). Direktori konten dihapus best-effort **setelah** sukses.
-- **`add_www`**: hanya di create; membuat entri kedua `www.{domain}` dengan mode/isi identik tetapi **id & direktori sendiri** (dua baris `parked_domains`, dua `_parked_*.conf`). Domain yang sudah berawalan `www.` ditolak untuk opsi ini; `add_www` **diabaikan** saat update (tambah/hapus varian = create/delete).
+  - `domain/index`: `rows` (baris terdekorasi), `domains` (entri parkir untuk tab CRUD; `[]` non-admin), `isAdmin`, `tab` (`all|parking`), `active='domains'`, `maxHtmlBytes`, `appDomain` (petunjuk contoh), `errors`, `sslSupported`, `filter` (kata kunci `?domain=` efektif), `filterActive` (`DomainFilter::isActive()`), **`servers`** (pilihan server `kind=agent`, proyeksi `ServerResolver::option()` — id/nama/domain/status/capabilities, tanpa token/PEM), **`hasAgent`**. Baris parkir membawa `server_id`, `server_label`, `can_write`, `policy_note`.
+  - `domain/form`: `domain` (null = create), `input` (`domain,mode,html,redirect_to,redirect_code,add_www`; edit = seluruh field entri + `html` dari berkas konten), `errors`, `isEdit`, `active`, `maxHtmlBytes`, `appDomain`, `wwwSuggestion` (`ParkedDomainValidator::suggestedWwwVariant()`, hanya create), `ssl` (`status/message/error/expires_at/can_ssl/form_url/ajax_url`; hanya informatif — aktivasi lewat route khusus admin), **`servers`**, **`hasAgent`**, **`selectedServerId`**, **`readOnly`** (entri legacy), **`policyMessage`**. Tanpa agent & create ⇒ submit nonaktif; entri legacy ⇒ `fieldset disabled` + banner (server tetap penolak akhir).
+- **Create** urutannya: gerbang target agent (**sebelum** efek samping) → validasi + keunikan (tanpa efek samping) → `ensureWritable()` (mode html) → simpan entri → tulis salinan konten control plane → kirim job `parked_nginx_write` per entri (dua entri `add_www` = dua job). Gagal di tahap mana pun setelah entri tersimpan ⇒ `rollbackCreate()`: hapus vhost yang sempat ditulis di agent (**best-effort**), hapus salinan konten, hapus entri; `rolled_back=false` + `PERINGATAN: rollback gagal` bila pemulihan agent gagal.
+- **Update**: snapshot entri + konten lama → `store->update()` → tulis konten baru → job `parked_nginx_write`. Gagal ⇒ `rollbackUpdate()`: pulihkan snapshot entri penuh (termasuk `ssl_*`), pulihkan konten lama (atau buang konten baru bila mode lama `redirect`), tulis ulang vhost lama di agent **best-effort**. Perubahan `html → redirect` menghapus salinan konten **hanya setelah** job sukses (kegagalan hapus = catatan pada `error`, bukan rollback). **Rename domain** urutannya: reset seluruh `ssl_*` → `store->update()` → tulis konten → job `parked_nginx_write` dengan domain **baru** → **baru** job `parked_ssl_revoke` untuk cert domain lama, best-effort — hanya bila `ssl_status=active`; kegagalan revoke = peringatan. Revoke = **cert-only** (payload `{target, domain}`): agent tidak menulis/menghapus vhost dan tidak reload, sehingga `server_name` baru tidak kembali ke domain lama (GOTCHA no. 100).
+- **Delete**: entri **agent** — hapus vhost + konten di agent lebih dulu (gagal ⇒ record dipertahankan), lalu record + salinan konten lokal, lalu revoke best-effort. Revoke = **cert-only** (payload `{target, domain}`): vhost yang sudah dihapus **tidak** ditulis ulang dan Nginx tidak di-reload, jadi vhost basi tidak hidup lagi (GOTCHA no. 100). Entri **legacy `local`** — hanya record yang dihapus; vhost/cert host lama **tidak** disentuh dan `error` memuat catatan eksplisit untuk pembersihan manual (§5.38a).
+- **`add_www`**: hanya di create; membuat entri kedua `www.{domain}` dengan mode/isi identik tetapi **id & direktori sendiri** (dua baris `parked_domains`, dua job vhost, dua `_parked_*.conf` di agent). Domain yang sudah berawalan `www.` ditolak untuk opsi ini; `add_www` **diabaikan** saat update (tambah/hapus varian = create/delete).
 - **Konflik dua arah**: `ParkedDomainValidator::assertDomainAvailable()` (parkir → app) vs `SubdomainManager::assertAvailable()` + `DomainSettingsController::assertDomainUnique()` (app → parkir). Keduanya wajib dipertahankan; menghapus salah satu arah menghasilkan dua `server_name` identik di Nginx.
-- **SSL parkir** (`ParkedSslEnabler` → antrean `ssl_jobs` → `SslQueueWorker` → `cli/parked-ssl.php` → `ParkedSslIssuer`): status `pending`+`ssl_stage='queued'` disimpan **sebelum** enqueue; gagal enqueue ⇒ `failed` + `ssl_error` (Retry). Issuer: certbot (`--keep-until-expiring`) → simpan `active` + `ssl_expires_at` → tulis ulang config (`ParkedNginxConfig`: blok 443 untuk `html`/`redirect`) → reload. Status `active` + cert ada ⇒ **reconcile** saat worker dijalankan langsung (config+reload, tanpa certbot); gagal config/reload **setelah** cert terbit ⇒ `failed` dengan `ssl_expires_at` **dipertahankan**; gagal terbit ⇒ `failed` dengan expiry `null`. Status `active` tetapi cert hilang ⇒ config dirender **HTTP-only** (fallback; mencegah `nginx -t` global gagal).
+- **SSL parkir** (`ParkedSslEnabler` → antrean `ssl_jobs` → `SslQueueWorker` → `cli/parked-ssl.php` → `ParkedSslIssuer` → job agent `parked_ssl_issue` → `ParkedNginxOps`): status `pending`+`ssl_stage='queued'` disimpan **sebelum** enqueue; gerbang legacy **sebelum** enqueue (entri `local` ⇒ `rejected`, tanpa job); gagal enqueue ⇒ `failed` + `ssl_error` (Retry). Certbot + tulis vhost 443 + reload dijalankan **di server agent** (idempoten: certbot dilewati bila cert ada); control plane menyimpan `active` + `ssl_expires_at` dari `result.expires_at` job. Gagal job ⇒ `failed` dengan `ssl_expires_at` lama **dipertahankan** (sertifikat mungkin sudah terbit di agent). Status `active` tetapi cert hilang di agent ⇒ config dirender **HTTP-only** (fallback; mencegah `nginx -t` global gagal).
 - **Alias `/ssl`**: `GET /ssl` → `DomainController::legacySsl()` = **302 `/domains`** (tanpa menyentuh store); `POST /ssl/{id}/enable`, `GET /api/ssl/status`, `POST /api/ssl/{id}/enable` tetap dilayani `SslController` sebagai jalur app/kompatibilitas. **Jangan menambah logika baru di route `/ssl`** — halaman nyata ada di `/domains`.
-- **Batasan fase 1**: `server_id` selain `local` ditolak (`LOCAL_ONLY_MESSAGE`) sebelum efek samping; `www` bukan alias otomatis; target redirect tanpa query/fragment. Blok `/.well-known/acme-challenge/` hanya di blok 80 (HTTP-01) — SSL per entri didukung (§8j.6a).
-- **Prasyarat & jebakan**: lihat SPECS §8j.8 dan GOTCHA §8 no. 40–51 (rollback wajib, `PARKED_ROOT` absolut & sama di host, izin baca nginx host, backup konten, server lokal-only, prefiks `_parked_`, `www` tak tersinkron, fallback cert hilang, redirect 443 butuh cert subdomain, config gagal pasca-issue, `/ssl` hanya alias, baris non-admin).
+- **Batasan**: `www` bukan alias otomatis; target redirect tanpa query/fragment; blok `/.well-known/acme-challenge/` hanya di blok 80 (HTTP-01). Penempatan per-agent **wajib** untuk entri baru; entri legacy `local` read-only (§5.38a).
+- **Prasyarat & jebakan**: lihat SPECS §8j.8/§8j.12 dan GOTCHA §8 no. 40–51 serta no. 97–98 dan no. 100 (rollback wajib, `PARKED_ROOT` absolut & sama di host **agent**, izin baca nginx host agent, backup dua salinan konten, penempatan agent/legacy read-only, prefiks `_parked_`, `www`, fallback cert hilang, cert subdomain redirect, config gagal pasca-issue, `/ssl` hanya alias, baris non-admin, agent lama ⇒ 501 + rollback).
 
-**Pengujian**: `tests/DomainControllerTest.php` (index non-admin hanya baris app yang boleh + tanpa baris parkir, 404 method pengelolaan parkir, payload view, 422 AJAX, upload kebesaran, envelope `apiStatus`/`apiEnableParked`, `legacySsl` redirect), `tests/ParkedDomainManagerTest.php` (create/update/delete + rollback reload & tulis config, `add_www`, non-lokal, html→redirect, reset/revoke SSL), `tests/ParkedDomainValidatorTest.php`, `tests/ParkedDomainStoreTest.php`, `tests/ParkedDomainContentTest.php`, `tests/ParkedNginxConfigTest.php` (termasuk 443 + fallback), `tests/SslDomainRowsTest.php`, `tests/ParkedSslEnablerTest.php`, `tests/ParkedSslIssuerTest.php`, `tests/ParkedDomainConflictTest.php`.
+### 5.38a Domain Parkir di Server Agent (Fase 5c)
+
+Kebijakan produk: SPECS §8j.1/§8j.12. Kebijakan penempatan: `ParkedTargetPolicy` (satu sumber; dipakai manager, issuer, enabler). Transport: `AgentParkedOps` (`ParkedVhostOps`) → job agent; eksekusi: `ParkedNginxOps` via worker `cli/deploy.php` mode `parked_*`. Tabel op/payload kanonik ada di §5.52 — jangan disalin di sini.
+
+```mermaid
+flowchart TD
+    U[Admin: /domains create/update/delete] --> C[DomainController]
+    C --> P[ParkedTargetPolicy<br/>wajib kind=agent; legacy read-only]
+    P -- legacy local --> X[Tolak aksi tulis<br/>/ hapus record saja]
+    P -- agent --> M[ParkedDomainManager]
+    M --> S[(parked_domains + salinan konten control plane)]
+    M --> A[AgentParkedOps → POST /jobs]
+    A --> G{Capabilities sudah dilaporkan?}
+    G -- tanpa op parked --> F[Fail-fast unsupported<br/>sebelum HTTP]
+    G -- belum / ada --> J[Worker agent: cli/deploy.php parked_*]
+    J --> N[ParkedNginxOps: write/remove = vhost + konten + reload<br/>issueSsl = cert + vhost 443 · revoke = cert-only<br/>DI HOST AGENT]
+    J -- gagal --> R[Job error → rollback entri/vhost best-effort]
+```
+
+**Kegagalan yang terlihat operator**: (a) server agent belum ada ⇒ notice + submit nonaktif, server tetap menolak; (b) server non-agent/legacy ⇒ flash pesan kebijakan; (c) server agent non-online/dinonaktif ⇒ peringatan di form, kegagalan muncul saat job; (d) payload invalid ⇒ agent 400 `invalid_request`; (e) agent lama ⇒ **501** + rollback, atau fail-fast bila capabilities sudah dilaporkan tanpa op; (f) SSL entri legacy ⇒ tombol nonaktif; POST langsung ditolak enabler (flash/JSON, tanpa job, status tetap), worker yang telanjur mengantre menandai `failed` + pesan kebijakan. Detail risiko & penangkal: SPECS §8j.12 dan GOTCHA no. 97–98.
+
+**Entri legacy `local`**: tetap tampil (status + SSL) tetapi `can_write=false`, tombol Edit/SSL nonaktif, `policy_note` menjelaskan alasan. Hapus record tetap boleh; konfirmasi UI menyatakan vhost Nginx host lama **tidak** ikut dihapus, dan hasil `delete()` memuat catatan yang sama. Pindah server = daftar ulang domain di agent.
+
+**Pengujian**: `tests/ParkedAgentOpsTest.php` (payload per op tanpa path/kredensial — `testRemoveAndRevokeUseNarrowPayloads`/`testRevokeSendsNoRenderingMetadata`, fail-fast legacy/non-agent/capabilities, `expires_at`), `tests/ParkedAgentVhostLifecycleTest.php` (siklus hidup nyata dengan `ParkedNginxOps` + direktori temp: delete/rename tidak menghidupkan vhost dan `server_name` baru tetap), `tests/ParkedNginxOpsTest.php` (tulis/hapus/reload, certbot idempoten, revoke cert-only, id tidak sah), `tests/ParkedDomainManagerTest.php` (create/update/delete via fake `ParkedVhostOps`, rollback & peringatan, legacy delete tanpa vhost), `tests/ParkedSslIssuerTest.php`/`tests/ParkedSslEnablerTest.php` (policy legacy, job agent, expiry), `tests/AgentJobControllerTest.php` (400 payload parkir, 501 op tak dikenal, `result.expires_at`), `tests/CliDeployServerOpsTest.php` (mode parked di worker), `tests/DomainControllerTest.php` (payload `servers`/`hasAgent`/`readOnly`, baris `server_label`/`can_write`, 404 method pengelolaan parkir, 422 AJAX, upload kebesaran), `tests/ParkedDomainValidatorTest.php`, `tests/ParkedDomainStoreTest.php`, `tests/ParkedDomainContentTest.php`, `tests/ParkedNginxConfigTest.php` (443 + fallback), `tests/SslDomainRowsTest.php`, `tests/ParkedDomainConflictTest.php`.
 
 ## 5.39 Instalasi Satu-Perintah (`install.sh` → `host/install.sh`)
 

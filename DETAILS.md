@@ -19,7 +19,7 @@
 - **Background worker** — deploy/rebuild berjalan async (proses terpisah) dengan status yang bisa di-*poll* dari UI.
 - **Reverse proxy** — tiap app otomatis mendapat subdomain `{name}.{APP_DOMAIN}`; subdomain bisa **diganti** (label sendiri, terpisah dari nama app) lewat tab **Domain & SSL** (SPECS §7.11).
 - **Custom domain & domain tambahan** — app bisa diberi **satu domain utama** (subdomain bawaan redirect 301 ke sana) plus **maks 20 domain tambahan/alias** yang melayani app **langsung** (tanpa redirect; app memilih tenant dari header `Host`). SSL terbit **per domain**, bukan SAN.
-- **Domains & SSL** — satu halaman **`/domains`** dengan dua tab: **Semua Domain** (tabel domain app + domain parkir beserta status & aksi SSL) dan **Domain Parkir** (CRUD). Halaman terbuka untuk **semua user login** (baris app disaring kepemilikan; baris parkir + seluruh aksi kelola/SSL parkir **admin-only** ⇒ 404). Domain parkir menyajikan **halaman statis** (mode `html`, berkas `{PARKED_ROOT}/{id}/index.html`) atau **redirect** 301/302 (path & query dipertahankan), dengan `www` sebagai entri terpisah + opsi **tambah www**; SSL Let's Encrypt berlaku untuk domain app **maupun parkir**, hanya server lokal, dan wajib `PARKED_ROOT` absolut yang sama di host agar Nginx host bisa membaca berkasnya (SPECS §8j, ARCHITECTURE §5.38).
+- **Domains & SSL** — satu halaman **`/domains`** dengan dua tab: **Semua Domain** (tabel domain app + domain parkir beserta status & aksi SSL) dan **Domain Parkir** (CRUD). Halaman terbuka untuk **semua user login** (baris app disaring kepemilikan; baris parkir + seluruh aksi kelola/SSL parkir **admin-only** ⇒ 404). Domain parkir menyajikan **halaman statis** (mode `html`, berkas `{PARKED_ROOT}/{id}/index.html` **di server agent**) atau **redirect** 301/302 (path & query dipertahankan), dengan `www` sebagai entri terpisah + opsi **tambah www**. Sejak **Fase 5c**, domain parkir **wajib dipasang di server agent** pilihan operator (dashboard = control plane: vhost Nginx, berkas halaman, dan certbot dijalankan di server itu); entri lama `server_id='local'` bersifat **read-only** (hanya hapus record). SSL Let's Encrypt berlaku untuk domain app **maupun parkir**, dan `PARKED_ROOT` harus absolut di **host agent** agar Nginx host itu bisa membaca berkasnya (SPECS §8j, ARCHITECTURE §5.38/§5.38a/§5.52, runbook [Memasang domain parkir di server agent](#memasang-domain-parkir-di-server-agent)).
 - **SSL otomatis (Let's Encrypt)** — aktifkan SSL **per domain** lewat `/domains` (tab **Semua Domain**): subdomain app, custom domain (bila di-set, app tampil **satu baris per domain** — domain utama `serve`, tiap domain tambahan `serve` berlabel `(domain tambahan)`, subdomain `redirect` — dengan SSL per slot), dan domain parkir. Certbot dijalankan di dashboard, blok `listen 443 ssl` di-render sendiri; klik **Aktifkan SSL** berjalan **tanpa reload halaman** (baris diperbarui via polling JSON selama `pending`, fallback tanpa JS tetap bekerja). `GET /ssl` dialihkan **302 → `/domains`** (SPECS §8a, ARCHITECTURE §5.36).
 - **Reload Nginx dari dashboard** — tombol "Reload Nginx" + auto-reload setelah set custom domain, deploy/rebuild, dan aktivasi SSL (via Docker socket).
 - **Branding (rebranding dashboard)** — halaman **Config** kini bertab (**Update Rames** | **Nginx** | **Template** | **Branding**); admin dapat mengganti **nama brand** (1–32 karakter) dan **logo** dashboard di tab **Branding**, atau menekan **Kembalikan ke default** (nama `Rames` + logo bawaan). Logo: PNG/JPEG/WebP maks **512 KB** (SVG/GIF ditolak); perubahan langsung berlaku di brand sidebar, judul tab browser, dan halaman **login**. Data tersimpan di SQLite (`branding_settings`) + berkas logo di direktori DB (named volume `rames`), sehingga ikut bertahan saat update dashboard (SPECS §7.16).
@@ -220,7 +220,7 @@ Instalasi baru **wajib** memiliki setidaknya satu server agent; tidak ada lagi "
 ### Langkah 6 — (Opsional) Custom domain & SSL
 
 1. Buka halaman detail app → kartu **Custom Domain** → isi domain (mis. `app.example.org`) → **Set**. Kartu lalu menyebut target DNS: arahkan **record A/AAAA** domain ke **alamat publik server tempat app berjalan** — untuk app di server agent, **bukan** IP server dashboard (kalau salah, Let's Encrypt HTTP-01 akan `404`). Alamat dibaca dari registry server (**tanpa resolusi DNS**, tanpa tebakan); bila tak bisa dipastikan, UI menampilkan arahan generik `A/AAAA` + tautan **Servers** (`/servers`, admin), dan alert disembunyikan bila SSL sudah aktif.
-2. Buka halaman **Domains** (`/domains`, tab **Semua Domain**). Bila custom domain di-set, app tampil sebagai **beberapa baris** (domain utama + satu baris per domain tambahan + subdomain redirect) — masing-masing bisa di-SSL-kan sendiri. Klik **Aktifkan SSL** untuk menerbitkan sertifikat Let's Encrypt (prasyarat: DNS domain mengarah ke server ini, port 80 publik terbuka, `ADMIN_EMAIL` terisi). Klik ini berjalan **tanpa reload halaman** — baris tabel diperbarui di tempat dan status `pending` di-*poll* via JSON hingga selesai; tombol tetap berupa `<form>` biasa sehingga **fallback tanpa JS** tetap bekerja. Domain parkir (admin) juga bisa di-SSL-kan dari tabel yang sama. Untuk app yang berjalan di **server agent**, penerbitan dijalankan **di server itu** dan `ADMIN_EMAIL` diambil dari `secrets/agent.env` server itu — bukan `.env` dashboard ([detail](./agent/README.md#prasyarat-ssl-sertifikat-app-di-server-ini)).
+2. Buka halaman **Domains** (`/domains`, tab **Semua Domain**). Bila custom domain di-set, app tampil sebagai **beberapa baris** (domain utama + satu baris per domain tambahan + subdomain redirect) — masing-masing bisa di-SSL-kan sendiri. Klik **Aktifkan SSL** untuk menerbitkan sertifikat Let's Encrypt (prasyarat: DNS domain mengarah ke server ini, port 80 publik terbuka, `ADMIN_EMAIL` terisi). Klik ini berjalan **tanpa reload halaman** — baris tabel diperbarui di tempat dan status `pending` di-*poll* via JSON hingga selesai; tombol tetap berupa `<form>` biasa sehingga **fallback tanpa JS** tetap bekerja. Domain parkir (admin) juga bisa di-SSL-kan dari tabel yang sama — prasyarat DNS/`ADMIN_EMAIL` mengikuti **server agent** pemilik entri (lihat [Memasang domain parkir di server agent](#memasang-domain-parkir-di-server-agent)). Untuk app yang berjalan di **server agent**, penerbitan dijalankan **di server itu** dan `ADMIN_EMAIL` diambil dari `secrets/agent.env` server itu — bukan `.env` dashboard ([detail](./agent/README.md#prasyarat-ssl-sertifikat-app-di-server-ini)).
 3. **Domain tambahan (alias)** — di kartu **Domain Tambahan** (tab **Domain & SSL**) isi FQDN lalu **Tambah** (maks **20** per app; alias boleh ada tanpa domain utama, dan app melayaninya langsung tanpa redirect). Arahkan **record A/AAAA** domain itu ke alamat publik server **yang sama** (flash menyebut alamatnya), lalu klik **Aktifkan SSL** pada baris alias di kartu itu atau di `/domains` — sertifikat diterbitkan **per domain**, bukan SAN. Menghapus alias me-revoke sertifikatnya (best-effort) lalu menulis ulang config Nginx + reload.
 
 ### Reload Nginx host (dari dashboard)
@@ -930,6 +930,90 @@ Tarif billing default global (`.env`: `BILLING_RATE_CPU_PER_CORE_HOUR`, `BILLING
 3. **Plafon resource tetap global** (`BILLING_MAX_CPUS`/`BILLING_MAX_MEMORY_MB`) — tarif server tidak menaikkan plafon.
 4. Tarif dipakai **saat meteran berjalan (tick)**: meteran CPU/RAM, akrual backup, estimasi deposit saat create/start, dan tampilan biaya backup di `/backups` memakai tarif server tempat app berjalan. Mengubah tarif tidak menghitung ulang tagihan yang sudah terakru (tanpa retroaktif). Detail: `docs/SPECS.md` §7.12, `docs/ARCHITECTURE.md` §5.18.
 
+### Memasang domain parkir di server agent
+
+Sejak **Fase 5c**, domain parkir (FQDN tanpa app: halaman statis atau redirect) dipasang di **server agent** pilihan operator. Dashboard hanya menyimpan metadata + salinan konten untuk form edit; vhost `_parked_{id}.conf`, berkas halaman, certbot, dan reload Nginx dijalankan **di server agent**. **DILARANG** menulis vhost/menjalankan certbot domain parkir di host dashboard — entri lama `server_id='local'` bersifat read-only (ARCHITECTURE §5.38a/§5.52, SPECS §8j.12).
+
+**Prasyarat**
+
+1. **Server agent terpasang & terdaftar** (menu **Servers → Add Server**, atau provisioning §Provision server dari dashboard). Instalasi agent: [Memasang agent](agent/README.md).
+2. **Test connection sukses** di halaman **Servers** — langkah ini yang mengirim `capabilities` (termasuk op `parked_*`) ke registry. Tanpa itu, dashboard tidak bisa fail-fast dan agent lama akan membalas `501 unsupported` saat job (entri otomatis di-rollback). Setelah memperbarui kode agent, **wajib** Test connection lagi.
+3. **DNS**: A/AAAA domain parkir mengarah ke **host server agent** (bukan host dashboard). Wildcard tidak didukung — daftarkan tiap FQDN (termasuk `www.` sebagai entri terpisah bila perlu).
+4. **Port 80/443 host agent terbuka** ke publik (HTTP-01 + penyajian). Untuk SSL, `ADMIN_EMAIL` harus terisi di `secrets/agent.env` **server itu** lalu container agent di-recreate (env dibaca saat create).
+5. **`PARKED_ROOT` agent** absolut (default `{checkout agent}/database/parked`, dapat dioverride env `PARKED_ROOT` di `secrets/agent.env` server itu) dan **sama persis** dengan yang dibaca Nginx host agent; direktori dapat ditraversir user Nginx. Host agent meng-include `sites-enabled/*.conf`.
+
+**Langkah**
+
+1. Buka **`/domains` → tab Domain Parkir → + Tambah Domain**. Tombol nonaktif + notice *Belum ada server agent* bila registry belum punya server `kind=agent`.
+2. Pilih **Server tujuan** (hanya server agent; server **tidak bisa dipindah** setelah domain dibuat — pindah = daftar ulang). Isi domain, mode (`html` + isi/unggah HTML, atau `redirect` + target 301/302), dan opsi tambah `www`. Simpan.
+3. Dashboard menjalankan berurutan: validasi & keunikan → simpan entri + salinan konten → job agent `parked_nginx_write` (agent menulis vhost + konten + reload). Flash sukses menyebut **nama server** tujuan.
+4. **Verifikasi di host agent** (bukan dashboard):
+   ```bash
+   # di server agent
+   ls -l /etc/nginx/sites-enabled/ | grep _parked_
+   curl -I http://<domain-parkir>/          # 200 (html) atau 301/302 (redirect)
+   sudo nginx -t                            # config host agent valid
+   ```
+   Untuk mode `html`, berkas ada di `{PARKED_ROOT}/{id}/index.html` server agent.
+5. **Aktifkan SSL** dari tab **Semua Domain** (admin). Status `pending` → antrean SSL → job agent `parked_ssl_issue`; setelah `active`, tanggal kedaluwarsa diambil dari hasil job agent. Verifikasi:
+   ```bash
+   curl -I https://<domain-parkir>/
+   sudo certbot certificates | grep -A2 <domain-parkir>
+   ```
+
+**Kegagalan & rollback**
+
+- **Gagal simpan** (agent offline, capabilities tidak mendukung, payload ditolak) ⇒ entri **tidak** tertinggal: vhost yang sempat ditulis dihapus best-effort, salinan konten & record dibatalkan. Baca pesan flash; bila muncul `PERINGATAN: rollback gagal`, periksa `_parked_*.conf` di agent secara manual.
+- **Agent lama / belum Test connection** ⇒ `501 unsupported` (atau fail-fast "perbarui agen" bila capabilities sudah dilaporkan tanpa op). Perbarui agent → Test connection → ulangi simpan.
+- **`nginx -t` agent menolak config** ⇒ job `error`; perbaiki penyebab di agent (path `PARKED_ROOT`, izin, konflik `server_name`) lalu simpan ulang entri dari dashboard.
+- **SSL `failed`** ⇒ tombol Retry; bila sertifikat sudah terbit tetapi tulis/reload gagal, `ssl_expires_at` lama dipertahankan. Jangan menerbitkan ulang berulang (rate limit Let's Encrypt).
+- **Rollback update best-effort**: bila pemulihan vhost lama di agent juga gagal, entri lokal sudah dipulihkan; terapkan ulang lewat **Simpan Perubahan** dan periksa vhost agent.
+
+**Menghapus entri di server agent**
+
+Hapus lewat tombol **Hapus** di tab **Domain Parkir** (admin). Urutan dashboard: hapus vhost + berkas konten **di agent dulu** (job `parked_nginx_remove`, payload `{target, domain}` — tanpa mode/redirect/HTML) → hapus record + salinan konten control plane → revoke sertifikat best-effort (job `parked_ssl_revoke`, payload `{target, domain}` — **cert-only**: vhost yang sudah dihapus tidak ditulis ulang, Nginx tidak di-reload). Gagal hapus vhost ⇒ record **dipertahankan** agar UI tidak berbohong: perbaiki penyebab di agent lalu ulangi. Verifikasi:
+
+1. Job `parked_nginx_remove` untuk entri itu berstatus **`done`** (bukan `error`); rekaman job & respons `GET /jobs/{id}` agent memuat `domain` entri tersebut sehingga mudah dicocokkan dengan vhost yang dihapus.
+2. Di **host agent**, vhost dan konten benar-benar hilang:
+   ```bash
+   ls -l /etc/nginx/sites-available/ /etc/nginx/sites-enabled/ | grep _parked_<id>   # harus kosong
+   ls -d <PARKED_ROOT>/<id>                                                          # harus "No such file"
+   sudo nginx -t                                                                     # host tetap valid
+   ```
+3. Job `error` dengan pesan "mode entri parkir wajib …" pada op **hapus** = tanda worker agent masih memakai kode lama (kontrak payload lama). Lihat catatan reload di bawah; record tetap ada dan aman diulang setelah agent diperbaiki.
+4. **Revoke tidak menghidupkan vhost**: setelah job `parked_ssl_revoke` selesai, `ls -l /etc/nginx/sites-enabled/ | grep _parked_<id>` **tetap kosong** dan `grep -rF '<domain>' /etc/nginx/sites-enabled/` tidak menemukan `server_name` domain itu. Revoke adalah operasi **cert-only** — `ParkedNginxOps::revoke()` hanya menjalankan certbot bila sertifikat ada; vhost/symlink/konten tidak ditulis dan Nginx tidak di-reload. Bila vhost **muncul kembali**, agent masih memakai kode revoke lama yang menulis ulang vhost: reload worker agent (blok di bawah) lalu ulangi penghapusan record.
+
+**Mengganti domain (rename) entri**
+
+Edit entri lalu ubah domainnya (**Simpan Perubahan**). Urutan dashboard: reset `ssl_*` → tulis salinan konten → job `parked_nginx_write` dengan domain **baru** → **baru** job `parked_ssl_revoke` untuk cert domain lama (best-effort, hanya bila `ssl_status` sebelumnya `active`). Revoke **cert-only** — ia tidak menulis ulang vhost; kalau sampai menulis, `server_name` kembali ke domain lama (GOTCHA no. 100). Verifikasi di **host agent**:
+
+```bash
+ls -l /etc/nginx/sites-available/ /etc/nginx/sites-enabled/ | grep _parked_<id>   # hanya berkas id entri itu
+grep -F 'server_name' /etc/nginx/sites-available/_parked_<id>.conf               # HANYA domain baru
+sudo nginx -t
+curl -I http://<domain-baru>/                                                    # 200/301/302 sesuai mode
+curl -I http://<domain-lama>/                                                    # tidak lagi dilayani entri ini
+sudo certbot certificates | grep -A2 <domain-lama>                               # kosong bila revoke sukses
+```
+
+Domain lama **tidak boleh** kembali muncul di `server_name` setelah job `parked_ssl_revoke`. Bila muncul: agent memakai kode revoke lama (reload worker agent di bawah) atau job revoke gagal (cek rekaman job; kegagalan revoke hanya peringatan — perubahan domain tetap tersimpan). Rename **tidak** memindahkan entri ke server lain; domain tetap di host agent yang sama.
+
+> **WAJIB — reload worker agent bila kode agent berubah tanpa recreate container.** Proses Webman agent (container `rames-agent`) memegang `AgentJobController`/`ParkedJobPayload` di memori, sedangkan worker job (`cli/deploy.php`) selalu proses baru. Setelah `git pull` manual di host agent (tanpa recreate): `docker exec rames-agent php start.php reload`, lalu jalankan **Test connection** di `/servers` (capabilities ikut diperbarui). **Perbarui agen** dari `/servers` sudah menjalankan `docker compose … up -d --build --force-recreate` sehingga proses baru otomatis — tetap ikuti dengan Test connection. Tanpa langkah ini agent bisa memakai kontrak payload/validasi lama walau berkasnya sudah baru (ARCHITECTURE §5.52, GOTCHA no. 99–100). Khusus `parked_ssl_revoke`: agent lama masih memakai kontrak "revoke = dokumen entri + tulis ulang vhost", sehingga setelah delete/rename vhost bisa hidup lagi atau `server_name` kembali ke domain lama — reload wajib sebelum mengulang.
+
+**Pembersihan entri legacy `local`**
+
+Entri lama ber-`server_id='local'` (dibuat sebelum Fase 5c) tetap tampil, ditandai **read-only**: Edit/SSL nonaktif dan `policy_note` menjelaskan alasannya. Yang bisa dilakukan:
+
+1. **Daftarkan ulang** domain yang masih dipakai sebagai entri baru di server agent (DNS sudah harus mengarah ke host itu), lalu hapus entri legacy-nya.
+2. **Hapus record legacy** lewat tombol Hapus. **GOTCHA**: yang dihapus hanya record; vhost Nginx + sertifikat di **host dashboard lama tidak ikut dihapus**. Bersihkan manual di host itu:
+   ```bash
+   sudo rm -f /etc/nginx/sites-enabled/_parked_<id>.conf /etc/nginx/sites-available/_parked_<id>.conf
+   sudo rm -rf <PARKED_ROOT-host-dashboard>/<id>
+   sudo certbot delete --cert-name <domain>   # hanya bila sertifikat memang tidak dipakai lagi
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+3. Backup: metadata ada di SQLite; konten memiliki **dua salinan** (control plane `database/parked/` untuk form edit dan `{PARKED_ROOT}` agent untuk penyajian). Pulihkan keduanya dari titik waktu yang sama, lalu simpan ulang entri agar vhost agent ditulis ulang.
+
 ## Konfigurasi (.env)
 
 **API eksternal tidak memakai env.** Setiap user membuat/mencabut API key sendiri di
@@ -1126,7 +1210,7 @@ app/
 │   │                            #   AgentJobStore, NonceStore, AgentAppProjection, AgentArtifactPackager,
 │   │                            #   AgentArtifactMaterializer
 │   ├── Deploy/                  # DeployerInterface, LocalDeployer, AgentDeployer, DeployerFactory,
-│   │                            #   ServerResolver, DeployWorkerLauncher, PortOverrides,
+│   │                            #   ServerResolver, DeployWorkerLauncher, PortOverrides, AgentParkedOps,
 │   │                            #   AppDirectory (direktori app), ComposeOverrides (layout `.rames/`),
 │   │                            #   PlacementPolicy (kebijakan penempatan), LocalProjectFolder (legacy browse)
 │   ├── Deploy/Remote/           # pecahan operasi server agent: AgentContext, AgentService,
@@ -1138,8 +1222,10 @@ app/
 │   ├── Files/                   # file manager container: PathGuard, TextContent, ArchiveGuard,
 │   │                            #   ListingParser, FileError, FilesInput, ContainerFiles
 │   ├── Git/GitService.php
-│   ├── Domain/                  # ParkedDomainValidator, ParkedDomainContent, ParkedDomainManager
-│   ├── Nginx/                   # NginxConfigGenerator, ParkedNginxConfig, NginxStatusReader, NginxReloader
+│   ├── Domain/                  # ParkedDomainValidator, ParkedDomainContent, ParkedTargetPolicy,
+│   │                            #   ParkedJobPayload, ParkedVhostOps, ParkedDomainManager
+│   ├── Nginx/                   # NginxConfigGenerator, ParkedNginxConfig, ParkedNginxOps,
+│   │                            #   NginxStatusReader, NginxReloader
 │   ├── SSL/                     # SslIssuer, SslChallengeVhost, SslDomainRows, ParkedSslIssuer, ParkedSslEnabler
 │   ├── Storage/                 # SqliteDatabase, SqliteStore, SchemaMigrations, JsonImporter, DbBackup,
 │   │                            #   JsonStore (cache runtime, flock), AppStore, ParkedDomainStore, BrandingStore
@@ -1152,7 +1238,7 @@ cli/deploy.php                   # background worker deploy/rebuild (dipakai jug
 cli/billing.php                  # worker CLI billing (status|sample|tick|invoice|expire)
 cli/db.php                       # CLI basis data SQLite (status|migrate|import-json|export-json|integrity|backup|list|prune|restore)
 cli/ssl.php                      # background worker SSL app (Let's Encrypt)
-cli/parked-ssl.php               # background worker SSL domain parkir
+cli/parked-ssl.php               # worker SSL domain parkir (antrean; penerbitan di server agent)
 install.sh                       # bootstrap one-liner: cek OS/paket dasar + clone + delegasi host/install.sh
 install.agent.sh                 # bootstrap one-liner server AGENT: clone /opt/rames-agent + host/install.sh --deps-only + agent/install.sh
 host/                            # installer host (install.sh), create-admin.sh, watcher/certbot, systemd unit

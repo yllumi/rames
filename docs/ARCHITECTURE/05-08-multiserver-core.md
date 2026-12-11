@@ -165,4 +165,49 @@ flowchart TD
 
 > **DILARANG** menambahkan gate `PlacementPolicy` di `cli/deploy.php` (agent): proyeksi app di store agent menormalkan `server_id` ke `local` (§5.25), sehingga gate itu memblokir **semua** deploy/SSL di agent. GOTCHA: `09-gotcha-multiserver.md` no. 92.
 
-**Pengujian**: `tests/PlacementPolicyTest.php` (normalisasi `server_id`, target agent/local/null, matriks mode = konstanta, aksi domain/SSL legacy, no-op untuk app agent, union mode = 25), `tests/DeploySpawnerTest.php` (legacy deploy ditolak tanpa launch/PID, stop mencatat PID, app agent boleh deploy, app hilang ⇒ lempar sebelum launch), `tests/FolderCreateFlowTest.php`, `tests/CreateWizardServerPickerTest.php`, `tests/AppControllerServerScopeTest.php`, `tests/DomainSettingsAliasTest.php`, `tests/SslControllerApiTest.php`, `tests/SslQueueWorkerTest.php`, `tests/AppBuildServiceTest.php`, `tests/BranchChangeServiceTest.php`, `tests/MigrationServiceTest.php`, `tests/CliRelocateClaimTest.php`.
+**Pengujian**: `tests/PlacementPolicyTest.php` (normalisasi `server_id`, target agent/local/null, matriks mode = konstanta, aksi domain/SSL legacy, no-op untuk app agent, union mode = 29), `tests/DeploySpawnerTest.php` (legacy deploy ditolak tanpa launch/PID, stop mencatat PID, app agent boleh deploy, app hilang ⇒ lempar sebelum launch), `tests/FolderCreateFlowTest.php`, `tests/CreateWizardServerPickerTest.php`, `tests/AppControllerServerScopeTest.php`, `tests/DomainSettingsAliasTest.php`, `tests/SslControllerApiTest.php`, `tests/SslQueueWorkerTest.php`, `tests/AppBuildServiceTest.php`, `tests/BranchChangeServiceTest.php`, `tests/MigrationServiceTest.php`, `tests/CliRelocateClaimTest.php`.
+
+## 5.52 Domain Parkir lewat Server Agent (Fase 5c)
+
+Spesifikasi produk: [SPECS §8j.1/§8j.12](../SPECS.md). Alur fitur & kontrak view: §5.38/§5.38a. Kebijakan: **dashboard = control plane** — registrasi/perubahan domain parkir wajib menunjuk server `kind=agent`; entri lama `server_id='local'` tetap tampil tetapi **read-only** (hanya hapus record). Satu sumber: `app\library\Domain\ParkedTargetPolicy`; transport: `AgentParkedOps` (`ParkedVhostOps`); eksekusi: `app\library\Nginx\ParkedNginxOps` di worker `cli/deploy.php` mode `parked_*`.
+
+```mermaid
+flowchart TD
+    R[Create / update / delete / SSL] --> P{ParkedTargetPolicy}
+    P -- server_id kosong / local / non-agent --> A[assertCreatableTarget / assertWritable: tolak sebelum efek samping]
+    P -- kind=agent --> T[AgentParkedOps: bangun payload sempit]
+    T --> V{AgentVersionGate: capabilities sudah dilaporkan?}
+    V -- ya, tanpa op parked --> U[unsupported — fail-fast SEBELUM HTTP]
+    V -- belum / op ada --> H[AgentDeployer::runServerOp → POST /jobs]
+    H --> W[Worker agent: cli/deploy.php parked_*}
+    W --> N[ParkedNginxOps: vhost/konten/certbot + reload Nginx host agent]
+    W -- error --> E[Job error → manager rollback entri + vhost best-effort]
+    D[Delete record legacy local] --> OK[Hanya record; vhost/cert host lama dibiarkan]
+```
+
+**Op & payload job** (target = **id entri** `pd_`+12 hex, bukan app; payload hanya penanda, tanpa path filesystem/kredensial — kontrak satu pintu `ParkedJobPayload`):
+
+| Op (`DeployWorkerLauncher::PARKED_OPS`) | Payload | Eksekusi di agent | Hasil / galat |
+|---|---|---|---|
+| `parked_nginx_write` | `{domain, parked_mode: html\|redirect, parked_redirect_to?, parked_redirect_code?, parked_ssl_active: bool, parked_html?}` | tulis konten (bila `parked_html` ada) → `_parked_{id}.conf` → reload | `message`; gagal tulis/reload ⇒ job `error` |
+| `parked_nginx_remove` | `{target, domain}` (tanpa `parked_mode`/redirect/HTML; `domain` wajib FQDN) | hapus vhost + konten → reload (idempoten) | `message`; `GET /jobs/{id}` memuat `domain` |
+| `parked_ssl_issue` | write + `parked_html?`; `ssl_active=true` dipaksa kontrak | certbot (dilewati bila cert ada) → vhost 443 → reload | `message`, `result.expires_at` |
+| `parked_ssl_revoke` | `{target, domain}` (tanpa `parked_mode`/redirect/HTML/`ssl_active`) | **cert-only**: certbot revoke bila sertifikat domain ada; vhost/symlink/konten **tidak** disentuh, **tanpa** reload | `message`; job `done` walau vhost tetap ada |
+
+**Pemisahan tanggung jawab vhost vs sertifikat (WAJIB).** Vhost (`_parked_{id}.conf`, symlink enabled, berkas konten) **hanya** dikelola `ParkedNginxOps::write()`/`remove()`; sertifikat **hanya** dikelola `issueSsl()`/`revoke()`. `issueSsl()` menulis ulang vhost ber-443 karena cert baru mengubah config (lalu reload); `revoke()` **tidak** menulis/menghapus vhost, **tidak** me-reload Nginx, dan **tidak** menyentuh `ssl_status` — satu-satunya efeknya certbot revoke bila cert domain ada. Pemanggil sudah menetapkan keadaan vhost yang benar sebelum revoke (`ParkedDomainManager::delete()`: `host()->remove()` → `store->delete()` → `content->remove()` → `revokeCertificate()`; rename: reset `ssl_*` → tulis konten → `host()->write(domain baru)` → revoke cert domain lama). Menulis vhost di `revoke()` menghidupkan vhost basi dengan `root` yang sudah hilang (delete) atau mengembalikan `server_name` lama (rename) — regresi agenifikasi yang terbukti (GOTCHA no. 100).
+
+**Dua kontrak payload per op (WAJIB — jangan diseragamkan).** Satu sumber pemisahan op: `ParkedJobPayload::needsEntry($op)` = `in_array($op, ENTRY_OPS)`. Op yang **merender vhost** (`ENTRY_OPS` = `parked_nginx_write`/`parked_ssl_issue`) ⇒ `entry()` menghasilkan dokumen entri penuh; op **target-only** (`TARGET_OPS` = `parked_nginx_remove`/`parked_ssl_revoke`) ⇒ `targetOnly($op,$target,$payload)` menghasilkan `{target, domain}` saja. `entry()` **menolak** op target-only dan `targetOnly()` menolak op render vhost — pasangan cek ini penangkal dua regresi: "hapus domain gagal & rollback meninggalkan vhost basi" (GOTCHA no. 99) dan "revoke menuntut metadata render yang tidak pernah dikirim" (GOTCHA no. 100). Target selalu id entri `pd_`+12 hex (dipakai sebagai nama berkas → satu-satunya penangkal path traversal); `domain` wajib FQDN tervalidasi di **kedua** kontrak.
+
+**Payload yang divalidasi agent (`POST /jobs`) — per op**: op render vhost ⇒ `domain` FQDN, mode `html|redirect`, redirect target/kode, `parked_ssl_active`, `parked_html` ≤ 1 MiB; op target-only (`remove`/`revoke`) ⇒ cukup `target` + `domain`. Pelanggaran ⇒ **400** `invalid_request` **sebelum** job dicatat; pesan statis (tidak menggemakan nilai). Op di luar `MODES` ⇒ **501** `unsupported`. Respons `GET /jobs/{id}` untuk op parked memuat `domain` (aditif), dan `parked_ssl_issue` juga `result.expires_at`.
+
+**Guard agent-only (pertahanan berlapis, WAJIB).** Selain kebijakan control plane, worker `cli/deploy.php` menolak sendiri keempat op `parked_*` bila `config('deploy.mode') !== 'agent'` — di control plane job berakhir **`error`** dan tidak ada Nginx/certbot host dashboard yang disentuh. Jangan melemahkan guard ini saat menambah op parkir baru.
+
+**Seam uji worker.** `RAMES_PARKED_RELOADER_CLASS` (reloader pengganti; hanya dipakai bila `instanceof NginxReloader`), `RAMES_PARKED_NGINX_CONF_PATH`, `RAMES_PARKED_NGINX_ENABLED_PATH` (direktori Nginx temp). Ketiganya **hanya** untuk uji: produksi memakai `NginxReloader` + `config('deploy.nginx_conf_path')`/`nginx_enabled_path`, sehingga path **tidak pernah** berasal dari payload.
+
+**Konsekuensi operasional (WAJIB).** Worker job (`cli/deploy.php`) adalah proses baru per job sehingga selalu memuat kode terbaru; yang memegang kelas lama adalah proses Webman agent yang melayani `POST /jobs` (`AgentJobController`, `ParkedJobPayload`). Bila kode agent berubah **tanpa** recreate container (`git pull` manual): `docker exec rames-agent php start.php reload`, lalu **Test connection** di `/servers` (capabilities ikut diperbarui di registry). Self-update agen (`self_update`) sudah me-recreate container (`--force-recreate`) sehingga kelas dimuat ulang — tetap ikuti Test connection. Mengganti berkas saja tidak cukup.
+
+**Fail-fast vs 501 (WAJIB dipahami operator).** `AgentVersionGate` hanya bisa menolak bila agent **sudah pernah** melaporkan `capabilities` (Test connection sukses). Agent lama yang belum pernah melaporkan apa pun akan menerima job dan membalas **501**; `ParkedDomainManager` lalu **rollback** entri (vhost yang sempat ditulis dibersihkan best-effort). Karena itu **Test connection wajib** setelah menambah/memperbarui agent — lihat GOTCHA no. 98.
+
+**Risiko lain** (rincian SPECS §8j.12): agent non-online masih bisa dipilih di form (kegagalan muncul saat job); `parked_html` ikut rekaman job agent; hapus entri legacy **tidak** menghapus vhost/cert host lama; rollback update best-effort; revoke hanya dikirim bila `ssl_status=active`; salinan konten HTML entri agent disimpan di control plane untuk form edit; server agent yang dihapus dari registry membuat entri agent tidak bisa ditulis **maupun dihapus** lewat UI (fail-fast, record dipertahankan).
+
+**Pengujian**: `tests/ParkedAgentOpsTest.php` (`testRemoveAndRevokeUseNarrowPayloads` — payload hapus/revoke tanpa `parked_mode`/`parked_html`, `testRevokeSendsNoRenderingMetadata`), `tests/ParkedAgentVhostLifecycleTest.php` (`ParkedNginxOps`/`ParkedDomainManager` **asli** + direktori temp: `testDeleteAgentEntryRemovesVhostAndRevokesWithoutRecreatingIt` — vhost tidak hidup lagi setelah delete, `testRenameOfSslEntryKeepsNewServerNameAndRevokesOldCertificate` — `server_name` baru tidak kembali), `tests/ParkedNginxOpsTest.php` (`testRevokeOnlyRevokesCertificateAndLeavesVhostUntouched`, `testRevokeDoesNotCreateVhostWhenNoneExists`, `testRevokeSkipsCertbotWhenCertificateMissing`), `tests/ParkedDomainManagerTest.php`, `tests/ParkedSslIssuerTest.php`, `tests/ParkedSslEnablerTest.php`, `tests/AgentJobControllerTest.php` (`testParkedRemoveRecordsValidatedDomainAndReportsIt`, `testParkedRevokeRecordsOnlyTargetAndDomain` — rekaman `{target, domain}` + `domain` di `GET /jobs/{id}`), `tests/CliDeployServerOpsTest.php` (`testParkedRemoveDeletesVhostAndMarksJobDone`, `testParkedRemoveWithoutDomainIsRefusedBeforeTouchingHost`, `testParkedRevokeLeavesVhostIntactAndMarksJobDone`, `testParkedOpsAreRefusedOnControlPlane`), `tests/PlacementPolicyTest.php` (klasifikasi mode tetap utuh: 29 mode).
