@@ -276,7 +276,7 @@ class AgentJobController
      * `restore_archived` (nama volume, bukan kredensial). Token/PEM tetap tidak
      * pernah masuk rekaman job.
      */
-    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files', 'include_volumes'];
+    private const PAYLOAD_FIELDS = ['ref', 'actor_id', 'preserve_volumes', 'domain', 'volume', 'snapshot', 'trigger', 'backup_mode', 'target', 'target_name', 'update_mode', 'control_plane_version', 'migration_id', 'include_files', 'include_volumes', 'include_app_dir'];
 
     /**
      * Op data F4 (plan §4.1): backup/restore/dump volume dijalankan di server
@@ -286,9 +286,9 @@ class AgentJobController
 
     /**
      * Op migrasi app fase 4a — app-scoped, payload sempit `migration_id` +
-     * `include_files` + `include_volumes`. Tidak butuh `volume`/`snapshot` dan
-     * tidak boleh memicu materialisasi artefak compose (direktori app sudah ada
-     * di server ini).
+     * `include_files` + `include_volumes` + `include_app_dir`. Tidak butuh
+     * `volume`/`snapshot` dan tidak boleh memicu materialisasi artefak compose
+     * (direktori app sudah ada di server ini).
      */
     public const MIGRATION_OPS = ['migration_push', 'migration_pull'];
 
@@ -434,11 +434,14 @@ class AgentJobController
 
         // Migrasi app fase 4a: penanda sempit `migration_id` (16 hex) +
         // `include_files` (bool) + `include_volumes` (bool, default true —
-        // kompatibilitas payload lama). Tidak ada kredensial yang diteruskan —
-        // server agent memakai env/berkas passphrase repo migrasinya sendiri.
+        // kompatibilitas payload lama) + `include_app_dir` (bool, default false
+        // — cakupan seluruh direktori app untuk `localize`). Tidak ada
+        // kredensial yang diteruskan — server agent memakai env/berkas passphrase
+        // repo migrasinya sendiri.
         $migrationId = '';
         $includeFiles = true;
         $includeVolumes = true;
+        $includeAppDir = false;
         if (in_array($op, self::MIGRATION_OPS, true)) {
             $rawMigration = is_scalar($payload['migration_id'] ?? null) ? trim((string) $payload['migration_id']) : '';
             try {
@@ -464,6 +467,17 @@ class AgentJobController
                     return $this->error('`include_volumes` harus boolean.', 'invalid_request', 400);
                 }
                 $includeVolumes = $rawVolumes;
+            }
+
+            // `include_app_dir` opsional: absen = false (perilaku lama). `true`
+            // memperluas cakupan berkas ke seluruh direktori app (`localize`).
+            // Bukan kredensial — hanya penanda cakupan snapshot/restore.
+            if (array_key_exists('include_app_dir', $payload)) {
+                $rawAppDir = $payload['include_app_dir'];
+                if (!is_bool($rawAppDir)) {
+                    return $this->error('`include_app_dir` harus boolean.', 'invalid_request', 400);
+                }
+                $includeAppDir = $rawAppDir;
             }
         }
 
@@ -532,6 +546,7 @@ class AgentJobController
             $jobPayload['migration_id'] = $migrationId;
             $jobPayload['include_files'] = $includeFiles;
             $jobPayload['include_volumes'] = $includeVolumes;
+            $jobPayload['include_app_dir'] = $includeAppDir;
         }
         if ($forget) {
             $jobPayload['forget'] = true;

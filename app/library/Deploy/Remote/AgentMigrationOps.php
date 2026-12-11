@@ -16,18 +16,24 @@ use InvalidArgumentException;
  *  - `migration_pull` — restore snapshot migrasi ke volume/berkas yang **sudah
  *    dibuat deploy target** (tidak membuat volume, tidak men-start container).
  *
- * Payload job hanya `migration_id` + `include_files` + `include_volumes`
- * (+ dokumen app dari control plane): **tanpa kredensial** — passphrase &
- * kredensial S3 dibaca dari environment/berkas server agent. `include_volumes`
- * (default true) memungkinkan snapshot **berkas saja** (mis. `localize` di host
- * yang sama, volume lama tetap dipakai). Hasil mesin (daftar snapshot)
- * dikembalikan lewat field `result` rekaman job (lihat `cli/deploy.php`).
+ * Payload job hanya `migration_id` + `include_files` + `include_volumes` +
+ * `include_app_dir` (+ dokumen app dari control plane): **tanpa kredensial** —
+ * passphrase & kredensial S3 dibaca dari environment/berkas server agent.
+ * `include_volumes` (default true) memungkinkan snapshot **berkas saja** (mis.
+ * `localize` di host yang sama, volume lama tetap dipakai). `include_app_dir`
+ * (default false) memperluas cakupan berkas dari daftar bind menjadi **seluruh
+ * direktori app** — dibutuhkan `localize` karena root app agent ≠ root app lokal
+ * pada host yang sama. Hasil mesin (daftar snapshot) dikembalikan lewat field
+ * `result` rekaman job (lihat `cli/deploy.php`).
  *
  * **Kompatibilitas agen lama:** worker agen yang belum membaca `include_volumes`
  * akan tetap mem-backup volume (payload tetap sah karena field opsional). Itu
  * hanya snapshot berlebih — tidak ada penghapusan volume dan tidak ada data yang
- * berubah; gate capability `migration_push` tetap fail-closed. Dicatat untuk
- * Docs Architect, bukan alasan menambah gate versi baru di sini.
+ * berubah; gate capability `migration_push` tetap fail-closed. Agen yang belum
+ * membaca `include_app_dir` mengabaikannya dan mengembalikan `status: skipped`;
+ * pemanggil (`localize`) yang **wajib** mendeteksinya (`assertFilesTransferred`)
+ * karena hasilnya direktori app lokal kosong. Dicatat untuk Docs Architect, bukan
+ * alasan menambah gate versi baru di sini.
  */
 final class AgentMigrationOps extends AgentService
 {
@@ -53,8 +59,9 @@ final class AgentMigrationOps extends AgentService
         bool $includeFiles,
         ?callable $logger = null,
         bool $includeVolumes = true,
+        bool $includeAppDir = false,
     ): array {
-        return $this->run(self::OP_PUSH, $app, $migrationId, $includeFiles, $logger, $includeVolumes);
+        return $this->run(self::OP_PUSH, $app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);
     }
 
     /**
@@ -69,8 +76,9 @@ final class AgentMigrationOps extends AgentService
         bool $includeFiles,
         ?callable $logger = null,
         bool $includeVolumes = true,
+        bool $includeAppDir = false,
     ): array {
-        return $this->run(self::OP_PULL, $app, $migrationId, $includeFiles, $logger, $includeVolumes);
+        return $this->run(self::OP_PULL, $app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);
     }
 
     /**
@@ -84,6 +92,7 @@ final class AgentMigrationOps extends AgentService
         bool $includeFiles,
         ?callable $logger,
         bool $includeVolumes,
+        bool $includeAppDir,
     ): array {
         try {
             $migrationId = MigrationRepo::assertMigrationId($migrationId);
@@ -97,6 +106,7 @@ final class AgentMigrationOps extends AgentService
             'migration_id' => $migrationId,
             'include_files' => $includeFiles,
             'include_volumes' => $includeVolumes,
+            'include_app_dir' => $includeAppDir,
         ]);
 
         $result = is_array($job['result'] ?? null) ? $job['result'] : [];

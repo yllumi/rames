@@ -60,10 +60,21 @@ use RuntimeException;
  * tidak memanggil `MigrationVolumes`. Tidak ada gate versi baru yang ditambahkan
  * untuk ini (gate lama tetap fail-closed bila op tidak dilaporkan).
  *
+ * **Cakupan berkas = seluruh direktori app** (`include_app_dir=true`). Pada host
+ * yang sama pun root app agent (`<apps_path agent>/<name>`) ≠ root app lokal
+ * (`<apps_path dashboard>/<name>`), dan container dashboard hanya me-mount
+ * `${PWD}` (direktori instalasi dashboard) — jadi menyalin langsung dari
+ * direktori agent tidak mungkin. Snapshot restic lewat agent adalah satu-satunya
+ * jalur. Karena source compose app bisa tidak punya `volumes:` sama sekali
+ * (mis. build context Next.js `build: .`), daftar bind saja tidak cukup: push
+ * dan pull memakai mode direktori penuh (`.git` tetap dikecualikan). Named volume
+ * tetap tidak disalin (`include_volumes=false`).
+ *
  * Alur apply per app (sequential; downtime terjadwal):
  *
  *  1. stop app di agent (job `stop`);
- *  2. `migration_push` **files-only** (`include_volumes=false`) → snapshot
+ *  2. `migration_push` **files-only** (`include_volumes=false`) dengan
+ *     `include_app_dir=true` (seluruh direktori app) → snapshot
  *     `migration:<id>`;
  *  3. pindah `server_id` → `local` (atomik); metadata (`subdomain`,
  *     `custom_domain(s)`, `primary_*`, `container_prefix`, SSL, `limits`,
@@ -72,8 +83,8 @@ use RuntimeException;
  *  4. hapus **container** sumber lewat Engine lokal (stop + remove
  *     `force=true, removeVolumes=false`) — volume/network **tidak pernah**
  *     dihapus;
- *  5. siapkan direktori app lokal lalu pull berkas (`LocalMigrationSide`
- *     files-only);
+ *  5. siapkan direktori app lokal lalu pull berkas (seluruh direktori app,
+ *     `LocalMigrationSide` files-only + `include_app_dir=true`);
  *  6. alokasikan ulang host port dari rentang server **local** (port lama
  *     dipertahankan bila masih di rentang & bebas), tulis override port, lalu
  *     deploy lokal (`DeployerFactory`/`LocalDeployer` — vhost ditulis ulang);
@@ -447,7 +458,12 @@ final class LocalizeService
             $sourceStopped = true;
 
             $this->step($runId, 'push', 'Mengirim snapshot berkas app (tanpa volume) ke repo migrasi ...', $record);
-            $snapshots = $agentSide->pushData($app, $runId, true, $this->progressLogger($runId), false);
+            $snapshots = $agentSide->pushData($app, $runId, true, $this->progressLogger($runId), false, true);
+            // Fail-fast: agent lama mengabaikan `include_app_dir`, sehingga push
+            // mengembalikan `status: skipped` dan direktori app lokal nanti kosong.
+            // Jangan lanjut ke switch/deploy — gejalanya menyesatkan ("Base compose
+            // tidak ditemukan") dan langsung menunjuk agent yang perlu diperbarui.
+            $this->assertFilesTransferred($snapshots['files'] ?? [], 'push', $serverId);
             $record['snapshots'] = $snapshots;
             $this->writeRecord($runId, $record);
 
@@ -462,7 +478,10 @@ final class LocalizeService
             $this->ensureDir($dir);
 
             $this->step($runId, 'pull', 'Memulihkan berkas app di direktori lokal ...', $record);
-            $localSide->pullData($localDoc, $runId, true, $this->progressLogger($runId), false);
+            $pulled = $localSide->pullData($localDoc, $runId, true, $this->progressLogger($runId), false, true);
+            // Sama seperti push: `skipped`/snapshot kosong berarti berkas app
+            // tidak pernah dipulihkan — hentikan sebelum alokasi port/deploy.
+            $this->assertFilesTransferred($pulled['files'] ?? [], 'pull', $serverId);
 
             $this->step($runId, 'ports', 'Mengalokasikan host port dari rentang server local ...', $record);
             // Rencana port dihitung ulang di dalam lock (setelah container
@@ -1740,6 +1759,44 @@ final class LocalizeService
         if ($this->logger !== null) {
             ($this->logger)($stage, $message);
         }
+    }
+
+    /**
+     * Pastikan push/pull berkas app benar-benar terjadi.
+     *
+     * Agent versi lama yang belum mengenal `include_app_dir` menjalankan
+     * perilaku lama dan mengembalikan `status: skipped` (atau snapshot kosong);
+     * localize **tidak boleh** diam-diam lanjut — direktori app lokal akan kosong
+     * dan deploy gagal dengan pesan yang tidak menunjuk sebab. Pesan galat tidak
+     * memuat kredensial apa pun, hanya id server.
+     *
+     * @param array<string,mixed> $files hasil `MigrationFiles::push()/pull()`
+     */
+    private function assertFilesTransferred(array $files, string $direction, string $serverId): void
+    {
+        $status = is_string($files['status'] ?? null) ? strtolower($files['status']) : '';
+        $snapshot = $files['snapshot'] ?? null;
+        $hasSnapshot = is_string($snapshot) && $snapshot !== '';
+
+        if ($status !== 'skipped' && $hasSnapshot) {
+            return;
+        }
+
+        $statusSafe = (string) preg_replace('/[^a-z0-9_-]/', '', $status);
+        $statusSafe = substr($statusSafe, 0, 32);
+        $detail = $statusSafe !== '' && $statusSafe !== 'ok'
+            ? 'status: ' . $statusSafe
+            : 'snapshot kosong';
+
+        $verb = $direction === 'push'
+            ? 'mengirim berkas app ke repo migrasi'
+            : 'memulihkan berkas app di server lokal';
+
+        throw new RuntimeException(
+            'Gagal ' . $verb . ' (' . $detail . ') — agent ' . $serverId
+            . ' kemungkinan masih versi lama (belum mendukung include_app_dir). '
+            . 'Perbarui kode agent di server itu lalu ulangi localize.'
+        );
     }
 
     /** Pesan galat ringkas satu baris (tanpa newline, dibatasi). */

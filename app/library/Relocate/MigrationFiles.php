@@ -34,6 +34,20 @@ use Symfony\Component\Yaml\Yaml;
  *    adalah mount `<appDir>`, hasilnya kembali ke `<appDir>/<rel>`. Target
  *    `/data` akan menghasilkan `<appDir>/data/<rel>` (dobel) — jangan dipakai.
  *
+ * **Mode direktori penuh (`$includeAppDir = true`)** — dipakai `localize` pada
+ * host yang sama. Di sana root app **server agent** (`<apps_path agent>/<name>`)
+ * dan root app **lokal** (`<apps_path dashboard>/<name>`) adalah dua direktori
+ * berbeda; container dashboard hanya me-mount `${PWD}` (direktori instalasi
+ * dashboard), jadi tidak bisa menyalin langsung dari direktori agent. Satu-
+ * satunya jalur adalah snapshot restic lewat agent. Karena itu rencana berkas
+ * mode ini adalah **seluruh direktori app** — satu path relatif `''`
+ * (container path `/data`) — bukan daftar bind. `.git` tetap dikecualikan.
+ * Path di luar direktori app (`plan()['outside']`) tetap ditolak fail-fast.
+ * Mode ini **tidak** boleh menghasilkan `status: skipped`: direktori app yang
+ * tidak ada adalah galat (bukan alasan melewati berkas). Default `false`
+ * mempertahankan perilaku `migrate` (hanya bind di dalam direktori app; app
+ * tanpa bind dilewati).
+ *
  * Kedua operasi menolak berjalan selama masih ada container project yang hidup
  * (`VolumeStateGuard`). Snapshot sumber read-only; data sumber tidak diubah.
  */
@@ -144,13 +158,19 @@ final class MigrationFiles
     }
 
     /**
-     * Backup berkas bind direktori app ke repo migrasi.
+     * Backup berkas direktori app ke repo migrasi.
+     *
+     * `$includeAppDir = true` mem-backup **seluruh direktori app** (satu target
+     * `/data`, `.git` dikecualikan) alih-alih hanya bind yang dideklarasikan
+     * compose. Direktori app yang tidak ada adalah galat — mode ini tidak pernah
+     * `skipped`.
      *
      * @param array<string,mixed> $app
+     * @param bool                $includeAppDir true = snapshot seluruh direktori app (kebutuhan `localize`)
      * @return array{status:string,paths:array<int,string>,snapshot:?string}
-     * @throws RuntimeException project berjalan / path tak didukung / restic gagal
+     * @throws RuntimeException project berjalan / path tak didukung / direktori app hilang / restic gagal
      */
-    public function push(array $app, string $migrationId): array
+    public function push(array $app, string $migrationId, bool $includeAppDir = false): array
     {
         $migrationId = MigrationRepo::assertMigrationId($migrationId);
         $project = MigrationVolumes::projectOf($app);
@@ -158,21 +178,29 @@ final class MigrationFiles
         if ($plan['outside'] !== []) {
             $this->assertMovable($app);
         }
-        if ($plan['dir'] !== '' && $plan['dir'] !== '/' && !is_dir($plan['dir'])) {
-            throw new RuntimeException("Direktori app tidak ditemukan di server ini ({$plan['dir']}) — berkas tidak bisa dikirim.");
-        }
-        if ($plan['paths'] === []) {
-            $this->log('migration', "App {$project} tidak punya bind di dalam direktori app — berkas dilewati.");
 
-            return ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+        $dir = $plan['dir'];
+        if ($includeAppDir) {
+            // Mode direktori penuh: target selalu '' (container path /data).
+            self::assertAppDirResolvable($plan, 'berkas tidak bisa dikirim');
+            $paths = [''];
+        } else {
+            if ($dir !== '' && $dir !== '/' && !is_dir($dir)) {
+                throw new RuntimeException("Direktori app tidak ditemukan di server ini ({$dir}) — berkas tidak bisa dikirim.");
+            }
+            if ($plan['paths'] === []) {
+                $this->log('migration', "App {$project} tidak punya bind di dalam direktori app — berkas dilewati.");
+
+                return ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+            }
+            $paths = $plan['paths'];
         }
 
         $repo = $this->repo();
         $repo->assertConfigured();
         $this->guard()->assertProjectStopped($project);
 
-        $dir = $plan['dir'];
-        $targets = self::containerPaths($plan['paths']);
+        $targets = self::containerPaths($paths);
         $tags = MigrationRepo::tags($migrationId, MigrationRepo::KIND_FILES, $project);
 
         $snapshot = $repo->withSpec(
@@ -189,20 +217,24 @@ final class MigrationFiles
             }
         );
 
-        $this->log('migration', 'Berkas app (' . count($plan['paths']) . ' path) → snapshot ' . $snapshot . '.');
+        $this->log('migration', $includeAppDir
+            ? 'Berkas app (seluruh direktori app) → snapshot ' . $snapshot . '.'
+            : 'Berkas app (' . count($paths) . ' path) → snapshot ' . $snapshot . '.');
 
-        return ['status' => 'ok', 'paths' => $plan['paths'], 'snapshot' => $snapshot];
+        return ['status' => 'ok', 'paths' => $paths, 'snapshot' => $snapshot];
     }
 
     /**
-     * Restore berkas bind direktori app dari snapshot migrasi — hanya path yang
-     * sama, tanpa `--delete`.
+     * Restore berkas direktori app dari snapshot migrasi — hanya path yang
+     * sama (mode bind) atau seluruh `/data` (mode direktori penuh), tanpa
+     * `--delete`. Target tetap `/` pada kedua mode.
      *
      * @param array<string,mixed> $app
+     * @param bool                $includeAppDir true = seluruh direktori app (kebutuhan `localize`)
      * @return array{status:string,paths:array<int,string>,snapshot:?string}
-     * @throws RuntimeException tidak ada snapshot / project berjalan / restic gagal
+     * @throws RuntimeException tidak ada snapshot / project berjalan / direktori app hilang / restic gagal
      */
-    public function pull(array $app, string $migrationId): array
+    public function pull(array $app, string $migrationId, bool $includeAppDir = false): array
     {
         $migrationId = MigrationRepo::assertMigrationId($migrationId);
         $project = MigrationVolumes::projectOf($app);
@@ -210,11 +242,19 @@ final class MigrationFiles
         if ($plan['outside'] !== []) {
             $this->assertMovable($app);
         }
-        if ($plan['dir'] !== '' && $plan['dir'] !== '/' && !is_dir($plan['dir'])) {
-            throw new RuntimeException("Direktori app tidak ditemukan di server ini ({$plan['dir']}) — berkas tidak bisa dipulihkan.");
-        }
-        if ($plan['paths'] === []) {
-            return ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+
+        $dir = $plan['dir'];
+        if ($includeAppDir) {
+            self::assertAppDirResolvable($plan, 'berkas tidak bisa dipulihkan');
+            $paths = [''];
+        } else {
+            if ($dir !== '' && $dir !== '/' && !is_dir($dir)) {
+                throw new RuntimeException("Direktori app tidak ditemukan di server ini ({$dir}) — berkas tidak bisa dipulihkan.");
+            }
+            if ($plan['paths'] === []) {
+                return ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+            }
+            $paths = $plan['paths'];
         }
 
         $repo = $this->repo();
@@ -229,8 +269,7 @@ final class MigrationFiles
             );
         }
 
-        $dir = $plan['dir'];
-        $includes = self::containerPaths($plan['paths']);
+        $includes = self::containerPaths($paths);
         $repo->withSpec(
             [$dir . ':/data:rw'],
             true,
@@ -239,9 +278,34 @@ final class MigrationFiles
             }
         );
 
-        $this->log('migration', 'Berkas app (' . count($plan['paths']) . ' path) dipulihkan dari snapshot ' . $snapshot . '.');
+        $this->log('migration', $includeAppDir
+            ? 'Berkas app (seluruh direktori app) dipulihkan dari snapshot ' . $snapshot . '.'
+            : 'Berkas app (' . count($paths) . ' path) dipulihkan dari snapshot ' . $snapshot . '.');
 
-        return ['status' => 'ok', 'paths' => $plan['paths'], 'snapshot' => $snapshot];
+        return ['status' => 'ok', 'paths' => $paths, 'snapshot' => $snapshot];
+    }
+
+    /**
+     * Mode direktori penuh butuh root app yang pasti dan sudah ada. Tanpa root
+     * yang jelas tidak ada yang bisa di-snapshot/dipulihkan — jangan menebak
+     * dan jangan `skipped`.
+     *
+     * @param array{dir:string,paths:array<int,string>,outside:array<int,string>} $plan
+     * @throws RuntimeException direktori app tidak diketahui/tidak ada
+     */
+    private static function assertAppDirResolvable(array $plan, string $consequence): void
+    {
+        $dir = $plan['dir'];
+        if ($dir === '' || $dir === '/') {
+            throw new RuntimeException(
+                'Direktori app tidak diketahui — mode seluruh direktori app tidak bisa dipakai (' . $consequence . ').'
+            );
+        }
+        if (!is_dir($dir)) {
+            throw new RuntimeException(
+                "Direktori app tidak ditemukan di server ini ({$dir}) — seluruh direktori app tidak bisa dipindahkan; {$consequence}."
+            );
+        }
     }
 
     /**

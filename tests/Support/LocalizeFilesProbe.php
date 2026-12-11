@@ -19,19 +19,19 @@ final class LocalizeFilesProbe
     }
 
     /** @return array{status:string,paths:array<int,string>,snapshot:string} */
-    public function push(array $app, string $migrationId): array
+    public function push(array $app, string $migrationId, bool $includeAppDir = false): array
     {
-        $this->note('files:push:' . $migrationId);
+        $this->note('files:push:' . $migrationId . ':appdir=' . ($includeAppDir ? '1' : '0'));
 
-        return ['status' => 'ok', 'paths' => ['data'], 'snapshot' => '1a2b3c4d5e6f7890'];
+        return ['status' => 'ok', 'paths' => [$includeAppDir ? '' : 'data'], 'snapshot' => '1a2b3c4d5e6f7890'];
     }
 
     /** @return array{status:string,paths:array<int,string>,snapshot:string} */
-    public function pull(array $app, string $migrationId): array
+    public function pull(array $app, string $migrationId, bool $includeAppDir = false): array
     {
-        $this->note('files:pull:' . $migrationId);
+        $this->note('files:pull:' . $migrationId . ':appdir=' . ($includeAppDir ? '1' : '0'));
 
-        return ['status' => 'ok', 'paths' => ['data'], 'snapshot' => '1a2b3c4d5e6f7890'];
+        return ['status' => 'ok', 'paths' => [$includeAppDir ? '' : 'data'], 'snapshot' => '1a2b3c4d5e6f7890'];
     }
 
     private function note(string $line): void

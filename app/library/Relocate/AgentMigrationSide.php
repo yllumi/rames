@@ -40,9 +40,9 @@ final class AgentMigrationSide implements MigrationSide
         $this->agent->teardown($app);
     }
 
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
-        $result = $this->agent->migrationPush($app, $migrationId, $includeFiles, $logger, $includeVolumes);
+        $result = $this->agent->migrationPush($app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);
 
         return [
             'volumes' => is_array($result['volumes'] ?? null) ? $result['volumes'] : [],
@@ -50,9 +50,9 @@ final class AgentMigrationSide implements MigrationSide
         ];
     }
 
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
-        $result = $this->agent->migrationPull($app, $migrationId, $includeFiles, $logger, $includeVolumes);
+        $result = $this->agent->migrationPull($app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);
 
         return [
             'volumes' => is_array($result['volumes'] ?? null) ? $result['volumes'] : [],

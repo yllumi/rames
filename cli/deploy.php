@@ -62,13 +62,15 @@ declare(strict_types=1);
  * Fase 4a relokasi (migrasi satu app): mode `migration_push|migration_pull`
  * memindahkan data app lewat repo restic migrasi (`RESTIC_MIGRATION_REPOSITORY`)
  * **di server ini** — `MigrationVolumes` + `MigrationFiles`, payload job hanya
- * `migration_id` + `include_files` + `include_volumes` (tanpa kredensial).
- * `include_volumes=false` (default true) mematikan snapshot named volume —
- * `localize` di host yang sama hanya memindahkan berkas bind. `push` berjalan di
- * server sumber, `pull` di server tujuan (volume sudah dibuat deploy target).
- * Kedua mode tidak menyentuh compose/container/Nginx; hasil mesin ditulis ke
- * `result` rekaman job. Seam uji: `RAMES_MIGRATION_VOLUMES_CLASS`,
- * `RAMES_MIGRATION_FILES_CLASS`.
+ * `migration_id` + `include_files` + `include_volumes` + `include_app_dir`
+ * (tanpa kredensial). `include_volumes=false` (default true) mematikan snapshot
+ * named volume — `localize` di host yang sama hanya memindahkan berkas.
+ * `include_app_dir=true` (default false) mem-backup/restore **seluruh direktori
+ * app** (bukan hanya bind) karena root app agent ≠ root app lokal di host yang
+ * sama. `push` berjalan di server sumber, `pull` di server tujuan (volume sudah
+ * dibuat deploy target). Kedua mode tidak menyentuh compose/container/Nginx;
+ * hasil mesin ditulis ke `result` rekaman job. Seam uji:
+ * `RAMES_MIGRATION_VOLUMES_CLASS`, `RAMES_MIGRATION_FILES_CLASS`.
  */
 
 use app\library\Agent\AgentAdoption;
@@ -467,6 +469,13 @@ if (in_array($mode, ['migration_push', 'migration_pull'], true)) {
         $includeVolumes = array_key_exists('include_volumes', $jobPayload)
             ? (bool) $jobPayload['include_volumes']
             : true;
+        // `include_app_dir` opsional (default false): `true` = snapshot/restore
+        // **seluruh direktori app**, bukan hanya bind yang dideklarasikan
+        // compose. `localize` memakai ini karena root app agent berbeda dari
+        // root app lokal (container dashboard tidak me-mount direktori agent).
+        $includeAppDir = array_key_exists('include_app_dir', $jobPayload)
+            ? (bool) $jobPayload['include_app_dir']
+            : false;
 
         $repo = new \app\library\Relocate\MigrationRepo();
         // Pesan actionable bila repo migrasi server ini belum dikonfigurasi.
@@ -497,12 +506,12 @@ if (in_array($mode, ['migration_push', 'migration_pull'], true)) {
         if ($mode === 'migration_push') {
             $volumesResult = $includeVolumes ? $volumes->push($app, $migrationId) : [];
             $filesResult = $includeFiles
-                ? $files->push($app, $migrationId)
+                ? $files->push($app, $migrationId, $includeAppDir)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
         } else {
             $volumesResult = $includeVolumes ? $volumes->pull($app, $migrationId) : [];
             $filesResult = $includeFiles
-                ? $files->pull($app, $migrationId)
+                ? $files->pull($app, $migrationId, $includeAppDir)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
         }
 

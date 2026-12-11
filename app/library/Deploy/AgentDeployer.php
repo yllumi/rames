@@ -1425,8 +1425,9 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         bool $includeFiles = true,
         ?callable $logger = null,
         bool $includeVolumes = true,
+        bool $includeAppDir = false,
     ): array {
-        return $this->migration->migrationPush($app, $migrationId, $includeFiles, $logger, $includeVolumes);
+        return $this->migration->migrationPush($app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);
     }
 
     /**
@@ -1442,8 +1443,9 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         bool $includeFiles = true,
         ?callable $logger = null,
         bool $includeVolumes = true,
+        bool $includeAppDir = false,
     ): array {
-        return $this->migration->migrationPull($app, $migrationId, $includeFiles, $logger, $includeVolumes);
+        return $this->migration->migrationPull($app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);
     }
 
     /** Unduh satu potongan dump `.sql` dari server agent. {@see AgentBackupOps::downloadDumpChunk()} */

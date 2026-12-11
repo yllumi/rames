@@ -194,6 +194,54 @@ class MigrationAgentJobTest extends TestCase
         $this->assertSame([], $this->jobs->all());
     }
 
+    public function testIncludeAppDirDefaultsToFalseAndIsRecorded(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_push',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_files' => true,
+        ]);
+
+        $this->assertSame(200, $status);
+        $record = $this->jobs->find((string) $body['job_id']);
+        $this->assertNotNull($record);
+        $this->assertFalse($record['payload']['include_app_dir'], 'payload lama tanpa include_app_dir = bind saja');
+    }
+
+    public function testIncludeAppDirTrueIsRecordedForLocalize(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_pull',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_files' => true,
+            'include_volumes' => false,
+            'include_app_dir' => true,
+        ]);
+
+        $this->assertSame(200, $status);
+        $record = $this->jobs->find((string) $body['job_id']);
+        $this->assertNotNull($record);
+        $this->assertTrue($record['payload']['include_app_dir']);
+        $this->assertFalse($record['payload']['include_volumes']);
+    }
+
+    public function testIncludeAppDirMustBeBoolean(): void
+    {
+        [$status, $body] = $this->create([
+            'op' => 'migration_push',
+            'app' => $this->appPayload(),
+            'migration_id' => self::MIGRATION_ID,
+            'include_app_dir' => 'yes',
+        ]);
+
+        $this->assertSame(400, $status);
+        $this->assertSame('invalid_request', $body['reason']);
+        $this->assertSame([], $this->spawned);
+        $this->assertSame([], $this->jobs->all());
+    }
+
     /**
      * @param array<string,mixed> $payload
      * @return array{0:int,1:array<string,mixed>}

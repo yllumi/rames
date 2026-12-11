@@ -153,6 +153,15 @@ final class LocalizeRecordingSide implements MigrationSide
     /** @var callable|null */
     public $deployHook = null;
 
+    /** @var callable|null peniru restore snapshot (dipanggil setelah pull) */
+    public $pullHook = null;
+
+    /** @var array<string,mixed>|null hasil `MigrationFiles::push()` pengganti (simulasi agent lama) */
+    public ?array $pushFiles = null;
+
+    /** @var array<string,mixed>|null hasil `MigrationFiles::pull()` pengganti (simulasi agent lama) */
+    public ?array $pullFiles = null;
+
     /** @var array<string,mixed> */
     public array $patch = [
         'status' => 'running',
@@ -222,9 +231,9 @@ final class LocalizeRecordingSide implements MigrationSide
         $this->calls[] = ['teardown'];
     }
 
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
-        $this->calls[] = ['push', $migrationId, $includeFiles, $includeVolumes];
+        $this->calls[] = ['push', $migrationId, $includeFiles, $includeVolumes, $includeAppDir];
         $this->track('side:push');
         if ($this->pushError !== null) {
             throw $this->pushError;
@@ -232,18 +241,23 @@ final class LocalizeRecordingSide implements MigrationSide
 
         return [
             'volumes' => [],
-            'files' => ['status' => 'ok', 'paths' => ['data'], 'snapshot' => '1a2b3c4d5e6f7890'],
+            'files' => $this->pushFiles
+                ?? ['status' => 'ok', 'paths' => [''], 'snapshot' => '1a2b3c4d5e6f7890'],
         ];
     }
 
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
-        $this->calls[] = ['pull', $migrationId, $includeFiles, $includeVolumes];
+        $this->calls[] = ['pull', $migrationId, $includeFiles, $includeVolumes, $includeAppDir];
+        if (is_callable($this->pullHook)) {
+            ($this->pullHook)($app, $includeAppDir);
+        }
         $this->track('side:pull');
 
         return [
             'volumes' => [],
-            'files' => ['status' => 'ok', 'paths' => ['data'], 'snapshot' => '1a2b3c4d5e6f7890'],
+            'files' => $this->pullFiles
+                ?? ['status' => 'ok', 'paths' => [''], 'snapshot' => '1a2b3c4d5e6f7890'],
         ];
     }
 
@@ -449,8 +463,10 @@ class LocalizeServiceTest extends TestCase
         // pull → deploy → state lokal.
         $this->assertSame(['stop', 'push'], $this->agentSide->stages());
         $this->assertSame(false, $this->agentSide->calls[1][3], 'push wajib files-only (include_volumes=false)');
+        $this->assertTrue($this->agentSide->calls[1][4], 'push wajib seluruh direktori app (include_app_dir=true)');
         $this->assertSame(['pull', 'deploy'], $this->localSide->stages());
         $this->assertSame(false, $this->localSide->calls[0][3], 'pull wajib files-only (include_volumes=false)');
+        $this->assertTrue($this->localSide->calls[0][4], 'pull wajib seluruh direktori app (include_app_dir=true)');
 
         $removeIndex = $this->indexOfEvent('docker:remove:src1:no-volumes');
         $pullIndex = $this->indexOfEvent('side:pull');
@@ -529,6 +545,56 @@ class LocalizeServiceTest extends TestCase
         $this->assertSame([], $summary['warnings']);
     }
 
+    /**
+     * Reproduksi produksi: compose app **tanpa `volumes:`** (build context
+     * `build: .`, mis. Next.js). Dulu `push` files-only melewati berkas
+     * (`skipped`) sehingga direktori lokal kosong dan deploy gagal
+     * ("Base compose tidak ditemukan"). `localize` wajib memakai mode seluruh
+     * direktori app pada push **dan** pull.
+     */
+    public function testAppWithBuildOnlyComposeIsLocalizedWithWholeDirectoryMode(): void
+    {
+        // Compose sumber (root app agent berbeda dengan root app lokal).
+        $compose = "services:\n  web:\n    build: .\n    image: demo:local\n";
+        $localDir = $this->tmp . '/apps/' . self::PROJECT;
+        @unlink($localDir . '/docker-compose.yml');
+        @rmdir($localDir);
+        $this->assertDirectoryDoesNotExist($localDir, 'target lokal belum punya direktori app');
+
+        $agentDir = $this->tmp . '/agent-apps/' . self::PROJECT;
+        mkdir($agentDir, 0777, true);
+        file_put_contents($agentDir . '/docker-compose.yml', $compose);
+
+        $this->agentApp();
+        $this->queueProof(['demo-web-1'], ['demo_data']);
+
+        // Tiru restore snapshot: berkas dari root app agent mendarat di root app
+        // lokal (jalur restic sungguhan diuji di MigrationResticArgvTest).
+        $this->localSide->pullHook = function (array $app, bool $includeAppDir) use ($agentDir, $localDir): void {
+            $this->assertTrue($includeAppDir, 'pull localize wajib mode seluruh direktori app');
+            @mkdir($localDir, 0777, true);
+            copy($agentDir . '/docker-compose.yml', $localDir . '/docker-compose.yml');
+        };
+        $this->localSide->deployHook = function (): void {
+            $this->docker->rowsByProject[self::PROJECT] = [self::engineRow('local1', true, 41100)];
+        };
+
+        $summary = $this->service()->localize(['server_id' => self::SERVER_ID]);
+
+        $this->assertSame([], $summary['failed'], (string) json_encode($summary['failed']));
+        $this->assertCount(1, $summary['localized']);
+        $this->assertSame(LocalizeService::STATUS_DONE, $summary['localized'][0]['run_status']);
+
+        $this->assertSame('push', $this->agentSide->calls[1][0]);
+        $this->assertTrue($this->agentSide->calls[1][4], 'push wajib include_app_dir=true agar berkas tidak di-skip');
+        $this->assertFalse($this->agentSide->calls[1][3], 'named volume tetap tidak disalin');
+        $this->assertSame('pull', $this->localSide->calls[0][0]);
+        $this->assertTrue($this->localSide->calls[0][4], 'pull wajib include_app_dir=true');
+
+        $this->assertFileExists($localDir . '/docker-compose.yml', 'compose harus ada setelah pull (deploy lokal butuh base compose)');
+        $this->assertSame($compose, (string) file_get_contents($localDir . '/docker-compose.yml'));
+    }
+
     public function testEngineUnreachableIsReportedAsConnectivityErrorNotMismatch(): void
     {
         $this->agentApp();
@@ -577,6 +643,80 @@ class LocalizeServiceTest extends TestCase
         $this->assertSame('error', $record['status']);
         $this->assertFalse((bool) $record['rolled_back']);
         $this->assertSame('srv-a', $record['server_id']);
+    }
+
+    public function testPushSkippedByOldAgentFailsFastAndRestartsAgentWithoutRollback(): void
+    {
+        $this->agentApp();
+        $this->queueProof(['demo-web-1'], ['demo_data']);
+        // Agent lama mengabaikan `include_app_dir` ⇒ MigrationFiles::push skipped.
+        $this->agentSide->pushFiles = ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+
+        $summary = $this->service()->localize(['server_id' => self::SERVER_ID]);
+
+        $this->assertSame([], $summary['localized']);
+        $this->assertCount(1, $summary['failed']);
+        $this->assertFalse((bool) $summary['failed'][0]['rolled_back'], 'belum switch ⇒ bukan rollback');
+        $error = (string) $summary['failed'][0]['error'];
+        $this->assertStringContainsString('include_app_dir', $error);
+        $this->assertStringContainsString('versi lama', $error);
+        $this->assertStringContainsString('agent', $error);
+        $this->assertStringContainsString(self::SERVER_ID, $error);
+        $this->assertStringContainsString('status: skipped', $error);
+
+        // Fail-fast: berhenti setelah push; app agent di-start kembali.
+        $this->assertSame(['stop', 'push', 'start'], $this->agentSide->stages());
+        $this->assertSame([], $this->localSide->calls, 'tidak lanjut ke switch/pull/deploy');
+
+        $stored = $this->apps->find(self::APP_ID);
+        $this->assertNotNull($stored);
+        $this->assertSame(self::SERVER_ID, $stored['server_id']);
+        $this->assertSame('running', $stored['status']);
+    }
+
+    public function testPushWithEmptySnapshotFailsFastInsteadOfDeployingEmptyDirectory(): void
+    {
+        $this->agentApp();
+        $this->queueProof(['demo-web-1'], ['demo_data']);
+        $this->agentSide->pushFiles = ['status' => 'ok', 'paths' => [], 'snapshot' => null];
+
+        $summary = $this->service()->localize(['server_id' => self::SERVER_ID]);
+
+        $this->assertSame([], $summary['localized']);
+        $this->assertCount(1, $summary['failed']);
+        $error = (string) $summary['failed'][0]['error'];
+        $this->assertStringContainsString('snapshot kosong', $error);
+        $this->assertStringContainsString('include_app_dir', $error);
+        $this->assertSame(['stop', 'push', 'start'], $this->agentSide->stages());
+        $this->assertSame([], $this->localSide->calls);
+    }
+
+    public function testPullSkippedByOldAgentFailsAndRollsBackBeforePortAllocation(): void
+    {
+        $this->agentApp();
+        $this->queueProof(['demo-web-1'], ['demo_data']);
+        // Push sukses, tetapi pull berkas di sisi lokal ter-skip (agent lama).
+        $this->localSide->pullFiles = ['status' => 'skipped', 'paths' => [], 'snapshot' => null];
+
+        $summary = $this->service()->localize(['server_id' => self::SERVER_ID]);
+
+        $this->assertSame([], $summary['localized']);
+        $this->assertCount(1, $summary['failed']);
+        $this->assertTrue((bool) $summary['failed'][0]['rolled_back']);
+        $error = (string) $summary['failed'][0]['error'];
+        $this->assertStringContainsString('include_app_dir', $error);
+        $this->assertStringContainsString('versi lama', $error);
+        $this->assertStringContainsString('memulihkan berkas app di server lokal', $error);
+        $this->assertStringContainsString(self::SERVER_ID, $error);
+
+        // Berhenti tepat setelah pull: alokasi port & deploy lokal tidak jalan.
+        $this->assertSame(['pull'], $this->localSide->stages());
+        $this->assertSame(['stop', 'push', 'deploy', 'start', 'state'], $this->agentSide->stages());
+
+        $stored = $this->apps->find(self::APP_ID);
+        $this->assertNotNull($stored);
+        $this->assertSame(self::SERVER_ID, $stored['server_id'], 'rollback mengembalikan server_id');
+        $this->assertSame('running', $stored['status'], 'state agent ditarik setelah rollback');
     }
 
     public function testHostPortsAreReconciledFromActualContainersWithWarning(): void

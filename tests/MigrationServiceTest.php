@@ -64,9 +64,9 @@ final class RecordingMigrationSide implements MigrationSide
         $this->calls[] = ['teardown'];
     }
 
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
-        $this->calls[] = ['push', $migrationId, $includeVolumes];
+        $this->calls[] = ['push', $migrationId, $includeVolumes, $includeFiles, $includeAppDir];
 
         return [
             'volumes' => $includeVolumes ? $this->volumes : [],
@@ -74,9 +74,9 @@ final class RecordingMigrationSide implements MigrationSide
         ];
     }
 
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
-        $this->calls[] = ['pull', $migrationId, $includeVolumes];
+        $this->calls[] = ['pull', $migrationId, $includeVolumes, $includeFiles, $includeAppDir];
 
         return [
             'volumes' => $includeVolumes ? $this->volumes : [],
@@ -182,6 +182,9 @@ class MigrationServiceTest extends TestCase
 
         $this->assertSame(['stop', 'push'], $this->sides['srv-a']->stages());
         $this->assertSame(['deploy', 'stop', 'pull', 'start', 'state'], $this->sides['srv-b']->stages());
+
+        $this->assertFalse($this->sides['srv-a']->calls[1][4], 'migrate tetap memakai cakupan bind (include_app_dir=false)');
+        $this->assertFalse($this->sides['srv-b']->calls[2][4], 'pull migrate tetap include_app_dir=false');
 
         $record = $this->log->read($summary['migration_id']);
         $this->assertSame('done', $record['status']);

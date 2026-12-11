@@ -71,7 +71,7 @@ class LocalizeWorkerIncludeVolumesTest extends TestCase
         ]);
 
         $this->assertSame(0, $result['code'], $result['stderr'] . "\n" . $result['stdout']);
-        $this->assertSame(['files:push:' . self::MIGRATION_ID], $this->probeLines());
+        $this->assertSame(['files:push:' . self::MIGRATION_ID . ':appdir=0'], $this->probeLines());
 
         $record = (new AgentJobStore($this->work . '/jobs'))->find((string) $result['job_id']);
         $this->assertNotNull($record);
@@ -88,7 +88,24 @@ class LocalizeWorkerIncludeVolumesTest extends TestCase
 
         $this->assertSame(0, $result['code'], $result['stderr'] . "\n" . $result['stdout']);
         $this->assertContains('volumes:push:' . self::MIGRATION_ID, $this->probeLines());
-        $this->assertContains('files:push:' . self::MIGRATION_ID, $this->probeLines());
+        $this->assertContains('files:push:' . self::MIGRATION_ID . ':appdir=0', $this->probeLines());
+    }
+
+    public function testIncludeAppDirTrueIsForwardedToMigrationFiles(): void
+    {
+        $result = $this->runMigration('migration_push', [
+            'include_files' => true,
+            'include_volumes' => false,
+            'include_app_dir' => true,
+        ]);
+
+        $this->assertSame(0, $result['code'], $result['stderr'] . "\n" . $result['stdout']);
+        $this->assertSame(['files:push:' . self::MIGRATION_ID . ':appdir=1'], $this->probeLines());
+
+        $record = (new AgentJobStore($this->work . '/jobs'))->find((string) $result['job_id']);
+        $this->assertNotNull($record);
+        $this->assertSame('ok', $record['result']['files']['status']);
+        $this->assertSame([], $record['result']['volumes']);
     }
 
     public function testFilesOnlyPullSkipsBothWhenBothFlagsFalse(): void

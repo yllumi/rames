@@ -52,7 +52,7 @@ final class LocalMigrationSide implements MigrationSide
         $this->deployer($app)->teardown($app);
     }
 
-    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
         return [
             // `includeVolumes=false` (files-only, mis. `localize`) TIDAK boleh
@@ -60,17 +60,17 @@ final class LocalMigrationSide implements MigrationSide
             // dan dipakai project compose lokal yang namanya sama.
             'volumes' => $includeVolumes ? $this->volumes()->push($app, $migrationId) : [],
             'files' => $includeFiles
-                ? $this->files()->push($app, $migrationId)
+                ? $this->files()->push($app, $migrationId, $includeAppDir)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null],
         ];
     }
 
-    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true): array
+    public function pullData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
         return [
             'volumes' => $includeVolumes ? $this->volumes()->pull($app, $migrationId) : [],
             'files' => $includeFiles
-                ? $this->files()->pull($app, $migrationId)
+                ? $this->files()->pull($app, $migrationId, $includeAppDir)
                 : ['status' => 'skipped', 'paths' => [], 'snapshot' => null],
         ];
     }

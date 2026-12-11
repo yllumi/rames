@@ -483,6 +483,86 @@ class MigrationResticArgvTest extends TestCase
         $this->assertSame('lama', file_get_contents($dir . '/other.txt'), 'path di luar include tidak boleh tersentuh');
     }
 
+    /**
+     * App dengan compose `build: .` (tanpa `volumes:`) tetap **skipped** pada
+     * mode default (`migrate`) — perilaku lama tidak berubah.
+     */
+    public function testFilesPushWithoutBindsIsSkippedByDefault(): void
+    {
+        $dir = $this->appDir();
+        file_put_contents($dir . '/docker-compose.yml', "services:\n  web:\n    build: .\n    image: demo:local\n");
+
+        $files = new MigrationFiles($this->tmp . '/apps', $this->repo, $this->guard, $this->runner);
+        $result = $files->push(['id' => 'a1', 'name' => 'demo', 'compose_files' => ['docker-compose.yml']], self::ID);
+
+        $this->assertSame('skipped', $result['status']);
+        $this->assertSame([], $result['paths']);
+        $this->assertNull($result['snapshot']);
+        $this->assertSame([], $this->runner->calls, 'mode default tanpa bind tidak boleh memanggil restic');
+    }
+
+    /**
+     * `localize`: mode seluruh direktori app mem-backup `/data` (satu target),
+     * bukan daftar bind — `.git` tetap dikecualikan. Pull tetap `--target /`
+     * dengan `--include /data` dan tanpa `--delete`.
+     */
+    public function testFilesPushAndPullWholeAppDirectoryMode(): void
+    {
+        $dir = $this->appDir();
+        file_put_contents($dir . '/docker-compose.yml', "services:\n  web:\n    build: .\n    image: demo:local\n");
+        $this->runner->snapshotsJson = json_encode([
+            ['id' => '1a2b3c4d5e6f7890', 'tags' => ['migration:' . self::ID, 'kind:files']],
+        ]);
+        $this->runner->snapshotFiles = [
+            '1a2b3c4d5e6f7890' => ['/data/docker-compose.yml' => 'services: {}'],
+        ];
+
+        $files = new MigrationFiles($this->tmp . '/apps', $this->repo, $this->guard, $this->runner);
+        $app = ['id' => 'a1', 'name' => 'demo', 'compose_files' => ['docker-compose.yml']];
+
+        $pushed = $files->push($app, self::ID, true);
+        $this->assertSame('ok', $pushed['status']);
+        $this->assertSame([''], $pushed['paths'], 'mode direktori penuh = satu target /data');
+
+        $backup = $this->runner->callContaining('backup');
+        $this->assertContains($dir . ':/data:ro', $backup);
+        $this->assertContains('/data', $backup);
+        $this->assertNotContains('/data/data', $backup, 'bukan daftar bind');
+        $this->assertContains('.git', $backup, '.git tetap dikecualikan');
+
+        // Berkas lokal hilang (target belum punya compose) — pull mode penuh
+        // tetap memulihkan seluruh isi snapshot ke `<appDir>/...`.
+        file_put_contents($dir . '/docker-compose.yml', 'lama');
+        $pulled = $files->pull($app, self::ID, true);
+        $this->assertSame('ok', $pulled['status']);
+        $this->assertSame([''], $pulled['paths']);
+        $this->assertSame('services: {}', (string) file_get_contents($dir . '/docker-compose.yml'));
+
+        $restore = $this->runner->callContaining('restore');
+        $this->assertNotContains('--delete', $restore);
+        $this->assertContains('--include', $restore);
+        $this->assertContains('/data', $restore);
+        $this->assertContains($dir . ':/data:rw', $restore);
+        $targetIndex = array_search('--target', $restore, true);
+        $this->assertIsInt($targetIndex, 'argv restore wajib memuat --target');
+        $this->assertSame('/', $restore[$targetIndex + 1], 'target tetap / (jangan diubah)');
+    }
+
+    public function testFilesWholeAppDirectoryModeFailsWhenDirectoryMissing(): void
+    {
+        $files = new MigrationFiles($this->tmp . '/apps', $this->repo, $this->guard, $this->runner);
+        $app = ['id' => 'a1', 'name' => 'demo', 'compose_files' => ['docker-compose.yml']];
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessageMatches('/Direktori app tidak ditemukan/');
+
+        try {
+            $files->push($app, self::ID, true);
+        } finally {
+            $this->assertSame([], $this->runner->calls, 'direktori hilang ⇒ galat, bukan skipped/restic');
+        }
+    }
+
     public function testMigrationTagsAreUniquePerIdAndIdShapeIsValidated(): void
     {
         $first = MigrationRepo::tags(self::ID, MigrationRepo::KIND_VOLUME, 'demo', 'demo_data');
