@@ -194,14 +194,28 @@ Hanya hash password yang diganti — role, kepemilikan app, 2FA, dan API key tet
 - Buka `http://localhost:{APP_PORT}` (contoh: `http://localhost:8000`).
 - Login dengan kredensial dari Langkah 3.
 
-### Langkah 5 — Deploy app pertama
+### Langkah 5 — Tambahkan server agent, lalu deploy app pertama
 
-1. Klik **+ Create App**, isi **nama** (slug), **URL repo Git** (repo harus berisi `docker-compose.yml`), dan **branch**.
-2. Ikuti wizard: dashboard mendeteksi service & port, tampilkan halaman konfirmasi → klik submit.
-3. Deploy berjalan di background; status app berubah `deploying → running`.
-4. Config Nginx ditulis dan **nginx host di-reload otomatis** (lihat [Reload Nginx host](#reload-nginx-host-dari-dashboard)).
+**Prasyarat kebijakan (WAJIB).** Dashboard = **control plane** dan tidak men-deploy app; app baru hanya dibuat di server `kind=agent` (SPECS §7.14a). Sebelum create, daftarkan minimal satu server agent (lihat [Menambah server kedua](#menambah-server-kedua) / [Instalasi agent-only](#instalasi-agent-only-dashboard-tanpa-app-lokal)).
 
-Buka `http://{app}.{APP_DOMAIN}` di browser. Pastikan DNS subdomain mengarah ke server (untuk pengujian lokal: [Pengujian Lokal](#pengujian-lokal-subdomain)).
+1. Buka **Servers → Add Server** (atau **Provision Server**), isi token/PEM dari blok onboarding agent, lalu **Test connection** sampai `online` dan capability `deploy` terbaca.
+2. Klik **+ Create App**, pilih **server agent** di pemilih server, isi **nama** (slug), **URL repo Git** (repo harus berisi `docker-compose.yml`), dan **branch**.
+3. Ikuti wizard: dashboard mendeteksi service & port, tampilkan halaman konfirmasi → klik submit.
+4. Deploy berjalan di background **di server agent**; status app berubah `deploying → running`.
+5. Config Nginx ditulis dan **nginx di server agent di-reload otomatis** (lihat [Reload Nginx host](#reload-nginx-host-dari-dashboard)).
+
+Bila registry belum punya server agent, wizard menampilkan notice **Belum ada server agent** dan submit dinonaktifkan — server tetap penolak akhir (`server_id` kosong/`local` ditolak). Buka `http://{app}.{domainserver}` di browser; arahkan DNS subdomain ke **host agent** (untuk pengujian lokal: [Pengujian Lokal](#pengujian-lokal-subdomain)).
+
+### Instalasi agent-only (dashboard tanpa app lokal)
+
+Instalasi baru **wajib** memiliki setidaknya satu server agent; tidak ada lagi "deploy app di dashboard" (SPECS §7.14a). Ringkas:
+
+1. **Dashboard** cukup menjadi control plane: Docker Engine + Compose (dipasang installer) dan reverse proxy/Nginx untuk UI. Rentang port app (`PORT_RANGE_*`) hanya relevan untuk **app legacy** lama; instalasi baru tidak memakainya untuk app baru.
+2. **Agent** sebaiknya di host terpisah: arahkan wildcard DNS `*.<domain app>` ke host itu, lalu jalankan [`install.agent.sh`](./install.agent.sh) (rincian di [Menambah server kedua](#menambah-server-kedua)). Pada **host yang sama**, pakai direktori terpisah (`--dir /opt/rames-agent`, default) dan rentang port agent yang berbeda bila daemon-nya sama.
+3. Dashboard → **Servers → Add Server → Test connection**; pastikan baris ber-`kind=agent`, `online`, dan capability `deploy`/`ssl_issue` terbaca.
+4. **Create app** hanya menawarkan server agent. Impor project compose (`/apps/import`) tetap ada, tetapi hanya **memantau** project yang sudah berjalan di host dashboard.
+5. **App legacy lokal** (dari instalasi lama) tampil dengan badge `lokal (legacy)` dan **read-only**: lihat/stop/start/logs/terminal/files/backup/delete. Aksi tulis ditolak; pemindahan ke agent menunggu **`agentify`** (belum ada, SPECS §12). **JANGAN** memakai `localize` (exit 2) atau `migrate --to=local` (ditolak).
+6. **Memindahkan dashboard** nanti hanya memindahkan **state** (backup → restore → reconcile); container/volume app tetap di server agent.
 
 ### Langkah 6 — (Opsional) Custom domain & SSL
 
@@ -550,7 +564,7 @@ Setiap app diproses satu per satu: `server_id` diset → job `adopt` dikirim ke 
 
 Fase 4a relokasi (SPECS §8m.15, alur §5.48): memindahkan **satu** app managed — record di control plane, **volume project**, dan **berkas bind di dalam direktori app** — dari server sumber ke server target. Container **tidak** disalin: target men-deploy ulang (membuat container, volume kosong, dan vhost Nginx baru). Migrasi **tidak** menghapus apa pun di sumber (finalize belum ada).
 
-> **Bila sumber dan target berada di host/daemon yang sama**, jangan pakai `migrate`: gunakan [Konsolidasi app dari agent ke local](#konsolidasi-app-dari-agent-ke-local-host-yang-sama) — named volume tidak perlu disalin dan langsung dipakai ulang.
+> **Bila sumber dan target berada di host/daemon yang sama**, jangan pakai `migrate`: `localize` dulu dipakai untuk kasus ini tetapi kini **dinonaktifkan** (exit 2, dashboard bukan target deploy). Biarkan app tetap di server agent sampai `agentify` (local → agent) tersedia — SPECS §7.14a/§12.
 
 **Yang dipindahkan / tidak**
 
@@ -593,6 +607,7 @@ docker compose -f docker-compose.agent.yml -p rames-agent up -d --force-recreate
 > **WAJIB — Test connection ulang.** Capability `migration_push`/`migration_pull` dibaca dari **registry** (`servers.capabilities`, hasil Test connection), bukan ditebak dari versi. Agent yang baru diperbarui/di-recreate tetapi belum diuji akan ditolak migrasi.
 
 **3. Cek prasyarat app.**
+- **Target wajib server `kind=agent`**: `--to=local` **ditolak** (exit 2) — dashboard bukan target deploy (SPECS §7.14a). Arah resmi memindahkan app legacy `local` → agent (`agentify`) belum ada.
 - App **managed** (bukan `origin=folder`/`imported`); server sumber dan target **aktif**; sumber ≠ target.
 - Target belum memakai nama app, subdomain/custom domain, host port, atau prefix container yang sama.
 - Target punya ruang disk yang cukup untuk data (volume + berkas).
@@ -600,13 +615,13 @@ docker compose -f docker-compose.agent.yml -p rames-agent up -d --force-recreate
 
 **4. Dry-run (tidak menulis apa pun).**
 ```bash
-docker exec rames-webman php cli/relocate.php migrate --app=<idApp> --to=<server_id|local> --dry-run
+docker exec rames-webman php cli/relocate.php migrate --app=<idApp> --to=<server_id> --dry-run
 ```
 Status `planned` dan tanpa lock/rekaman. Bila sumber adalah agent, bind luar direktori app baru diperiksa saat job `migration_push` berjalan (dry-run hanya memberi warning).
 
 **5. Jalankan migrasi.**
 ```bash
-docker exec rames-webman php cli/relocate.php migrate --app=<idApp> --to=<server_id|local>
+docker exec rames-webman php cli/relocate.php migrate --app=<idApp> --to=<server_id>
 ```
 Opsi lain: `--no-data` (lewati push/pull; app sumber tetap dihentikan agar tidak dobel) dan `--keep-target-on-failure` (target dibiarkan ter-deploy saat rollback).
 
@@ -645,9 +660,11 @@ Finalize/penghapusan sumber otomatis **belum ada**. Setelah verifikasi data + DN
 
 ### Konsolidasi app dari agent ke local (host yang sama)
 
+> **DINONAKTIFKAN (Fase 5a).** `php cli/relocate.php localize` kini **selalu exit 2** (*"localize dinonaktifkan: dashboard tidak lagi menjadi target deploy; gunakan server agent (agentify menyusul)"*) — tidak ada store/HTTP yang disentuh. Dashboard adalah **control plane** dan app hanya dijalankan di server `kind=agent` (SPECS §7.14a); arah resmi memindahkan app legacy `local` → agent adalah **`agentify`** yang **belum ada** (SPECS §12). Prosedur di bawah disimpan sebagai **referensi historis implementasi**, **bukan** langkah yang boleh dijalankan.
+
 Fitur `localize` (SPECS §8m.17, alur §5.49): mengubah app milik server **agent** yang berjalan di **Docker daemon yang sama** dengan dashboard menjadi app `local` — setara app baru dashboard. Named volume **tidak dipindahkan**: nama project compose tidak berubah, sehingga volume lama otomatis dipakai deploy lokal. Berkas yang dipindahkan adalah **seluruh direktori app** (`include_app_dir=true`; app mode compose: `.git` dikecualikan; app repo Git: `.git` **ikut** — wajib untuk deploy/rebuild; `node_modules`/`.next`/`vendor` ikut) — bukan hanya daftar bind, karena root app agent berbeda dari root app lokal meski host/daemon sama. Downtime terjadwal; volume **tidak pernah** dihapus.
 
-**Kapan dipakai.** Setelah dashboard dipulihkan ke server C sementara server lama (A) masih menjalankan container app di **host yang sama** (pola [Restore dashboard ke server baru](#restore-dashboard-ke-server-baru-relokasi) + [claim](#jadikan-server-lama-a-agent-lalu-claim-app-nya)): claim hanya menyelaraskan record, container/volume tetap di A. `localize` memindahkan app itu ke scope `local` **tanpa** menyalin volume. Untuk app di host **berbeda**, gunakan [migrate](#memindahkan-app-antar-server-beserta-data).
+**Kapan dipakai — tidak lagi.** Tidak ada kondisi sah: CLI menolak semua pemanggilan (exit 2). Setelah restore dashboard, app yang berjalan di server lama tetap di **server agent** (claim menyelaraskan record); **jangan** mencoba menyatukannya ke `local`. Langkah 0–5 di bawah hanya referensi historis implementasi.
 
 **Prasyarat (WAJIB).**
 
@@ -725,12 +742,14 @@ Ketiganya **wajib berbeda** dan boleh berbagi bucket selama prefix berbeda. Repo
 
 **Catatan `restic copy` lintas zone.** `restic copy` membaca **dua** repo dalam satu proses dengan satu set kredensial lingkungan; bila zone/endpoint berbeda, satu set `AWS_*` tidak bisa menunjuk dua endpoint sekaligus — jadi **tidak ada jalur langsung** memindahkan riwayat antar zone. Snapshot lama **tetap di repo lama** dan hanya bisa dibaca selama repo itu masih dikonfigurasi (atau diakses manual dari mesin yang punya kredensialnya). Praktisnya: pertahankan repo lama (read-only) sampai retensi habis, atau pulihkan snapshot lama secara manual ke volume lalu backup ulang ke repo baru. **Jangan** menghapus repo lama sebelum ada salinan yang terverifikasi.
 
-**Urutan konsolidasi yang disarankan.**
+**Urutan yang disarankan.**
 
 1. Siapkan repo/prefix baru + env di semua server, uji `restic snapshots`.
-2. **`localize` satu app dulu** ([Konsolidasi app dari agent ke local](#konsolidasi-app-dari-agent-ke-local-host-yang-sama)) dan verifikasi menyeluruh: `status=running`, data bind + volume, URL/SSL, serta backup (jalankan **Backup sekarang** untuk volume itu dan lihat snapshot baru muncul di repo `local`).
-3. Baru lokalkan sisanya, satu per satu atau per server; verifikasi app pertama dari tiap server sebelum lanjut.
-4. Baru setelah semua app sehat: pensiunkan agent lama (proyeksi/artefak manual), dan tetapkan retensi repo lama.
+2. Migrasikan **antar-agent** memakai `php cli/relocate.php migrate` (target wajib server agent) dan verifikasi menyeluruh: `status=running`, data volume, URL/SSL, serta backup (jalankan **Backup sekarang** dan lihat snapshot baru di repo server itu).
+3. Ulangi per app/per server; verifikasi app pertama dari tiap server sebelum lanjut.
+4. Setelah semua app sehat: pensiunkan server/agent lama (proyeksi/artefak manual) dan tetapkan retensi repo lama.
+
+> **DILARANG** memakai `localize` sebagai bagian konsolidasi repo: CLI-nya dinonaktifkan (exit 2) dan scope `local` bukan target deploy. App legacy yang masih `local` tetap dipertahankan read-only sampai `agentify` ada.
 
 > **DILARANG** menghapus volume project, `docker compose down -v`, atau `docker volume rm` selama konsolidasi. **DILARANG** menghapus repo restic lama sebelum snapshot baru terverifikasi dan retensi selesai. Kredensial/passphrase tetap di luar server dan tidak pernah masuk log/argv.
 
@@ -746,7 +765,7 @@ Ketiganya **wajib berbeda** dan boleh berbagi bucket selama prefix berbeda. Repo
 
 ## Menambah server kedua
 
-Dashboard dapat mengendalikan **server tambahan** (multi-server): dashboard berperan **control plane**, server tambahan berperan **agent** — kode & image **sama**, dibedakan mode runtime (`RAMES_MODE=agent`; agent tidak punya UI). Server tempat dashboard berjalan tetap menangani app-nya sendiri sebagai server `local` (instalasi lama tidak berubah).
+Dashboard dapat mengendalikan **server tambahan** (multi-server): dashboard berperan **control plane**, server tambahan berperan **agent** — kode & image **sama**, dibedakan mode runtime (`RAMES_MODE=agent`; agent tidak punya UI). Server tempat dashboard berjalan **tidak lagi** menjadi target deploy: baris `local` hanya menampung app **legacy** yang read-only (lihat [Instalasi agent-only](#instalasi-agent-only-dashboard-tanpa-app-lokal)).
 
 1. **Di server baru** — siapkan wildcard DNS `*.<APP_DOMAIN>` mengarah ke server itu, lalu jalankan **installer satu perintah** [`install.agent.sh`](./install.agent.sh). Bootstrap ini memasang paket dasar + dependensi host (Docker Engine + Compose v2, Nginx, certbot), meng-clone Rames ke `/opt/rames-agent`, meminta domain/email (hanya bila belum ada), lalu menyerahkan instalasi ke `agent/install.sh`:
 
@@ -826,7 +845,7 @@ Rincian internal (route, guard, tahap worker, skenario gagal): `docs/ARCHITECTUR
 
 ### Member yang boleh memilih server
 
-Secara default **hanya server lokal** yang bisa dipakai member; **kelola registry** (`/servers`: tambah/ubah/hapus, token/PEM, Test connection) tetap **admin-only** (non-admin → 404). Admin dapat memberi **grant pemilihan server per user**:
+Wizard create **hanya menawarkan server `kind=agent`** — tanpa grant, member melihat catatan read-only server agent terpilih (atau notice *Belum ada server agent*). Server `local` tidak pernah menjadi target create (dashboard = control plane, SPECS §7.14a). **Kelola registry** (`/servers`: tambah/ubah/hapus, token/PEM, Test connection) tetap **admin-only** (non-admin → 404). Admin dapat memberi **grant pemilihan server per user**:
 
 1. Buka **Manage Users** (`/users`) → tombol **Edit** pada baris user (admin-only) → bagian **Akses server** (form terpisah `POST /users/{id}/servers`).
 2. Centang **Boleh memilih server** (`server_select=1`) lalu centang server yang diizinkan (`server_ids[]`), lalu simpan (**`POST /users/{id}/servers`**).
@@ -890,9 +909,9 @@ token admin global — dokumentasi `/api-docs` wajib login.
 | `DB_IMPORT_LEGACY_JSON` | `true` | Impor **sekali** `database/*.json` lama ke SQLite saat koneksi pertama |
 | `DNS_1` / `DNS_2` | `8.8.8.8` / `1.1.1.1` | DNS untuk container (diperlukan jika resolv.conf host bermasalah) |
 | `ADMIN_EMAIL` | — | Email untuk SSL Let's Encrypt (wajib saat mengaktifkan SSL). Untuk app di **server agent**, nilai ini dibaca dari `secrets/agent.env` **server itu** (bukan `.env` dashboard) — lihat [Menambah server kedua](#menambah-server-kedua) |
-| `LOCAL_PROJECTS_ROOT` | (kosong) | Satu root folder project yang boleh didaftarkan lewat mode **Folder project** di `/apps/create` (SPECS §7.2d). Wajib path **absolut** dan **di-mount path-identik** ke container dashboard. Kosong **dan** `LOCAL_PROJECTS_ROOTS` juga kosong ⇒ tab tersembunyi. Default compose: `${PWD}/.local-projects` (gitignored, `.gitkeep`) |
-| `LOCAL_PROJECTS_ROOTS` | (kosong) | Beberapa root sekaligus, dipisah `:` atau `,`. Bila diisi **menggantikan** `LOCAL_PROJECTS_ROOT`. Tiap root butuh satu baris mount path-identik sendiri di `docker-compose.yml` (mis. `- "/srv/arsip:/srv/arsip"`) |
-| `LOCAL_PROJECT_MAX_ENTRIES` | `300` | Batas jumlah entri folder per direktori pada modal browse (`GET /api/local-projects`); lebih dari itu `truncated: true` |
+| `LOCAL_PROJECTS_ROOT` | (kosong) | **Legacy/kompatibilitas** — mode **Folder project** sudah **ditarik** (SPECS §7.2d); nilai hanya dibaca agar app folder lama tetap dapat ditelusuri (read-only), **bukan** untuk create. Bila diisi, path wajib absolut dan di-mount path-identik (warisan perilaku lama). Tidak direkomendasikan untuk instalasi baru |
+| `LOCAL_PROJECTS_ROOTS` | (kosong) | **Legacy/kompatibilitas** — beberapa root dipisah `:`/`,`, menggantikan `LOCAL_PROJECTS_ROOT`. Hanya relevan untuk membaca app folder lama; tab/form create tidak ada |
+| `LOCAL_PROJECT_MAX_ENTRIES` | `300` | **Legacy/kompatibilitas** — batas entri listing `GET /api/local-projects` (browse read-only); lebih dari itu `truncated: true` |
 | `ALLOW_LOCAL_DOMAINS` | `false` | DEVELOPMENT: izinkan **domain non-publik** (`.local`, `.test`, `.internal`, `.lan`, `.home`, `.example`, `.invalid`, `.localhost`) sebagai custom domain utama & domain tambahan app — mis. `demo.dockerdeploy.local` (SPECS §7.3). Default `false` (hanya FQDN publik). SSL/HTTPS **tidak** tersedia untuk domain non-publik; validator tetap menolak wildcard/skema/path/IP. Perlu recreate container (env compose) |
 | `SSL_CHALLENGE` | `http` | Mode challenge: `http` (webroot) atau `dns-cloudflare` |
 | `SSL_CA_SERVER` | `production` | CA Let's Encrypt: `production` / `staging` (staging untuk uji) |
@@ -1010,21 +1029,7 @@ docker exec -it rames-webman php cli/billing.php notify --force
 
 Tanpa `MAIL_HOST`/`MAIL_FROM` valid, hasilnya `skipped` (`mail_unconfigured`) — bukan error; kegagalan SMTP dicatat `failed` di koleksi `notices` store billing.
 
-**Mengaktifkan mode "Folder project"** (SPECS §7.2d, ARCHITECTURE §5.46). Default aman: root `{proyek}/.local-projects` sudah di-mount otomatis oleh `docker-compose.yml`, jadi cukup taruh folder project di sana. Untuk root lain, mount **path-identik** (source == target) — daemon Docker ada di host sementara `docker compose` dijalankan di container:
-
-```yaml
-    volumes:
-      - "${PWD}:${PWD}"
-      # satu baris per root; path kiri == kanan
-      - "/srv/projects:/srv/projects"
-```
-
-```bash
-# .env
-LOCAL_PROJECTS_ROOTS=/srv/projects:/srv/arsip   # atau LOCAL_PROJECTS_ROOT=/srv/projects
-```
-
-Lalu **recreate** container dashboard (`docker compose up -d`; env dibaca saat container dibuat). Tab **Folder project** muncul di `/apps/create` hanya untuk admin dan hanya bila allowlist berisi minimal satu direktori yang benar-benar ada. Folder project wajib dapat ditulis dashboard (Rames menulis override ke `<folder>/.rames/`) dan berisi compose di **root** folder. **GOTCHA**: folder di luar mount **tidak terlihat** (tanpa fallback), dan `.rames/` berada di build context project — tambahkan `.rames/` ke `.dockerignore` project user bila build membaca context itu.
+**Mode "Folder project" — DITARIK (SPECS §7.2d, ARCHITECTURE §5.46).** Tab/form folder tidak lagi dirender dan `POST /apps/create/folder` **ditolak sebelum analisis/IO apa pun** (flash kebijakan + redirect; non-admin 404), karena app baru hanya di-deploy di server `kind=agent`. Env `LOCAL_PROJECTS_ROOT`/`LOCAL_PROJECTS_ROOTS`/`LOCAL_PROJECT_MAX_ENTRIES` dan `GET /api/local-projects` **tidak perlu diisi/dipakai** untuk instalasi baru; nilai lama hanya dipertahankan agar app folder legacy tetap dapat **dibaca** (browse/containment), bukan untuk create. **JANGAN** mengikuti panduan mount/aktivasi mode folder dari versi dokumen lama — tidak ada lagi jalur deploy in-place di host dashboard.
 
 ## Struktur Direktori (Ringkas)
 
@@ -1056,7 +1061,7 @@ app/
 │   ├── Deploy/                  # DeployerInterface, LocalDeployer, AgentDeployer, DeployerFactory,
 │   │                            #   ServerResolver, DeployWorkerLauncher, PortOverrides,
 │   │                            #   AppDirectory (direktori app), ComposeOverrides (layout `.rames/`),
-│   │                            #   LocalProjectFolder (allowlist mode folder project)
+│   │                            #   PlacementPolicy (kebijakan penempatan), LocalProjectFolder (legacy browse)
 │   ├── Deploy/Remote/           # pecahan operasi server agent: AgentContext, AgentService,
 │   │                            #   AgentJobRunner, AgentFileOps, AgentNetworkOps, AgentNginxSslOps,
 │   │                            #   AgentBackupOps (facade AgentDeployer hanya mendelegasikan)
@@ -1089,7 +1094,7 @@ database/                        # berkas JSON warisan (diimpor sekali) + keys/e
                                  #   DB SQLite: named volume `rames` → /var/lib/rames/rames.sqlite (§8i)
                                  #   branding/ = berkas logo brand kustom (fallback dev; gitignored, §7.16)
 apps/                           # hasil clone tiap app (gitignored)
-.local-projects/                # root default mode "Folder project" (gitignored; `.gitkeep` dipertahankan)
+.local-projects/                # sisa mode "Folder project" (ditarik; hanya kompatibilitas legacy)
 agent/                           # paket server agent: install.sh + README.md (multi-server)
 docker-compose.agent.yml         # compose server agent (project rames-agent, TLS di :8443)
 nginx-status/                    # status reload nginx (gitignored)
@@ -1100,14 +1105,14 @@ runtime/                         # state runtime (gitignored): logs/, db-backup/
 
 ## Alur Create App
 
-1. Isi form: nama app (slug), URL repo Git, branch.
-2. Dashboard clone repo → cek `docker-compose.yml` → parse service & port.
+1. Pilih **server agent** (wajib; satu-satunya target) lalu isi nama app (slug), URL repo Git, branch.
+2. Preflight server agent (`POST /apps/check`) → materialisasi artefak **di agent** → parse service & port.
 3. Deteksi konflik port → halaman konfirmasi (pilih/ubah host port saat create + pilih primary service). Setelah app jadi, edit port dari tab Container hanya mengubah **port container** — host port tetap (§5.12b).
-4. Submit → tulis `docker-compose.override.yml` + `docker-compose.override.ports.yml` → simpan app (status `deploying`) → spawn worker background.
-5. Worker: `docker compose up -d --build` → kumpulkan info container → generate config Nginx → status `running`.
-6. Config Nginx ditulis & nginx host di-reload otomatis oleh dashboard.
+4. Submit → tulis override port/nama/limits/env → simpan app (status `deploying`) → spawn worker (di agent).
+5. Worker di agent: `docker compose up -d --build` → kumpulkan info container → generate config Nginx → status `running`.
+6. Config Nginx ditulis & nginx **di server agent** di-reload otomatis.
 
-> Alur di atas adalah mode clone repo Git. Mode lain di `/apps/create`: **Template**, **Compose (paste/upload)**, dan **Folder project** (deploy in-place folder host; admin-only, butuh `LOCAL_PROJECTS_*`, tanpa rollback) — lihat SPECS §7.2a–§7.2d.
+> Alur di atas adalah mode clone repo Git. Mode lain di `/apps/create`: **Template** dan **Compose (paste/upload)** — keduanya **wajib** di server `kind=agent` (pemilih server di setiap form; tanpa agent, create ditolak). Mode **Folder project** **ditarik** (legacy read-only). Lihat SPECS §7.2a–§7.2d, §7.14a.
 
 ## Keamanan
 
@@ -1147,5 +1152,5 @@ runtime/                         # state runtime (gitignored): logs/, db-backup/
 - **Multi-server (control plane + agent)** — ✅ **F0 + F1 + F2 + F3a + F3b/F3c + F3d + F4 + F4 lanjutan + F4b selesai & terverifikasi**: satu kode/image dengan dua peran runtime (`RAMES_MODE=dashboard|agent`), registry server admin-only (`/servers`) + satu domain dasar per server, deploy ke server agent lewat **job async** (polling status & log), TLS self-signed + pinning, keunikan nama/port/container/subdomain **per server**, Nginx/domain/SSL dijalankan **di server target** (op job `nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke`, `GET /apps/{id}/nginx`, `POST /nginx/check`), **preflight create app di server agent** (`POST /apps/check`, read-only, dijalankan sebelum record app dibuat; agent lama 404 ⇒ dilewati, direktori tak dikenal tidak pernah dihapus otomatis), **log container & terminal diproksi** (`GET /apps/{id}/logs`, `POST /terminal/open|/terminal/{token}/input|close`, `GET /terminal/{token}/stream`; SSE byte-passthrough, sesi agent tidak ditutup saat klien drop; `Run` one-shot diproksi ke agent (`POST /terminal/run`; server dari data app), **file manager per server** (F3b: route agent `/files/*`, streaming ≤64 MiB, zip-slip ditolak), **monitoring per server** (F3c: `/system/host-usage` + `/monitor/containers` di agent, agregat `data.servers[]` di `/api/monitor/overview`; daftar server disaring **di server** — non-admin tak menerima & tak menghubungi server asing; satu server offline tidak menggagalkan `/monitor`), **database/Adminer + network & volume project per server** (F3d: route agent `/database/containers`, `/adminer/{container}`, `/networks*`, `/volumes`; helper Adminer di server app, body multipart utuh + `X-Forwarded-Prefix` + jar lewat header; sambungan lintas server ditolak), dan **backup/restore/dump volume per server** (F4a: job `backup_run|restore|db_dump` di server volume itu, kredensial S3/restic milik server itu — tidak pernah di payload/log/argv, riwayat ter-scope `server_id`; unduh `.sql` **arsip** agent ⇒ 422 fail-fast; restore arsip volume agent dijalankan sebagai job `restore_archived` **di server itu**). UI: pemilih/filter server di `/networks` (admin **atau** pemegang grant `server_select`), `/apps`, `/volumes`, `/backups`; `/monitor` hanya menampilkan kartu server yang menaungi app yang boleh dilihat user; kolom **Server** di `/database`, badge **server** di detail app. Aksi UI subdomain/rute/domain untuk app agent kini **sadar server** (`AppNginxReloader`/`AppSslRevoker` → job `nginx_reload`/`ssl_revoke` di servernya, bukan `NginxReloader`/`SslIssuer` host control plane). Sisa: **F3** gateway Docker generik `/docker/*`; **F4** purge/penghapusan volume server agent belum punya op di agent (`purge_orphans` lokal-only) & baris volume agent menampilkan `—` untuk driver/mountpoint/dibuat (ukuran diukur Engine server itu lewat `GET /system/volume-usage`). Cara menambah server kedua: lihat [Menambah server kedua](#menambah-server-kedua) & [`agent/README.md`](./agent/README.md) (detail: `docs/SPECS.md` §12, `docs/ARCHITECTURE.md` §5.27–§5.35 & §8)
 - Role & permission antar user
 - Log viewer real-time per container
-- Backup **state dashboard** ke S3 via restic (repo terpisah) — **fase 1 (backup) + fase 2 (restore) + penyegaran status app pasca-restore (`reconcile`) + fase 3 (server lama sebagai agent + claim app) + fase 4a (migrasi app + data antar-server) relokasi selesai** (SPECS §8m, runbook [Backup state dashboard ke S3 (relokasi)](#backup-state-dashboard-ke-s3-relokasi), [Restore dashboard ke server baru (relokasi)](#restore-dashboard-ke-server-baru-relokasi), [Jadikan server lama (A) agent lalu claim app-nya](#jadikan-server-lama-a-agent-lalu-claim-app-nya) & [Memindahkan app antar-server (beserta data)](#memindahkan-app-antar-server-beserta-data)): `php cli/relocate.php backup|init|inspect|restore|reconcile|inventory|claim|migrate`, timer host `state-backup.timer` harian 03:15 untuk backup (restore **manual** saat container berhenti), status `runtime/state-backup/status.json` + `restore-status.json` + `runtime/relocate/migrations/`. **Belum ada**: finalize/teardown sumber otomatis setelah migrasi, UI migrasi/relokasi (claim, inventory, reconcile, migrate CLI-only), migrasi app `origin=folder`/`imported`, verifikasi restore end-to-end (deploy ulang/vhost/SSL tetap manual; status app disegarkan `reconcile`). Sisa lain: cache runtime tetap JSON (tidak ikut bundle state)
+- Backup **state dashboard** ke S3 via restic (repo terpisah) — **fase 1 (backup) + fase 2 (restore) + penyegaran status app pasca-restore (`reconcile`) + fase 3 (server lama sebagai agent + claim app) + fase 4a (migrasi app + data antar-server) relokasi selesai** (SPECS §8m, runbook [Backup state dashboard ke S3 (relokasi)](#backup-state-dashboard-ke-s3-relokasi), [Restore dashboard ke server baru (relokasi)](#restore-dashboard-ke-server-baru-relokasi), [Jadikan server lama (A) agent lalu claim app-nya](#jadikan-server-lama-a-agent-lalu-claim-app-nya) & [Memindahkan app antar-server (beserta data)](#memindahkan-app-antar-server-beserta-data)): `php cli/relocate.php backup|init|inspect|restore|reconcile|inventory|claim|migrate`, timer host `state-backup.timer` harian 03:15 untuk backup (restore **manual** saat container berhenti), status `runtime/state-backup/status.json` + `restore-status.json` + `runtime/relocate/migrations/`. **Belum ada**: `agentify` (pemindahan app legacy `local` → server agent; `localize` justru **dinonaktifkan**), finalize/teardown sumber otomatis setelah migrasi, UI migrasi/relokasi (claim, inventory, reconcile, migrate CLI-only), migrasi app `origin=folder`/`imported`, verifikasi restore end-to-end (deploy ulang/vhost/SSL tetap manual; status app disegarkan `reconcile`). Sisa lain: cache runtime tetap JSON (tidak ikut bundle state)
 - Kredit & penagihan: refund/void top-up, rate limiting top-up, dan rekonsiliasi tagihan berbasis riwayat Docker (`StartedAt`) — menutup *under-count* saat dashboard mati (SPECS §7.12)

@@ -97,7 +97,7 @@ program):
 | 404 | `domain_not_found` | Domain bukan milik app (aktivasi SSL). |
 | 409 | `ambiguous_app` | Nama app dipakai >1 app yang terlihat (multi-server). Belum ada pemilih server di API. |
 | 409 | `app_busy` | App sedang `deploying`. Tunggu sampai selesai. |
-| 422 | `build_rejected` | Build ditolak (mis. app hasil impor compose). |
+| 422 | `build_rejected` | Build ditolak (mis. app hasil impor compose, atau app **legacy scope `local`** — dashboard = control plane, SPECS §7.14a). |
 | 422 | `validation_failed` | Input ditolak aturan bisnis; **tidak ada** perubahan data. Jangan retry tanpa mengubah input. |
 | 422 | `invalid_json` | Body bukan objek JSON yang valid. |
 | 422 | `invalid_field` | Field ada tetapi bertipe salah (array/objek/bool). |
@@ -167,8 +167,10 @@ Dipakai untuk polling setelah build. Tidak memuat secret.
 ### 3.2 `POST /api/v1/apps/{slug}/build` — build ulang
 
 Sama persis dengan tombol **Rebuild**: `docker compose build` + recreate
-**tanpa** `git pull`. App hasil impor compose ditolak `422 build_rejected`;
-app yang sedang `deploying` ditolak `409 app_busy`.
+**tanpa** `git pull`. App hasil impor compose **dan app legacy scope `local`**
+ditolak `422 build_rejected`; app yang sedang `deploying` ditolak `409 app_busy`.
+Domain/SSL app legacy juga ditolak `422 validation_failed` dengan pesan kebijakan
+(lihat SPECS §7.14a).
 
 Respons **202**:
 

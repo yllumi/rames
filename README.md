@@ -11,7 +11,7 @@
 ## Fitur Singkat
 
 - **Multi-user & sharing** — role global admin/member, kepemilikan app, dan sharing per app (viewer/operator/owner).
-- **Create & deploy app** — dari URL repo Git, compose paste/upload, template, atau folder project yang sudah ada di host (deploy in-place); build & `docker compose up` berjalan async.
+- **Create & deploy app** — dari URL repo Git, compose paste/upload, atau template; build & `docker compose up` berjalan async. **App hanya di-deploy di server `kind=agent`** — dashboard adalah control plane, scope `local` hanya untuk app legacy read-only.
 - **Domain & SSL** — subdomain otomatis, satu custom domain utama + hingga 20 domain tambahan (alias) per app, SSL Let's Encrypt per domain, serta domain parking.
 - **Operasional container** — rebuild/stop/start/delete, log, terminal, file manager, dan batas CPU/RAM per service, plus pemeliharaan host Docker (bersihkan network yatim & perbesar pool alamat) dari halaman edit server.
 - **Database & backup** — Adminer tanpa port publik; backup volume harian ke S3 via restic (dump logis untuk database).
@@ -25,8 +25,8 @@
 
 - **OS:** Ubuntu 22.04/24.04 (utama) atau Debian (fallback); arsitektur `x86_64`/`aarch64`.
 - **Akses:** user dengan `sudo`/root.
-- **Jaringan:** port **80/443** dan port dashboard (default `8000`) bebas; rentang host port app default `30000–30999`.
-- **DNS:** record `A`/`AAAA` untuk domain dashboard **dan** wildcard `*.<domain>` diarahkan ke IP server.
+- **Jaringan:** port **80/443** dan port dashboard (default `8000`) bebas. Rentang host port app default `30000–30999` dipakai di **server agent**; dashboard sendiri tidak lagi menjadi target deploy app.
+- **DNS:** record `A`/`AAAA` untuk domain dashboard diarahkan ke host dashboard; wildcard `*.<domain>` subdomain app diarahkan ke **host server agent** tempat app berjalan (bukan host dashboard).
 - **Dependensi host dipasang otomatis** oleh installer: Docker Engine + Compose v2 (BuildKit, Docker 23+), Nginx, certbot, `inotify-tools`.
 - **Opsional:** kredensial Cloudflare (SSL DNS-01) dan bucket S3 + kredensial (backup restic).
 
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/yllumi/rames/main/install.sh -o /tm
 sudo bash /tmp/rames-install.sh --non-interactive --domain example.com --email admin@example.com
 ```
 
-Setelah selesai, buka `https://<domain>` (atau `http://<ip>:<APP_PORT>`) dan login.
+Setelah selesai, buka `https://<domain>` (atau `http://<ip>:<APP_PORT>`) dan login. **Sebelum membuat app pertama**, tambahkan minimal satu **server agent** (bagian berikut) — dashboard tidak men-deploy app sendiri.
 
 > Instalasi manual langkah demi langkah, opsi installer, `.env`, dan update: [`DETAILS.md`](./DETAILS.md#instalasi--menjalankan).
 
@@ -61,24 +61,9 @@ Default instalasi di `/opt/rames-agent`; agent **menolak** menimpa direktori das
 
 > Detail multi-server, firewall, dan rotasi token/sertifikat: [`DETAILS.md`](./DETAILS.md#menambah-server-kedua) · [`agent/README.md`](./agent/README.md).
 
-## Mode Folder project (Opsional, Admin)
+## Mode Folder project (Ditarik)
 
-Mendaftarkan project `docker compose` yang **sudah ada** di host sebagai app — Rames menjalankan compose **in-place** di folder itu (`build:` didukung, folder tidak disalin). Tab **Folder project** hanya muncul untuk admin dan hanya bila allowlist diisi.
-
-1. Tentukan root folder project dan **mount path-identik** ke container dashboard (`source == target`), mis. di `docker-compose.yml`:
-
-   ```yaml
-       volumes:
-         - "${PWD}:${PWD}"
-         - "/srv/projects:/srv/projects"   # path kiri == kanan
-   ```
-
-   Default tanpa env: `{proyek}/.local-projects` — sudah di-mount otomatis, jadi cukup menaruh folder project di sana.
-2. Isi `.env`: `LOCAL_PROJECTS_ROOT=/srv/projects` (satu root) atau `LOCAL_PROJECTS_ROOTS=/srv/projects:/srv/arsip` (banyak root, dipisah `:`/`,`; menang bila diisi). Opsional `LOCAL_PROJECT_MAX_ENTRIES=300`.
-3. `docker compose up -d` untuk recreate container (env dibaca saat container dibuat).
-4. Login sebagai admin → `/apps/create` → tab **Folder project** → pilih folder (compose harus di root folder) → konfirmasi.
-
-Rames menulis override-nya ke `<folder>/.rames/` dan **tidak pernah** menimpa compose milik Anda; menghapus app hanya **melepas record** (container & folder tetap berjalan). Syarat & batasan lengkap: [`SPECS.md` §7.2d](./docs/SPECS.md) · [`DETAILS.md`](./DETAILS.md#konfigurasi-env).
+Mode **Folder project** (deploy in-place folder host) sudah **ditarik**: app baru hanya di-deploy di server `kind=agent` dan dashboard hanya menjadi control plane. `POST /apps/create/folder` ditolak sebelum efek samping apa pun; env `LOCAL_PROJECTS_*` dan `GET /api/local-projects` dipertahankan hanya untuk membaca app folder **legacy** (read-only). App legacy yang masih berjalan di host dashboard dapat dilihat, di-stop/start, dan dihapus, tetapi aksi tulis (deploy/rebuild/compose/env/domain/SSL) ditolak sampai `agentify` tersedia. Lihat [`SPECS.md` §7.2d/§7.14a](./docs/SPECS.md).
 
 ## Dokumentasi Lain
 
