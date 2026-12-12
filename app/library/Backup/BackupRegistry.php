@@ -6,6 +6,7 @@ namespace app\library\Backup;
 use app\library\Storage\SchemaMigrations;
 use app\library\Storage\ServerStore;
 use app\library\Storage\SqliteStore;
+use InvalidArgumentException;
 
 /**
  * Riwayat volume yang **pernah ter-backup** (PLAN/SPECS §8h — restore volume
@@ -380,70 +381,11 @@ final class BackupRegistry
     public function remapToLocal(string $serverId, array $volumes, string $appId = '', string $appName = ''): array
     {
         $serverId = trim($serverId);
-        $wanted = [];
-        $skipped = [];
-        foreach ($volumes as $volume) {
-            $name = trim((string) $volume);
-            if ($name === '' || $serverId === '' || $serverId === ServerStore::LOCAL_ID) {
-                continue;
-            }
-            try {
-                VolumeStateGuard::assertVolumeName($name);
-            } catch (\Throwable) {
-                $skipped[] = ['volume' => $name, 'reason' => 'invalid_volume_name'];
-                continue;
-            }
-            $wanted[$name] = true;
-        }
-        if ($wanted === []) {
-            return ['moved' => [], 'skipped' => $skipped];
+        if ($serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            return ['moved' => [], 'skipped' => []];
         }
 
-        $appId = trim($appId);
-        $appName = trim($appName);
-
-        $moved = [];
-        $this->store->update(function (array &$data) use ($serverId, $wanted, $appId, $appName, &$moved, &$skipped): void {
-            if (!isset($data['version'])) {
-                $data['version'] = 1;
-            }
-            $registry = is_array($data['registry'] ?? null) ? $data['registry'] : [];
-
-            foreach ($registry as $key => $entry) {
-                $key = (string) $key;
-                if (!is_array($entry) || self::serverOfKey($key) !== $serverId) {
-                    continue;
-                }
-                $name = self::volumeOfKey($key);
-                if (!isset($wanted[$name])) {
-                    continue;
-                }
-
-                $entryAppId = is_scalar($entry['app_id'] ?? null) ? trim((string) $entry['app_id']) : '';
-                if ($appId !== '' && $entryAppId !== '' && $entryAppId !== $appId) {
-                    $skipped[] = ['volume' => $name, 'reason' => 'app_mismatch'];
-                    continue;
-                }
-                $entryAppName = is_scalar($entry['app_name'] ?? null) ? trim((string) $entry['app_name']) : '';
-                if ($appName !== '' && $entryAppName !== '' && $entryAppName !== $appName) {
-                    $skipped[] = ['volume' => $name, 'reason' => 'app_mismatch'];
-                    continue;
-                }
-                if (array_key_exists($name, $registry) && $name !== $key) {
-                    $skipped[] = ['volume' => $name, 'reason' => 'target_exists'];
-                    continue;
-                }
-
-                $entry['server_id'] = ServerStore::LOCAL_ID;
-                $registry[$name] = $entry;
-                unset($registry[$key]);
-                $moved[] = $name;
-            }
-
-            $data['registry'] = $registry;
-        });
-
-        return ['moved' => $moved, 'skipped' => $skipped];
+        return $this->remapScope($serverId, ServerStore::LOCAL_ID, $volumes, $appId, $appName);
     }
 
     /**
@@ -471,11 +413,63 @@ final class BackupRegistry
     public function remapToServer(string $serverId, array $volumes, string $appId = '', string $appName = ''): array
     {
         $serverId = trim($serverId);
+        if ($serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            return ['moved' => [], 'skipped' => []];
+        }
+
+        return $this->remapScope(ServerStore::LOCAL_ID, $serverId, $volumes, $appId, $appName);
+    }
+
+    /**
+     * Pindahkan riwayat volume dari scope satu **server agent** ke server agent
+     * lain (migrasi app antar-server, relokasi fase 4a).
+     *
+     * Filter & aturan sama dengan `remapToLocal`/`remapToServer`; kedua scope
+     * wajib server agent berbeda dan scope lokal tidak pernah disentuh.
+     *
+     * @param array<int,string> $volumes nama volume milik app
+     * @return array{moved:array<int,string>,skipped:array<int,array{volume:string,reason:string}>}
+     * @throws InvalidArgumentException scope sumber/tujuan tidak sah
+     */
+    public function remapBetweenServers(
+        string $fromServerId,
+        string $toServerId,
+        array $volumes,
+        string $appId = '',
+        string $appName = ''
+    ): array {
+        $from = trim($fromServerId);
+        $to = trim($toServerId);
+        if (
+            $from === '' || $to === '' || $from === $to
+            || $from === ServerStore::LOCAL_ID || $to === ServerStore::LOCAL_ID
+        ) {
+            throw new InvalidArgumentException(
+                'Remap registry backup antar-server membutuhkan dua server agent berbeda (bukan local).'
+            );
+        }
+
+        return $this->remapScope($from, $to, $volumes, $appId, $appName);
+    }
+
+    /**
+     * Satu implementasi perpindahan kunci registry antar-scope server.
+     *
+     * @param array<int,string> $volumes
+     * @return array{moved:array<int,string>,skipped:array<int,array{volume:string,reason:string}>}
+     */
+    private function remapScope(
+        string $fromServerId,
+        string $toServerId,
+        array $volumes,
+        string $appId,
+        string $appName
+    ): array {
         $wanted = [];
         $skipped = [];
         foreach ($volumes as $volume) {
             $name = trim((string) $volume);
-            if ($name === '' || $serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            if ($name === '') {
                 continue;
             }
             try {
@@ -494,7 +488,7 @@ final class BackupRegistry
         $appName = trim($appName);
 
         $moved = [];
-        $this->store->update(function (array &$data) use ($serverId, $wanted, $appId, $appName, &$moved, &$skipped): void {
+        $this->store->update(function (array &$data) use ($fromServerId, $toServerId, $wanted, $appId, $appName, &$moved, &$skipped): void {
             if (!isset($data['version'])) {
                 $data['version'] = 1;
             }
@@ -502,7 +496,7 @@ final class BackupRegistry
 
             foreach ($registry as $key => $entry) {
                 $key = (string) $key;
-                if (!is_array($entry) || self::serverOfKey($key) !== ServerStore::LOCAL_ID) {
+                if (!is_array($entry) || self::serverOfKey($key) !== $fromServerId) {
                     continue;
                 }
                 $name = self::volumeOfKey($key);
@@ -521,13 +515,13 @@ final class BackupRegistry
                     continue;
                 }
 
-                $targetKey = self::scopeKey($serverId, $name);
-                if (array_key_exists($targetKey, $registry)) {
+                $targetKey = self::scopeKey($toServerId, $name);
+                if (array_key_exists($targetKey, $registry) && $targetKey !== $key) {
                     $skipped[] = ['volume' => $name, 'reason' => 'target_exists'];
                     continue;
                 }
 
-                $entry['server_id'] = $serverId;
+                $entry['server_id'] = $toServerId;
                 $registry[$targetKey] = $entry;
                 unset($registry[$key]);
                 $moved[] = $name;

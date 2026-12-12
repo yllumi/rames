@@ -182,11 +182,16 @@ class AgentModeTest extends TestCase
      * dashboard-only: ini permukaan control plane untuk server lokal **dan**
      * server agent (agent melayani endpoint `/system/docker-host*` sendiri,
      * bukan route dashboard ini).
+     *
+     * +2 (migrasi app antar-server agent, relokasi fase 4a):
+     * `POST /apps/{id}/migrate` (ability `migrate` — owner/admin) dan
+     * `GET /api/apps/{id}/migration/status` (polling UI) — dashboard-only:
+     * preflight/spawn worker hanya ada di control plane.
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 184;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 186;
 
-    /** Definisi di atas menghasilkan 190 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 190;
+    /** Definisi di atas menghasilkan 192 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 192;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [

@@ -3,7 +3,7 @@
 // Partial indeks (urutan render — tiap partial berbagi scope dengan berkas ini):
 //  01. detail-setup.php           derivasi variabel: $pageTitle/$status/$isBusy/$role/$abilities/canX, $isCompose, custom domain+SSL, rute proxy, overlay container live, $appPorts, $hasHostPort, $logContainer, $breadcrumbs
 //  02. detail-tabs-nav.php        bar tab navigasi section app (<ul id="appTabs">)
-//  03. detail-tab-info.php        Tab Info: dl app-info + kartu SSH Deploy Key
+//  03. detail-tab-info.php        Tab Info: dl app-info + kartu Server & Migrasi + kartu SSH Deploy Key
 //  04. detail-tab-domain.php      Tab Domain & SSL: subdomain + custom domain + SSL + domain tambahan (alias) + Rute Proxy Tambahan
 //  05. detail-tab-env.php         Tab Environment: tabel env + <script> tambah baris & reveal nilai
 //  06. detail-tab-limits.php      Tab Sumber Daya: batas CPU/memori per service (konteks $resourceLimits)
@@ -23,7 +23,9 @@
 //  20. detail-modal-files.php     Modal file manager container (bila $canFiles & ada container)
 //  21. detail-modal-log.php       Modal log container + script pemuatnya (bila $canLogs & ada container)
 //  22. detail-modal-deploy-log.php Modal log deploy on-demand (tahap worker + output build live)
-//  23. detail-scripts.php         Penutup: xterm.css, script aktifkan tab dari hash, script xterm/app-terminal/app-files
+//  23. detail-modal-migrate.php   Modal pindahkan app ke server agent lain (owner/admin)
+//  24. detail-migration-scripts.php Script polling status migrasi + submit modal migrasi
+//  25. detail-scripts.php         Penutup: xterm.css, script aktifkan tab dari hash, script xterm/app-terminal/app-files
 // ---------------------------------------------------------------------------
 // PERINGATAN PEMELIHARAAN — keluaran view ini byte-exact; jangan diubah tanpa verifikasi render:
 //  * Partial di app/view/app/partials/ adalah hasil potong-tempel byte-exact dari berkas ini.
@@ -271,6 +273,14 @@ include app_path() . '/view/app/partials/detail-modal-log.php'; ?>
 <?php
 // Partial: Modal log deploy on-demand (tahap worker + output build live)
 include app_path() . '/view/app/partials/detail-modal-deploy-log.php'; ?>
+
+<?php
+// Partial: Modal pindahkan app ke server agent lain (owner/admin)
+include app_path() . '/view/app/partials/detail-modal-migrate.php'; ?>
+
+<?php
+// Partial: Script polling status migrasi + submit modal migrasi
+include app_path() . '/view/app/partials/detail-migration-scripts.php'; ?>
 
 <?php
 // Partial: Penutup: xterm.css, script aktifkan tab dari hash, script xterm/app-terminal/app-files

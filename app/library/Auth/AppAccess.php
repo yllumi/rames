@@ -87,6 +87,10 @@ final class AppAccess
         // eksklusif owner
         'delete' => self::ROLE_OWNER,
         'sharing' => self::ROLE_OWNER,
+        // `migrate` — memindahkan app antar-server agent (relokasi fase 4a).
+        // Eksklusif owner (admin global otomatis): operasi ini menghentikan app,
+        // memindahkan `server_id`, dan menyalin data/volume ke server lain.
+        'migrate' => self::ROLE_OWNER,
         // eksklusif admin global — `limits` = batas maksimum CPU/memori per
         // service app (ditulis ke override compose). Owner/operator/viewer
         // tidak boleh mengubah batas resource host.

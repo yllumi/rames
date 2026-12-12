@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use app\library\Backup\BackupRegistry;
+use app\library\Backup\BackupSelection;
 use app\library\Relocate\MigrationBusyException;
 use app\library\Relocate\MigrationLock;
 use app\library\Relocate\MigrationLog;
@@ -462,6 +464,109 @@ class MigrationServiceTest extends TestCase
         );
     }
 
+    public function testProvidedMigrationIdIsUsedAndQueuedRecordKeepsHistory(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $migrationId = '0123456789abcdef';
+        $this->log->create([
+            'migration_id' => $migrationId,
+            'status' => 'queued',
+            'app_id' => self::APP_ID,
+            'name' => 'demo',
+            'from' => 'srv-a',
+            'to' => 'srv-b',
+            'include_data' => true,
+            'created_at' => '2026-01-01T00:00:00+00:00',
+            'steps' => [[
+                'at' => '2026-01-01T00:00:00+00:00',
+                'stage' => 'queued',
+                'message' => 'Menunggu worker migrasi ...',
+            ]],
+            'snapshots' => ['volumes' => [], 'files' => []],
+            'warnings' => [],
+        ]);
+
+        $summary = $this->service()->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+            'migration_id' => $migrationId,
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
+        $this->assertSame($migrationId, $summary['migration_id']);
+
+        $record = $this->log->read($migrationId);
+        $this->assertSame('2026-01-01T00:00:00+00:00', $record['created_at'], 'created_at launcher dipertahankan');
+        $stages = array_map(static fn (array $step): string => (string) $step['stage'], (array) $record['steps']);
+        $this->assertSame('queued', $stages[0]);
+        $this->assertContains('running', $stages, 'langkah queued tidak dihapus');
+        $this->assertSame('done', $record['status']);
+    }
+
+    public function testSuccessfulMigrationRemapsBackupScopesToTarget(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $this->sides['srv-a']->volumes = [['volume' => 'demo_data', 'snapshot' => '1a2b3c4d5e6f7890']];
+
+        $path = $this->tmp . '/backup.sqlite';
+        $selection = new BackupSelection($path);
+        $selection->setScheduled('demo_data', true, 'u1', 'srv-a');
+        $registry = new BackupRegistry($path);
+        $registry->upsertMany([
+            'demo_data' => [
+                'project' => 'demo',
+                'app_id' => self::APP_ID,
+                'app_name' => 'demo',
+                'strategy' => 'snapshot',
+                'last_snapshot' => 'aaa',
+            ],
+        ], 'srv-a');
+
+        $summary = $this->service(null, $selection, $registry)->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
+
+        $freshSelection = new BackupSelection($path);
+        $this->assertTrue($freshSelection->isScheduled('demo_data', 'srv-b'), 'seleksi pindah ke target');
+        $this->assertFalse($freshSelection->isScheduled('demo_data', 'srv-a'), 'seleksi sumber dihapus');
+
+        $read = (new BackupRegistry($path))->read();
+        $this->assertArrayHasKey('srv-b::demo_data', $read);
+        $this->assertSame('srv-b', $read['srv-b::demo_data']['server_id']);
+        $this->assertArrayNotHasKey('srv-a::demo_data', $read);
+    }
+
+    public function testNoDataLeavesBackupScopesAtSourceAndWarns(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+
+        $path = $this->tmp . '/backup.sqlite';
+        $selection = new BackupSelection($path);
+        $selection->setScheduled('demo_data', true, 'u1', 'srv-a');
+
+        $summary = $this->service(null, $selection, new BackupRegistry($path))->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+            'include_data' => false,
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
+        $this->assertContains(
+            'Migrasi tanpa data: riwayat backup volume tetap di server sumber.',
+            $summary['warnings']
+        );
+
+        $freshSelection = new BackupSelection($path);
+        $this->assertTrue($freshSelection->isScheduled('demo_data', 'srv-a'));
+        $this->assertFalse($freshSelection->isScheduled('demo_data', 'srv-b'));
+    }
+
     private function pullMigrationId(RecordingMigrationSide $side): string
     {
         foreach ($side->calls as $call) {
@@ -473,8 +578,11 @@ class MigrationServiceTest extends TestCase
         return '';
     }
 
-    private function service(?MigrationRepo $repo = null): MigrationService
-    {
+    private function service(
+        ?MigrationRepo $repo = null,
+        ?BackupSelection $selection = null,
+        ?BackupRegistry $registry = null
+    ): MigrationService {
         return new MigrationService(
             $this->apps,
             $this->servers,
@@ -484,7 +592,11 @@ class MigrationServiceTest extends TestCase
             static fn (array $app): MigrationSide => new RecordingMigrationSide(),
             function (array $server, array $app): MigrationSide {
                 return $this->sides[(string) $server['id']] ?? new RecordingMigrationSide();
-            }
+            },
+            null,
+            null,
+            $selection,
+            $registry
         );
     }
 

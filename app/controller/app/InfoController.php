@@ -19,6 +19,7 @@ use app\library\Db\DbContainerDetector;
 use app\library\Domain\AppDomains;
 use app\library\Docker\DockerClient;
 use app\library\Git\SshKeyManager;
+use app\library\Relocate\MigrationLauncher;
 use app\library\Storage\AppStore;
 use app\library\Storage\ServerStore;
 use app\library\Support\Markdown;
@@ -213,6 +214,46 @@ class InfoController extends AppArtifactControllerBase
         // Domain utama tetap `$app['custom_domain']` (view lama tidak berubah).
         $customDomains = app_can('domain', $app) ? AppDomains::aliases($app) : [];
 
+        // Migrasi app antar-server agent (relokasi fase 4a): kandidat target &
+        // status rekaman terakhir. Hanya owner/admin (`migrate`) yang menerima
+        // daftar target; token dan URL dasar registry tidak pernah masuk konteks.
+        $canMigrate = app_can('migrate', $app);
+        $isLegacyLocal = $appServer !== null && ServerResolver::isLocal($appServer);
+        $launcher = new MigrationLauncher();
+        $migrationTargets = ($canMigrate && !$imported['imported'] && !$isLegacyLocal)
+            ? $launcher->targets($app)
+            : [];
+        $migration = $launcher->status((string) $app['id']);
+
+        $migrationBlockedReason = '';
+        if ($imported['imported']) {
+            $migrationBlockedReason = 'App hasil impor project compose eksternal tidak dapat dimigrasikan.';
+        } elseif ($isLegacyLocal) {
+            $migrationBlockedReason = 'App legacy lokal dipindahkan ke server agent dengan `agentify` (CLI), bukan migrasi antar-agent.';
+        } elseif (!$canMigrate) {
+            $migrationBlockedReason = 'Hanya owner atau admin app yang dapat memindahkan app ke server lain.';
+        } elseif ($migrationTargets === []) {
+            $migrationBlockedReason = 'Tidak ada server agent lain di registry — tambahkan target di halaman Servers.';
+        }
+
+        $migrationDomains = [];
+        if ($canMigrate) {
+            $effective = trim(app_subdomain_of($app, $resolver));
+            if ($effective !== '') {
+                $migrationDomains[$effective] = $effective;
+            }
+            $primary = trim((string) ($app['custom_domain'] ?? ''));
+            if ($primary !== '') {
+                $migrationDomains[$primary] = $primary;
+            }
+            foreach ((array) ($app['custom_domains'] ?? []) as $alias) {
+                $domain = is_array($alias) ? trim((string) ($alias['domain'] ?? '')) : '';
+                if ($domain !== '') {
+                    $migrationDomains[$domain] = $domain;
+                }
+            }
+        }
+
         return $this->renderView('app/detail', [
             'app' => $viewApp,
             'customDomains' => $customDomains,
@@ -231,6 +272,10 @@ class InfoController extends AppArtifactControllerBase
             'imported' => $imported,
             'resourceLimits' => $resourceLimits,
             'portMappings' => $portMappings,
+            'migrationTargets' => $migrationTargets,
+            'migration' => $migration,
+            'migrationDomains' => array_values($migrationDomains),
+            'migrationBlockedReason' => $migrationBlockedReason,
             'billingEstimate' => $this->billingEstimateFor(
                 $savedLimits,
                 $this->billingPayerFor($app, current_user()),

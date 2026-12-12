@@ -365,4 +365,46 @@ class BackupSelectionTest extends TestCase
         $this->expectException(RuntimeException::class);
         $selection->setMode('../evil', BackupSelection::MODE_SYNC);
     }
+
+    public function testRemapBetweenServersMovesOnlyOwnedVolumes(): void
+    {
+        $selection = new BackupSelection($this->path);
+        $selection->setScheduled('demo_data', true, 'u1', 'srv-a');
+        $selection->setScheduled('keep_data', true, 'u1', 'srv-a');
+        $selection->setScheduled('other_data', true, 'u1', 'srv-a');
+        $selection->setScheduled('keep_data', false, 'u2', 'srv-b');
+
+        $result = $selection->remapBetweenServers('srv-a', 'srv-b', ['demo_data', 'keep_data', '../evil']);
+
+        $this->assertSame(['demo_data'], $result['moved']);
+        $this->assertSame([
+            ['volume' => '../evil', 'reason' => 'invalid_volume_name'],
+            ['volume' => 'keep_data', 'reason' => 'target_exists'],
+        ], $result['skipped']);
+
+        $fresh = new BackupSelection($this->path);
+        $this->assertTrue($fresh->isScheduled('demo_data', 'srv-b'), 'entri pindah ke scope tujuan');
+        $this->assertFalse($fresh->isScheduled('demo_data', 'srv-a'), 'entri sumber dihapus');
+        $this->assertFalse($fresh->isScheduled('keep_data', 'srv-b'), 'target yang sudah ada tidak ditimpa');
+        $this->assertTrue($fresh->isScheduled('other_data', 'srv-a'), 'volume lain tidak disentuh');
+    }
+
+    public function testRemapBetweenServersRejectsLocalOrSameScope(): void
+    {
+        $selection = new BackupSelection($this->path);
+
+        foreach ([
+            ['srv-a', 'srv-a'],
+            ['local', 'srv-b'],
+            ['srv-a', 'local'],
+            ['', 'srv-b'],
+        ] as [$from, $to]) {
+            try {
+                $selection->remapBetweenServers($from, $to, ['demo_data']);
+                $this->fail('scope tidak sah harus ditolak: ' . $from . ' → ' . $to);
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('dua server agent berbeda', $e->getMessage());
+            }
+        }
+    }
 }

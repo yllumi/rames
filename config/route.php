@@ -50,6 +50,7 @@ use app\controller\app\DomainSettingsController;
 use app\controller\app\EnvironmentController;
 use app\controller\app\InfoController;
 use app\controller\app\ListController;
+use app\controller\app\MigrationController;
 use app\controller\app\TemplateController;
 use app\controller\DatabaseController;
 use app\controller\DomainController;
@@ -359,10 +360,14 @@ Route::get('/api/apps/{id}/logs', [LogController::class, 'index']);
 Route::get('/api/apps/{id}/deploy-log', [LogController::class, 'deployLog']);
 // Snapshot metrik CPU/RAM + total storage app (tab Info; grafik dirakit browser)
 Route::get('/api/apps/{id}/metrics', [AppMetricsController::class, 'show']);
+// Status migrasi app antar-server agent (polling UI; ability `view`)
+Route::get('/api/apps/{id}/migration/status', [MigrationController::class, 'status']);
 
 // Aksi app
 Route::post('/apps/{id}/branch', [BranchController::class, 'change']);
 Route::post('/apps/{id}/rebuild', [DeploymentController::class, 'rebuild']);
+// Pindahkan app ke server agent lain (relokasi fase 4a; ability `migrate` — owner/admin)
+Route::post('/apps/{id}/migrate', [MigrationController::class, 'start']);
 // Batalkan deploy/build yang sedang berjalan (hentikan worker + grup proses)
 Route::post('/apps/{id}/deploy/cancel', [DeploymentController::class, 'cancelDeploy']);
 Route::post('/apps/{id}/rollback', [DeploymentController::class, 'rollback']);

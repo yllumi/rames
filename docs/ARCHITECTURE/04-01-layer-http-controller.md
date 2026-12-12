@@ -67,9 +67,10 @@ Sejak refactor struktural, controller **tidak lagi** berupa satu kelas raksasa. 
 | `EnvironmentController` | `EnvironmentController.php` | Environment variable app: simpan + auto-recreate, import `.env.example`, upload `.env` (sadar server lokal/agent). | `/apps/{id}/env` | `saveEnv()`, `importEnv()`, `uploadEnv()` |
 | `ComposeController` | `ComposeController.php` | Edit compose mode compose (validasi & perencanaan host port di library). | `/apps/{id}/compose` | `saveCompose()` |
 | `ContainerController` | `ContainerController.php` | External network, prefix nama container, batas resource CPU/memori, port container. | `/apps/{id}/network`, `/container-names`, `/limits`, `/ports` | `saveNetworks()`, `saveContainerNames()`, `saveLimits()`, `savePorts()` |
+| `MigrationController` | `MigrationController.php` | Migrasi app antar-server agent (fase 4a, §5.48): mulai migrasi (ability `migrate` = owner/admin) & polling status (ability `view`); preflight/spawn/status didelegasikan ke `Relocate\MigrationLauncher`. | `/apps/{id}/migrate`, `/api/apps/{id}/migration/status` | `start()`, `status()` |
 | `AccessController` | `AccessController.php` | Kepemilikan & sharing app: tambah/hapus member, transfer owner. | `/apps/{id}/members`, `/owner` | `addMember()`, `removeMember()`, `transferOwner()` |
 
-Rantai warisan: `AppControllerBase` ← `AppArtifactControllerBase` ← {`InfoController`, `ComposeController`, `ContainerController`, `CreateController`}; `CreateController` ← `CreateDeployController` ← `TemplateController`; `ListController`, `DeploymentController`, `DomainSettingsController`, `EnvironmentController`, `AccessController` extends `AppControllerBase`.
+Rantai warisan: `AppControllerBase` ← `AppArtifactControllerBase` ← {`InfoController`, `ComposeController`, `ContainerController`, `CreateController`}; `CreateController` ← `CreateDeployController` ← `TemplateController`; `ListController`, `DeploymentController`, `DomainSettingsController`, `EnvironmentController`, `AccessController`, `MigrationController` extends `AppControllerBase`.
 
 #### Backup — `app/controller/backup/` (namespace `app\controller\backup`)
 

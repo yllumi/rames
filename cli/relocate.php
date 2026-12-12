@@ -13,7 +13,7 @@ declare(strict_types=1);
  *   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
  *   php cli/relocate.php inventory --server=<id> [--json]
  *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
- *   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure]
+ *   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure] [--migration-id=<16hex>]
  *     (target `--to=local` ditolak — exit 2; dashboard bukan target deploy)
  *   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
  *     (server agent diturunkan dari bukti host/daemon sama; `--server` = validasi silang)
@@ -97,6 +97,8 @@ use app\library\Deploy\ServerResolver;
 use app\library\Relocate\AgentifyService;
 use app\library\Relocate\ClaimService;
 use app\library\Relocate\MigrationBusyException;
+use app\library\Relocate\MigrationLog;
+use app\library\Relocate\MigrationRepo;
 use app\library\Relocate\MigrationService;
 use app\library\Relocate\ReconcileService;
 use app\library\Relocate\StateBackup;
@@ -130,7 +132,7 @@ Usage:
   php cli/relocate.php claim --server=<id> [--app=<id>] [--dry-run]
   php cli/relocate.php inventory --server=<id> [--json]
   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
-  php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure]
+  php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure] [--migration-id=<16hex>]
       (target `--to=local` ditolak — exit 2)
   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
       (server agent diturunkan dari bukti host/daemon sama; `--server` wajib cocok bila diisi)
@@ -165,6 +167,7 @@ $snapshot = null;
 $serverId = '';
 $claimedAppId = '';
 $migrateTo = '';
+$migrationId = '';
 foreach ($options as $option) {
     if (str_starts_with($option, '--snapshot=')) {
         $snapshot = substr($option, strlen('--snapshot='));
@@ -176,6 +179,8 @@ foreach ($options as $option) {
         $claimedAppId = trim(substr($option, strlen('--app=')));
     } elseif (str_starts_with($option, '--to=')) {
         $migrateTo = trim(substr($option, strlen('--to=')));
+    } elseif (str_starts_with($option, '--migration-id=')) {
+        $migrationId = trim(substr($option, strlen('--migration-id=')));
     } elseif (str_starts_with($option, '--')) {
         if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure', '--all'], true)) {
             $err('Opsi tidak dikenal: ' . $option);
@@ -604,8 +609,17 @@ switch ($mode) {
             exit(2);
         }
 
+        if ($migrationId !== '') {
+            try {
+                $migrationId = MigrationRepo::assertMigrationId($migrationId);
+            } catch (InvalidArgumentException $e) {
+                $err('Konfigurasi tidak valid: ' . $e->getMessage());
+                exit(2);
+            }
+        }
+
         $migrationSummary = null;
-        $runGuarded(static function () use ($out, $claimedAppId, $migrateTo, $noData, $dryRun, $keepTargetOnFailure, &$migrationSummary): void {
+        $runGuarded(static function () use ($out, $claimedAppId, $migrateTo, $noData, $dryRun, $keepTargetOnFailure, $migrationId, &$migrationSummary): void {
             $service = new MigrationService(
                 null,
                 null,
@@ -619,13 +633,38 @@ switch ($mode) {
                 }
             );
 
-            $migrationSummary = $service->migrate([
-                'app_id' => $claimedAppId,
-                'to' => $migrateTo,
-                'include_data' => !$noData,
-                'dry_run' => $dryRun,
-                'keep_target_on_failure' => $keepTargetOnFailure,
-            ]);
+            try {
+                $migrationSummary = $service->migrate([
+                    'app_id' => $claimedAppId,
+                    'to' => $migrateTo,
+                    'include_data' => !$noData,
+                    'dry_run' => $dryRun,
+                    'keep_target_on_failure' => $keepTargetOnFailure,
+                    'migration_id' => $migrationId,
+                ]);
+            } catch (\Throwable $e) {
+                // Preflight/lock gagal SEBELUM service menyentuh rekaman: tutup
+                // record `queued` dari launcher UI agar polling tidak menggantung.
+                if ($migrationId !== '') {
+                    try {
+                        $log = new MigrationLog();
+                        if ($log->read($migrationId) !== []) {
+                            $log->update($migrationId, static function (array &$row) use ($e): void {
+                                if (!in_array((string) ($row['status'] ?? ''), ['queued', 'running'], true)) {
+                                    return;
+                                }
+                                $message = trim((string) preg_replace('/\s+/', ' ', $e->getMessage()));
+                                $row['status'] = 'error';
+                                $row['error'] = $message !== '' ? $message : 'migrasi gagal sebelum data dipindahkan';
+                                $row['finished_at'] = date('c');
+                            });
+                        }
+                    } catch (\Throwable) {
+                        // rekaman tidak terbaca — jangan menutupi galat asli
+                    }
+                }
+                throw $e;
+            }
         });
 
         /** @var array<string,mixed> $summary */

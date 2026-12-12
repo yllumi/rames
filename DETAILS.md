@@ -562,7 +562,7 @@ Setiap app diproses satu per satu: `server_id` diset → job `adopt` dikirim ke 
 
 ### Memindahkan app antar-server (beserta data)
 
-Fase 4a relokasi (SPECS §8m.15, alur §5.48): memindahkan **satu** app managed — record di control plane, **volume project**, dan **berkas bind di dalam direktori app** — dari server sumber ke server target. Container **tidak** disalin: target men-deploy ulang (membuat container, volume kosong, dan vhost Nginx baru). Migrasi **tidak** menghapus apa pun di sumber (finalize belum ada).
+Fase 4a relokasi (SPECS §8m.15, alur §5.48): memindahkan **satu** app managed — record di control plane, **volume project**, dan **berkas bind di dalam direktori app** — dari server sumber ke server target. Container **tidak** disalin: target men-deploy ulang (membuat container, volume kosong, dan vhost Nginx baru). Migrasi **tidak** menghapus apa pun di sumber (finalize belum ada). Tersedia lewat **UI dashboard** (detail app → tab **Info** → kartu **Server & Migrasi** → **Pindahkan server**; owner/admin saja) maupun **CLI** — keduanya memakai `MigrationLauncher`/`MigrationService` yang sama dan menulis rekaman di `runtime/relocate/migrations/`.
 
 > **Bila sumber dan target berada di host/daemon yang sama**, jangan pakai `migrate` untuk app **legacy `local`**: `localize` sudah **dinonaktifkan** (exit 2, dashboard bukan target deploy) dan jalurnya kini **`agentify`** — lihat [Memindahkan app legacy lokal ke server agent](#memindahkan-app-legacy-lokal-ke-server-agent-agentify) (SPECS §8m.18). Untuk app yang sudah di server agent, tetap gunakan `migrate` antar-agent.
 
@@ -619,13 +619,24 @@ docker exec rames-webman php cli/relocate.php migrate --app=<idApp> --to=<server
 ```
 Status `planned` dan tanpa lock/rekaman. Bila sumber adalah agent, bind luar direktori app baru diperiksa saat job `migration_push` berjalan (dry-run hanya memberi warning).
 
-**5. Jalankan migrasi.**
+**5. Jalankan migrasi — lewat UI (disarankan) atau CLI.**
+
+**5a. UI dashboard.** Hanya **owner app atau admin global** (ability `migrate`) yang melihat tombol; operator/viewer tidak (server tetap menolak **404**).
+
+1. Buka detail app → tab **Info** → kartu **Server & Migrasi** (menampilkan server saat ini).
+2. Tekan **Pindahkan server**. Tombol nonaktif dengan alasan bila: app hasil impor (`origin=imported`), app legacy `local` (pakai `agentify`), tidak ada server agent lain, atau target belum melaporkan capability `migration_pull` (perbarui agen di server tujuan lalu **Test connection** di `/servers`).
+3. Pilih **server tujuan** dan tentukan **sertakan data** (default ya). Tanpa data = app sumber tetap dihentikan sementara agar tidak berjalan ganda.
+4. Kirim. Preflight berjalan sinkron (galat **422** tampil di modal), app/migrasi yang sedang berjalan ditolak **409**, worker gagal dijalankan **500** — semuanya tanpa perubahan pada app.
+5. Progres dipantau otomatis (polling 3 detik; berhenti saat tab tidak aktif): `queued → stop → push → switch → deploy → stop-target → pull → start-target → state → backup → done` (atau `error`). Halaman dimuat ulang saat status terminal.
+6. Setelah `done`, kartu menampilkan panduan **manual** (DNS, SSL, teardown sumber, backup) — lanjutkan ke langkah 6–10 di bawah.
+
+**5b. CLI.**
 ```bash
 docker exec rames-webman php cli/relocate.php migrate --app=<idApp> --to=<server_id>
 ```
 Opsi lain: `--no-data` (lewati push/pull; app sumber tetap dihentikan agar tidak dobel) dan `--keep-target-on-failure` (target dibiarkan ter-deploy saat rollback).
 
-Urutan internal: preflight → stop sumber → push data → pindah `server_id` → deploy target (volume kosong) → stop target → pull data → start target → tarik state → `done`.
+Urutan internal: preflight → stop sumber → push data → pindah `server_id` → deploy target (volume kosong) → stop target → pull data → start target → tarik state → **remap riwayat backup** → `done`.
 
 **6. Verifikasi sebelum menyentuh sumber.**
 - CLI mencetak `status: done`, daftar volume + snapshot, dan status berkas (`ok`/`skipped`).
@@ -637,19 +648,28 @@ Urutan internal: preflight → stop sumber → push data → pindah `server_id` 
 **Bila gagal.** Kegagalan **sebelum** switch: app sumber di-start kembali, tanpa teardown. Kegagalan **setelah** switch: migrasi **rollback** — `server_id` kembali, state + `host_ports` sumber dipulihkan, app sumber di-start, dan target di-teardown (kecuali `--keep-target-on-failure`). Record `status=error` + `rolled_back=true`; CLI mencetak “gagal & di-rollback”. Exit code: **2** = konfigurasi (preflight/opsi/lock tidak bisa disiapkan), **1** = lock dipegang (“Migrasi ditolak”) atau kegagalan migrasi nyata.
 
 **7. DNS cutover.**
-Setelah app di target terbukti sehat, arahkan DNS ke IP target:
+Setelah app di target terbukti sehat, arahkan DNS ke IP target (kartu migrasi berstatus `done` menampilkan daftar subdomain/custom domain/alias app dan `to_address` server tujuan — pakai daftar itu agar tidak ada domain yang terlewat):
 - record subdomain app (`<name>.<APP_DOMAIN>`) dan setiap `custom_domain`/domain tambahan/alias;
 - turunkan TTL **sebelum** cutover (mis. 300 detik) agar perubahan cepat menyebar dan rollback DNS mudah;
 - jangan mengubah DNS sebelum verifikasi — bila migrasi gagal dan rollback, DNS yang sudah pindah akan menunjuk server yang salah.
 
 **8. Sertifikat SSL.**
-Migrasi **tidak** memindahkan/menerbitkan sertifikat. Pilihan:
+Migrasi **tidak** memindahkan/menerbitkan sertifikat (UI juga menampilkan pengingat ini setelah migrasi selesai). Pilihan:
 - **Terbitkan ulang HTTP-01 setelah DNS mengarah ke target** (port 80 target terbuka untuk semua sumber), lewat tab SSL app di dashboard target; atau
 - **Salin `/etc/letsencrypt`** dari sumber ke target (termasuk `archive/` + `live/`, izin & symlink) sebelum/saat cutover, lalu reload Nginx target. Pastikan `ADMIN_EMAIL` server target terisi.
 Migrasi **tidak** memakai DNS-01 Cloudflare API; bila challenge DNS diinginkan, itu konfigurasi SSL manual terpisah di server target.
 
-**9. Teardown sumber — MANUAL.**
-Finalize/penghapusan sumber otomatis **belum ada**. Setelah verifikasi data + DNS + SSL stabil:
+**9. Backup — riwayat dipindah, snapshot tidak.**
+Setelah migrasi sukses, dashboard memindahkan **metadata** seleksi + riwayat backup volume yang benar-benar dipindahkan ke scope server tujuan (`BackupSelection::remapBetweenServers()`/`BackupRegistry::remapBetweenServers()`), sehingga tab Backup app menunjuk server baru. Kegagalan remap **tidak** menggagalkan migrasi — tercatat sebagai **warning** di rekaman; `--no-data` tidak meremap (warning).
+
+Yang **tidak** ikut: snapshot lama tetap berada di repo restic **server sumber** (`RESTIC_REPOSITORY` server itu). Restore dari server tujuan hanya berhasil bila repo restic server tujuan dapat membaca snapshot tersebut.
+
+- Bila server tujuan memakai **repo/bucket/zone yang sama** (atau prefix yang mencakup snapshot lama), restore lama bisa langsung dipakai.
+- Bila **tidak**, jalankan **Backup sekarang** dari tab Backup app setelah app stabil untuk membuat baseline baru di repo target; snapshot lama tetap dapat dipulihkan dari server sumber selama data sumber belum dihapus.
+- Jangan menghapus data sumber sebelum baseline target ada.
+
+**10. Teardown sumber — MANUAL.**
+Finalize/penghapusan sumber otomatis **belum ada**. Setelah verifikasi data + DNS + SSL + baseline backup stabil:
 1. (Opsional) buat backup terakhir volume sumber.
 2. `docker compose stop` / `down` **tanpa `-v`** di sumber; hapus vhost Nginx app di sumber.
 3. Baru setelah yakin, hapus volume/data sumber secara manual.
@@ -1327,5 +1347,5 @@ runtime/                         # state runtime (gitignored): logs/, db-backup/
 - **Multi-server (control plane + agent)** — ✅ **F0 + F1 + F2 + F3a + F3b/F3c + F3d + F4 + F4 lanjutan + F4b selesai & terverifikasi**: satu kode/image dengan dua peran runtime (`RAMES_MODE=dashboard|agent`), registry server admin-only (`/servers`) + satu domain dasar per server, deploy ke server agent lewat **job async** (polling status & log), TLS self-signed + pinning, keunikan nama/port/container/subdomain **per server**, Nginx/domain/SSL dijalankan **di server target** (op job `nginx_write|nginx_remove|nginx_reload|ssl_issue|ssl_revoke`, `GET /apps/{id}/nginx`, `POST /nginx/check`), **preflight create app di server agent** (`POST /apps/check`, read-only, dijalankan sebelum record app dibuat; agent lama 404 ⇒ dilewati, direktori tak dikenal tidak pernah dihapus otomatis), **log container & terminal diproksi** (`GET /apps/{id}/logs`, `POST /terminal/open|/terminal/{token}/input|close`, `GET /terminal/{token}/stream`; SSE byte-passthrough, sesi agent tidak ditutup saat klien drop; `Run` one-shot diproksi ke agent (`POST /terminal/run`; server dari data app), **file manager per server** (F3b: route agent `/files/*`, streaming ≤64 MiB, zip-slip ditolak), **monitoring per server** (F3c: `/system/host-usage` + `/monitor/containers` di agent, agregat `data.servers[]` di `/api/monitor/overview`; daftar server disaring **di server** — non-admin tak menerima & tak menghubungi server asing; satu server offline tidak menggagalkan `/monitor`), **database/Adminer + network & volume project per server** (F3d: route agent `/database/containers`, `/adminer/{container}`, `/networks*`, `/volumes`; helper Adminer di server app, body multipart utuh + `X-Forwarded-Prefix` + jar lewat header; sambungan lintas server ditolak), dan **backup/restore/dump volume per server** (F4a: job `backup_run|restore|db_dump` di server volume itu, kredensial S3/restic milik server itu — tidak pernah di payload/log/argv, riwayat ter-scope `server_id`; unduh `.sql` **arsip** agent ⇒ 422 fail-fast; restore arsip volume agent dijalankan sebagai job `restore_archived` **di server itu**). UI: pemilih/filter server di `/networks` (admin **atau** pemegang grant `server_select`), `/apps`, `/volumes`, `/backups`; `/monitor` hanya menampilkan kartu server yang menaungi app yang boleh dilihat user; kolom **Server** di `/database`, badge **server** di detail app. Aksi UI subdomain/rute/domain untuk app agent kini **sadar server** (`AppNginxReloader`/`AppSslRevoker` → job `nginx_reload`/`ssl_revoke` di servernya, bukan `NginxReloader`/`SslIssuer` host control plane). Sisa: **F3** gateway Docker generik `/docker/*`; **F4** purge/penghapusan volume server agent belum punya op di agent (`purge_orphans` lokal-only) & baris volume agent menampilkan `—` untuk driver/mountpoint/dibuat (ukuran diukur Engine server itu lewat `GET /system/volume-usage`). Cara menambah server kedua: lihat [Menambah server kedua](#menambah-server-kedua) & [`agent/README.md`](./agent/README.md) (detail: `docs/SPECS.md` §12, `docs/ARCHITECTURE.md` §5.27–§5.35 & §8)
 - Role & permission antar user
 - Log viewer real-time per container
-- Backup **state dashboard** ke S3 via restic (repo terpisah) — **fase 1 (backup) + fase 2 (restore) + penyegaran status app pasca-restore (`reconcile`) + fase 3 (server lama sebagai agent + claim app) + fase 4a (migrasi app + data antar-server) relokasi selesai** (SPECS §8m, runbook [Backup state dashboard ke S3 (relokasi)](#backup-state-dashboard-ke-s3-relokasi), [Restore dashboard ke server baru (relokasi)](#restore-dashboard-ke-server-baru-relokasi), [Jadikan server lama (A) agent lalu claim app-nya](#jadikan-server-lama-a-agent-lalu-claim-app-nya) & [Memindahkan app antar-server (beserta data)](#memindahkan-app-antar-server-beserta-data)): `php cli/relocate.php backup|init|inspect|restore|reconcile|inventory|claim|migrate`, timer host `state-backup.timer` harian 03:15 untuk backup (restore **manual** saat container berhenti), status `runtime/state-backup/status.json` + `restore-status.json` + `runtime/relocate/migrations/`. **Fase 5b (`agentify`) selesai**: `php cli/relocate.php agentify --app=<id> [--server=<id>]` memindahkan app legacy `local` ke server agent pada host/daemon yang sama (`localize` tetap **dinonaktifkan**; runbook [Memindahkan app legacy lokal ke server agent](#memindahkan-app-legacy-lokal-ke-server-agent-agentify)). **Belum ada**: gate kapabilitas `include_app_dir`/`include_volumes`, UI agentify/migrasi (claim, inventory, reconcile, migrate, agentify CLI-only), finalize/teardown sumber otomatis setelah migrasi, migrasi app `origin=folder`/`imported`, verifikasi restore end-to-end (deploy ulang/vhost/SSL tetap manual; status app disegarkan `reconcile`). Sisa lain: cache runtime tetap JSON (tidak ikut bundle state)
+- Backup **state dashboard** ke S3 via restic (repo terpisah) — **fase 1 (backup) + fase 2 (restore) + penyegaran status app pasca-restore (`reconcile`) + fase 3 (server lama sebagai agent + claim app) + fase 4a (migrasi app + data antar-server) relokasi selesai** (SPECS §8m, runbook [Backup state dashboard ke S3 (relokasi)](#backup-state-dashboard-ke-s3-relokasi), [Restore dashboard ke server baru (relokasi)](#restore-dashboard-ke-server-baru-relokasi), [Jadikan server lama (A) agent lalu claim app-nya](#jadikan-server-lama-a-agent-lalu-claim-app-nya) & [Memindahkan app antar-server (beserta data)](#memindahkan-app-antar-server-beserta-data)): `php cli/relocate.php backup|init|inspect|restore|reconcile|inventory|claim|migrate`, timer host `state-backup.timer` harian 03:15 untuk backup (restore **manual** saat container berhenti), status `runtime/state-backup/status.json` + `restore-status.json` + `runtime/relocate/migrations/`. **Fase 5b (`agentify`) selesai**: `php cli/relocate.php agentify --app=<id> [--server=<id>]` memindahkan app legacy `local` ke server agent pada host/daemon yang sama (`localize` tetap **dinonaktifkan**; runbook [Memindahkan app legacy lokal ke server agent](#memindahkan-app-legacy-lokal-ke-server-agent-agentify)). **Belum ada**: gate kapabilitas `include_app_dir`/`include_volumes`, UI agentify (claim, inventory, reconcile, agentify CLI-only; **UI migrasi antar-agent sudah ada** — kartu Server & Migrasi di tab Info), finalize/teardown sumber otomatis setelah migrasi, retry otomatis migrasi gagal, migrasi app `origin=folder`/`imported`, verifikasi restore end-to-end (deploy ulang/vhost/SSL tetap manual; status app disegarkan `reconcile`). Sisa lain: cache runtime tetap JSON (tidak ikut bundle state)
 - Kredit & penagihan: refund/void top-up, rate limiting top-up, dan rekonsiliasi tagihan berbasis riwayat Docker (`StartedAt`) — menutup *under-count* saat dashboard mati (SPECS §7.12)

@@ -5,6 +5,8 @@ namespace app\library\Relocate;
 
 use app\library\Agent\AgentAppProjection;
 use app\library\Agent\AgentClient;
+use app\library\Backup\BackupRegistry;
+use app\library\Backup\BackupSelection;
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\AppDirectory;
 use app\library\Deploy\ComposeSource;
@@ -113,6 +115,10 @@ final class MigrationService
     /** @var Closure(string,string):void|null */
     private readonly ?Closure $logger;
 
+    private readonly ?BackupSelection $backupSelection;
+
+    private readonly ?BackupRegistry $backupRegistry;
+
     /**
      * @param AppStore|null     $apps     store app control plane
      * @param ServerStore|null  $servers  registry server
@@ -123,6 +129,8 @@ final class MigrationService
      * @param callable|null     $agentSide factory sisi agent: `fn(array $server, array $app): MigrationSide`
      * @param callable|null     $logger    `fn(string $stage, string $message): void`
      * @param MigrationLock|null $lock     lock per app; null = direktori rekaman migrasi
+     * @param BackupSelection|null $backupSelection seleksi backup (seam uji path temp)
+     * @param BackupRegistry|null  $backupRegistry  registry riwayat backup (seam uji path temp)
      */
     public function __construct(
         ?AppStore $apps = null,
@@ -134,6 +142,8 @@ final class MigrationService
         ?callable $agentSide = null,
         ?callable $logger = null,
         ?MigrationLock $lock = null,
+        ?BackupSelection $backupSelection = null,
+        ?BackupRegistry $backupRegistry = null,
     ) {
         $this->apps = $apps;
         $this->servers = $servers;
@@ -144,6 +154,8 @@ final class MigrationService
         $this->agentSide = $agentSide !== null ? Closure::fromCallable($agentSide) : null;
         $this->logger = $logger !== null ? Closure::fromCallable($logger) : null;
         $this->lock = $lock;
+        $this->backupSelection = $backupSelection;
+        $this->backupRegistry = $backupRegistry;
     }
 
     /**
@@ -168,6 +180,11 @@ final class MigrationService
         $includeData = array_key_exists('include_data', $options) ? (bool) $options['include_data'] : true;
         $dryRun = (bool) ($options['dry_run'] ?? false);
         $keepTarget = (bool) ($options['keep_target_on_failure'] ?? false);
+        // Id yang sudah dialokasikan pemanggil (launcher UI) agar status bisa
+        // dipantau sejak `queued`; CLI tanpa opsi ini tetap memakai id acak.
+        $providedId = is_scalar($options['migration_id'] ?? null)
+            ? trim((string) $options['migration_id'])
+            : '';
 
         if ($appId === '') {
             throw new InvalidArgumentException('`--app=<id>` wajib diisi untuk migrate.');
@@ -187,6 +204,10 @@ final class MigrationService
                 . 'Pilih server agent sebagai target (`--to=<server_id>`); pemindahan app lokal ke '
                 . 'server agent (agentify) menyusul.'
             );
+        }
+
+        if ($providedId !== '') {
+            $providedId = MigrationRepo::assertMigrationId($providedId);
         }
 
         $app = $this->apps()->find($appId);
@@ -229,7 +250,7 @@ final class MigrationService
             }
         }
 
-        $migrationId = bin2hex(random_bytes(8));
+        $migrationId = $providedId !== '' ? $providedId : bin2hex(random_bytes(8));
 
         if ($dryRun) {
             $this->logLine($migrationId, 'plan', 'Preflight lolos (dry-run) — tidak ada efek samping.');
@@ -249,22 +270,63 @@ final class MigrationService
             ];
         }
 
+        $existingRecord = $providedId !== '' ? $this->log()->read($providedId) : [];
+        if ($existingRecord !== [] && (string) ($existingRecord['app_id'] ?? '') !== $appId) {
+            throw new InvalidArgumentException(
+                'Rekaman migrasi ' . $providedId . ' milik app lain — id migrasi tidak boleh dipakai ulang.'
+            );
+        }
+        if (
+            $existingRecord !== []
+            && !in_array((string) ($existingRecord['status'] ?? ''), ['queued', 'running'], true)
+        ) {
+            throw new InvalidArgumentException(
+                'Rekaman migrasi ' . $providedId . ' sudah selesai/gagal — id migrasi tidak boleh dipakai ulang.'
+            );
+        }
+
         $lockHandle = $this->lock()->acquire($appId);
         try {
-            $this->log()->create([
-                'migration_id' => $migrationId,
-                'status' => 'running',
-                'app_id' => $appId,
-                'name' => $appName,
-                'from' => $from,
-                'to' => $to,
-                'include_data' => $includeData,
-                'keep_target_on_failure' => $keepTarget,
-                'created_at' => date('c'),
-                'steps' => [],
-                'snapshots' => ['volumes' => [], 'files' => []],
-                'warnings' => [],
-            ]);
+            $startedAt = date('c');
+            if ($existingRecord !== []) {
+                // Record `queued` dari launcher UI: pertahankan created_at dan
+                // langkah awal, hanya ubah status + tambahkan penanda mulai.
+                $this->log()->update($migrationId, static function (array &$row) use ($appId, $appName, $from, $to, $includeData, $keepTarget, $startedAt): void {
+                    $row['status'] = 'running';
+                    $row['app_id'] = $appId;
+                    $row['name'] = $appName;
+                    $row['from'] = $from;
+                    $row['to'] = $to;
+                    $row['include_data'] = $includeData;
+                    $row['keep_target_on_failure'] = $keepTarget;
+                    $row['started_at'] = $startedAt;
+                    $row['steps'] = is_array($row['steps'] ?? null) ? $row['steps'] : [];
+                    $row['steps'][] = ['at' => $startedAt, 'stage' => 'running', 'message' => 'Worker migrasi mulai bekerja.'];
+                });
+            } else {
+                $this->log()->create([
+                    'migration_id' => $migrationId,
+                    'status' => 'running',
+                    'app_id' => $appId,
+                    'name' => $appName,
+                    'from' => $from,
+                    'to' => $to,
+                    'include_data' => $includeData,
+                    'keep_target_on_failure' => $keepTarget,
+                    'created_at' => $startedAt,
+                    'started_at' => $startedAt,
+                    'steps' => [],
+                    'snapshots' => ['volumes' => [], 'files' => []],
+                    'warnings' => [],
+                ]);
+            }
+
+            $inheritedWarnings = [];
+            foreach ((array) ($existingRecord['warnings'] ?? []) as $inherited) {
+                if (is_scalar($inherited) && trim((string) $inherited) !== '') {
+                    $inheritedWarnings[] = trim((string) $inherited);
+                }
+            }
 
             $summary = [
                 'migration_id' => $migrationId,
@@ -272,7 +334,7 @@ final class MigrationService
                 'to' => $to,
                 'status' => 'running',
                 'snapshots' => ['volumes' => [], 'files' => []],
-                'warnings' => [],
+                'warnings' => $inheritedWarnings,
                 'app' => $appName,
                 'dry_run' => false,
                 'rolled_back' => false,
@@ -286,6 +348,7 @@ final class MigrationService
             $targetTouched = false;
             $sourceStopped = false;
             $targetDoc = [];
+            $transferredVolumes = [];
 
             try {
                 $this->step($migrationId, 'stop', 'Menghentikan app di server sumber (' . $from . ') ...');
@@ -295,6 +358,12 @@ final class MigrationService
                 if ($includeData) {
                     $this->step($migrationId, 'push', 'Mengirim data app ke repo migrasi ...');
                     $summary['snapshots'] = $sourceSide->pushData($app, $migrationId, true, $this->progressLogger($migrationId));
+                    foreach ((array) ($summary['snapshots']['volumes'] ?? []) as $volumeRow) {
+                        $volumeName = is_array($volumeRow) ? trim((string) ($volumeRow['volume'] ?? '')) : '';
+                        if ($volumeName !== '') {
+                            $transferredVolumes[$volumeName] = $volumeName;
+                        }
+                    }
                     $this->recordSnapshots($migrationId, $summary['snapshots']);
                 }
 
@@ -323,6 +392,17 @@ final class MigrationService
                 if ($state !== []) {
                     $targetDoc = $this->applyState($appId, $targetDoc, $state);
                 }
+
+                $this->remapBackupsAfterMigration(
+                    $migrationId,
+                    $from,
+                    $to,
+                    $appId,
+                    $appName,
+                    $includeData,
+                    array_values($transferredVolumes),
+                    $summary
+                );
 
                 $this->log()->update($migrationId, function (array &$row) use ($summary): void {
                     $row['status'] = self::STATUS_DONE;
@@ -526,6 +606,67 @@ final class MigrationService
         }
 
         return $snapshot;
+    }
+
+    /**
+     * Pindahkan riwayat/seleksi backup volume ke scope server tujuan setelah
+     * migrasi sukses sehingga tab Backup app menunjuk server baru.
+     *
+     * Kegagalan remap **tidak** menggagalkan migrasi (data sudah berpindah);
+     * dilaporkan sebagai warning supaya operator bisa memperbaiki store/scope
+     * secara manual. `include_data=false` tidak memindahkan data, jadi riwayat
+     * backup sengaja dibiarkan di server sumber.
+     *
+     * @param array<int,string>   $volumes nama volume yang benar-benar dipindahkan (push sumber)
+     * @param array<string,mixed> $summary ringkasan dimutasi (warnings)
+     */
+    private function remapBackupsAfterMigration(
+        string $migrationId,
+        string $from,
+        string $to,
+        string $appId,
+        string $appName,
+        bool $includeData,
+        array $volumes,
+        array &$summary
+    ): void {
+        if (!$includeData) {
+            $summary['warnings'][] = 'Migrasi tanpa data: riwayat backup volume tetap di server sumber.';
+
+            return;
+        }
+
+        $volumes = array_values(array_unique(array_filter(array_map(
+            static fn (mixed $volume): string => trim((string) $volume),
+            $volumes
+        ), static fn (string $volume): bool => $volume !== '')));
+        if ($volumes === []) {
+            return;
+        }
+
+        $this->step($migrationId, 'backup', 'Memindahkan riwayat backup volume ke server tujuan ...');
+
+        try {
+            $selection = $this->backupSelection ?? new BackupSelection();
+            if ($from === ServerStore::LOCAL_ID) {
+                $selection->remapToServer($to, $volumes);
+            } else {
+                $selection->remapBetweenServers($from, $to, $volumes);
+            }
+        } catch (\Throwable $e) {
+            $summary['warnings'][] = 'Seleksi backup tidak bisa diremap ke server tujuan: ' . $this->errorText($e);
+        }
+
+        try {
+            $registry = $this->backupRegistry ?? new BackupRegistry();
+            if ($from === ServerStore::LOCAL_ID) {
+                $registry->remapToServer($to, $volumes, $appId, $appName);
+            } else {
+                $registry->remapBetweenServers($from, $to, $volumes, $appId, $appName);
+            }
+        } catch (\Throwable $e) {
+            $summary['warnings'][] = 'Registry backup tidak bisa diremap ke server tujuan: ' . $this->errorText($e);
+        }
     }
 
     /**

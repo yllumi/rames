@@ -23,6 +23,19 @@ $canLogs = (bool) ($abilities['logs'] ?? false);
 $canCompose = (bool) ($abilities['compose'] ?? false);
 $canFiles = (bool) ($abilities['files'] ?? false);
 
+// Migrasi app antar-server agent (relokasi fase 4a). Default defensif agar
+// partial tetap aman dirender mandiri (test/smoke): tanpa controller = tidak ada
+// target & tidak ada rekaman.
+$canMigrate = (bool) ($abilities['migrate'] ?? false);
+$migrationTargets = is_array($migrationTargets ?? null) ? $migrationTargets : [];
+$migration = is_array($migration ?? null) ? $migration : null;
+$migrationDomains = is_array($migrationDomains ?? null) ? $migrationDomains : [];
+$migrationBlockedReason = trim((string) ($migrationBlockedReason ?? ''));
+$migrationStatus = $migration !== null ? (string) ($migration['status'] ?? '') : '';
+$migrationBusy = in_array($migrationStatus, ['queued', 'running'], true);
+$migrationDone = $migrationStatus === 'done';
+$migrationFailed = $migrationStatus === 'error';
+
 // App mode compose = dibuat dari file docker-compose.yml (tanpa repo Git),
 // sumbernya bisa diedit lewat tab Compose (tanpa rollback/checkpoint Git).
 $isCompose = \app\library\Deploy\ComposeSource::isCompose($app);

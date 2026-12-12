@@ -364,4 +364,80 @@ class BackupRegistryTest extends TestCase
         $this->assertArrayHasKey('volumes', $data);
         $this->assertArrayHasKey('registry', $data);
     }
+
+    public function testRemapBetweenServersMovesHistoryAndFiltersApp(): void
+    {
+        $registry = new BackupRegistry($this->path);
+        $registry->upsertMany([
+            'demo_data' => [
+                'project' => 'demo',
+                'app_id' => 'app1',
+                'app_name' => 'demo',
+                'strategy' => 'snapshot',
+                'last_snapshot' => 'aaa',
+            ],
+            'alien_data' => [
+                'project' => 'alien',
+                'app_id' => 'app2',
+                'app_name' => 'alien',
+                'strategy' => 'snapshot',
+            ],
+        ], 'srv-a');
+        $registry->upsertMany([
+            'keep_data' => [
+                'project' => 'demo',
+                'app_id' => 'app1',
+                'app_name' => 'demo',
+                'strategy' => 'snapshot',
+            ],
+        ], 'srv-a');
+        $registry->upsertMany([
+            'keep_data' => [
+                'project' => 'demo',
+                'app_id' => 'app1',
+                'app_name' => 'demo',
+                'strategy' => 'snapshot',
+                'last_snapshot' => 'bbb',
+            ],
+        ], 'srv-b');
+
+        $result = $registry->remapBetweenServers(
+            'srv-a',
+            'srv-b',
+            ['demo_data', 'alien_data', 'keep_data'],
+            'app1',
+            'demo'
+        );
+
+        $this->assertSame(['demo_data'], $result['moved']);
+        $this->assertSame([
+            ['volume' => 'alien_data', 'reason' => 'app_mismatch'],
+            ['volume' => 'keep_data', 'reason' => 'target_exists'],
+        ], $result['skipped']);
+
+        $read = (new BackupRegistry($this->path))->read();
+        $this->assertArrayHasKey('srv-b::demo_data', $read);
+        $this->assertSame('srv-b', $read['srv-b::demo_data']['server_id']);
+        $this->assertArrayNotHasKey('srv-a::demo_data', $read);
+        $this->assertArrayHasKey('srv-a::alien_data', $read, 'app lain tidak dipindahkan');
+        $this->assertSame('bbb', $read['srv-b::keep_data']['last_snapshot'], 'target tidak ditimpa');
+    }
+
+    public function testRemapBetweenServersRejectsLocalOrSameScope(): void
+    {
+        $registry = new BackupRegistry($this->path);
+
+        foreach ([
+            ['srv-a', 'srv-a'],
+            ['local', 'srv-b'],
+            ['srv-a', 'local'],
+        ] as [$from, $to]) {
+            try {
+                $registry->remapBetweenServers($from, $to, ['demo_data']);
+                $this->fail('scope tidak sah harus ditolak: ' . $from . ' → ' . $to);
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('dua server agent berbeda', $e->getMessage());
+            }
+        }
+    }
 }

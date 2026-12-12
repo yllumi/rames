@@ -399,59 +399,11 @@ final class BackupSelection
     public function remapToLocal(string $serverId, array $volumes): array
     {
         $serverId = trim($serverId);
-        $wanted = [];
-        $skipped = [];
-        foreach ($volumes as $volume) {
-            $name = trim((string) $volume);
-            if ($name === '' || $serverId === '' || $serverId === ServerStore::LOCAL_ID) {
-                continue;
-            }
-            try {
-                VolumeStateGuard::assertVolumeName($name);
-            } catch (\Throwable) {
-                $skipped[] = ['volume' => $name, 'reason' => 'invalid_volume_name'];
-                continue;
-            }
-            $wanted[$name] = true;
-        }
-        if ($wanted === []) {
-            return ['moved' => [], 'skipped' => $skipped];
+        if ($serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            return ['moved' => [], 'skipped' => []];
         }
 
-        $moved = [];
-        $this->store->update(function (array &$data) use ($serverId, $wanted, &$moved, &$skipped): void {
-            if (!isset($data['version'])) {
-                $data['version'] = 1;
-            }
-            if (!isset($data['volumes']) || !is_array($data['volumes'])) {
-                $data['volumes'] = [];
-            }
-
-            $now = date('c');
-            foreach (array_keys($wanted) as $name) {
-                $sourceKey = BackupRegistry::scopeKey($serverId, $name);
-                $entry = $data['volumes'][$sourceKey] ?? null;
-                if (!is_array($entry)) {
-                    continue;
-                }
-                if (array_key_exists($name, $data['volumes'])) {
-                    $skipped[] = ['volume' => $name, 'reason' => 'target_exists'];
-                    continue;
-                }
-                $entry['server_id'] = ServerStore::LOCAL_ID;
-                $entry['updated_at'] = $now;
-                $entry['updated_by'] = 'localize';
-                $data['volumes'][$name] = $entry;
-                unset($data['volumes'][$sourceKey]);
-                $moved[] = $name;
-            }
-        });
-
-        // Segarkan memo — pembacaan lanjutan pada instance yang sama harus
-        // melihat kunci scope local (bukan state lintas-request).
-        $this->memo = $this->store->read();
-
-        return ['moved' => $moved, 'skipped' => $skipped];
+        return $this->remapScope($serverId, ServerStore::LOCAL_ID, $volumes, 'localize');
     }
 
     /**
@@ -474,11 +426,53 @@ final class BackupSelection
     public function remapToServer(string $serverId, array $volumes): array
     {
         $serverId = trim($serverId);
+        if ($serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            return ['moved' => [], 'skipped' => []];
+        }
+
+        return $this->remapScope(ServerStore::LOCAL_ID, $serverId, $volumes, 'agentify');
+    }
+
+    /**
+     * Pindahkan entri seleksi volume dari scope satu **server agent** ke server
+     * agent lain (migrasi app antar-server, relokasi fase 4a).
+     *
+     * Kedua scope wajib server agent yang berbeda; scope lokal tidak pernah
+     * disentuh. Aturan lain sama dengan `remapToLocal`/`remapToServer`.
+     *
+     * @param array<int,string> $volumes nama volume milik app
+     * @return array{moved:array<int,string>,skipped:array<int,array{volume:string,reason:string}>}
+     * @throws InvalidArgumentException scope sumber/tujuan tidak sah
+     */
+    public function remapBetweenServers(string $fromServerId, string $toServerId, array $volumes): array
+    {
+        $from = trim($fromServerId);
+        $to = trim($toServerId);
+        if (
+            $from === '' || $to === '' || $from === $to
+            || $from === ServerStore::LOCAL_ID || $to === ServerStore::LOCAL_ID
+        ) {
+            throw new InvalidArgumentException(
+                'Remap seleksi backup antar-server membutuhkan dua server agent berbeda (bukan local).'
+            );
+        }
+
+        return $this->remapScope($from, $to, $volumes, 'migrate');
+    }
+
+    /**
+     * Satu implementasi perpindahan kunci seleksi antar-scope server.
+     *
+     * @param array<int,string> $volumes
+     * @return array{moved:array<int,string>,skipped:array<int,array{volume:string,reason:string}>}
+     */
+    private function remapScope(string $fromServerId, string $toServerId, array $volumes, string $updatedBy): array
+    {
         $wanted = [];
         $skipped = [];
         foreach ($volumes as $volume) {
             $name = trim((string) $volume);
-            if ($name === '' || $serverId === '' || $serverId === ServerStore::LOCAL_ID) {
+            if ($name === '') {
                 continue;
             }
             try {
@@ -494,7 +488,7 @@ final class BackupSelection
         }
 
         $moved = [];
-        $this->store->update(function (array &$data) use ($serverId, $wanted, &$moved, &$skipped): void {
+        $this->store->update(function (array &$data) use ($fromServerId, $toServerId, $wanted, $updatedBy, &$moved, &$skipped): void {
             if (!isset($data['version'])) {
                 $data['version'] = 1;
             }
@@ -504,26 +498,27 @@ final class BackupSelection
 
             $now = date('c');
             foreach (array_keys($wanted) as $name) {
-                $entry = $data['volumes'][$name] ?? null;
+                $sourceKey = BackupRegistry::scopeKey($fromServerId, $name);
+                $entry = $data['volumes'][$sourceKey] ?? null;
                 if (!is_array($entry)) {
                     continue;
                 }
-                $targetKey = BackupRegistry::scopeKey($serverId, $name);
+                $targetKey = BackupRegistry::scopeKey($toServerId, $name);
                 if (array_key_exists($targetKey, $data['volumes'])) {
                     $skipped[] = ['volume' => $name, 'reason' => 'target_exists'];
                     continue;
                 }
-                $entry['server_id'] = $serverId;
+                $entry['server_id'] = $toServerId;
                 $entry['updated_at'] = $now;
-                $entry['updated_by'] = 'agentify';
+                $entry['updated_by'] = $updatedBy;
                 $data['volumes'][$targetKey] = $entry;
-                unset($data['volumes'][$name]);
+                unset($data['volumes'][$sourceKey]);
                 $moved[] = $name;
             }
         });
 
         // Segarkan memo — pembacaan lanjutan pada instance yang sama harus
-        // melihat kunci scope agent (bukan state lintas-request).
+        // melihat kunci scope tujuan (bukan state lintas-request).
         $this->memo = $this->store->read();
 
         return ['moved' => $moved, 'skipped' => $skipped];

@@ -408,7 +408,7 @@ Alasan asimetri: setelah job `adopt` sukses, proyeksi + managed env (+ deploy ke
 
 **UI.** Detail app merender `alert-info` (ikon `message`) bila `!busy && status !== 'error' && (status='unknown' || stage='claimed' || stage='restored') && message !== ''`, dengan **judul sadar-stage**: `claimed` ⇒ **Status belum tersalin**, `restored` ⇒ **Status perlu disegarkan**, default ⇒ **Status belum diketahui**; pesan di-`e()`. Daftar app menampilkan badge `unknown` ber-tooltip `message` (§4.6).
 
-**Batasan.** Claim **CLI-only** (belum ada UI), begitu pula `inventory` & `reconcile`. Pemindahan app beserta data tersedia sebagai **fase 4a** lewat `php cli/relocate.php migrate` (§5.48, SPECS §8m.15) — hanya untuk app managed; finalize/UI dan app `origin=folder`/`imported` belum ada. `inventory` juga CLI-only (path host).
+**Batasan.** Claim **CLI-only** (belum ada UI), begitu pula `inventory` & `reconcile`. Pemindahan app beserta data tersedia sebagai **fase 4a** lewat `php cli/relocate.php migrate` **atau UI kartu Server & Migrasi** (§5.48, SPECS §8m.15) — hanya untuk app managed; finalize dan app `origin=folder`/`imported` belum ada. `inventory` juga CLI-only (path host).
 
 **Pengujian**: `tests/AgentAdoptionTest.php` (proyeksi/env/key, observasi `containers`+`host_ports` termasuk dedupe dual-stack, project tidak ada ⇒ `stopped`, Engine mati ⇒ `observed=false` & state lama utuh, idempoten, id/nama tak aman ditolak), `tests/AgentInventoryTest.php` (bentuk respons, eksklusi project Rames, `truncated`, Engine gagal ⇒ 502, tanpa secret), `tests/ClaimServiceTest.php` (preflight, dry-run tanpa tulis/HTTP, revert hanya saat job gagal, jalur `claimed+warning`, `host_ports` tidak menimpa), `tests/CliDeployAdoptTest.php` (subproses worker `adopt`; tanpa `docker compose`; `null` tidak mengosongkan store), `tests/CliRelocateClaimTest.php` (exit 1/2, `inventory` non-agent ⇒ 2), `tests/AgentInventoryTest.php` (route) & `tests/AgentModeTest.php` (`GET /inventory/apps` hanya di mode agent).
 
@@ -418,12 +418,21 @@ Fase 1–2 relokasi memindahkan **state dashboard**; fase 3 menyelaraskan **reco
 
 **Komponen.** `MigrationService` (orkestrasi + preflight + rollback, `cli/relocate.php migrate`) memakai dua `MigrationSide`: `LocalMigrationSide` (`DeployerFactory` + `MigrationVolumes`/`MigrationFiles`) atau `AgentMigrationSide` (job agent lewat `AgentDeployer`). Data dipindahkan lewat **repo restic migrasi ketiga** (`MigrationRepo`, `RESTIC_MIGRATION_REPOSITORY`) — terpisah dari repo volume per-server dan repo state dashboard. Rekaman & lock: `MigrationLog` + `MigrationLock` (`runtime/relocate/migrations/`).
 
+**Jalur UI (Fase 4a).** `MigrationController` (`POST /apps/{id}/migrate`, ability `migrate` = owner/admin; `GET /api/apps/{id}/migration/status`, ability `view`) hanya mediator — daftar target, preflight, spawn, dan turunan status ada di `Relocate\MigrationLauncher`:
+
+- `targets($app)` — server `kind=agent` **aktif** selain sumber, capability `migration_pull` fail-closed (`AgentVersionGate::check()`), alamat lewat `ServerAddress::forApp()` (token/`base_url`/PEM tidak keluar).
+- `start($app,$to,$includeData)` — tolak app legacy `local` (arahkan `agentify`) dan rekaman `queued|running` (`MigrationBusyException`); preflight sinkron `migrate(['dry_run'=>true])`; tulis rekaman `queued`; spawn **detached** `[PHP_BINARY, cli/relocate.php, migrate, --app=…, --to=…, --migration-id=…, (--no-data)]` lewat `SigchldGuard::withDefault` + `DetachedWorker::spawn`; spawn gagal ⇒ rekaman `error` + galat **500**.
+- `status($appId)` — `MigrationLog::latestForApp()` + derivasi langkah terakhir, `to_name`/`to_address`, dan sanitasi `AgentError::sanitizeForServer()` untuk **server sumber & tujuan**.
+- Pemetaan galat controller: **422** preflight/konfigurasi, **409** busy (`{busy:true}`), **500** spawn. Penolakan hak akses tetap **404** (`findApp()`).
+- UI: kartu **Server & Migrasi** di tab Info (`detail-migration-card.php` + modal `detail-modal-migrate.php`), polling 3 detik (`detail-migration-scripts.php`) yang berhenti saat `document.hidden`, dibersihkan pada `pagehide`, dan berhenti setelah ±600 tick. Setelah `done`, panduan DNS/SSL/teardown sumber/catatan backup ditampilkan.
+
 | Artefak / data | Sumber | Target | Catatan |
 |---|---|---|---|
 | Record app (control plane) | `apps` store | `server_id` dipindah, `status=unknown`, `stage=migration`, `containers=[]`, `host_ports` dihapus | field state + `host_ports` asli dipulihkan saat rollback |
 | Volume project | snapshot `kind:volume` (bind `:ro`) | volume **yang sudah dibuat deploy target** (bind `:rw`) | `restoreVolume` `--target / --delete --include /data`; migrate **tidak** membuat volume |
 | Berkas bind di direktori app | snapshot `kind:files` (`<appDir>:/data:ro`, `--exclude .git` — mode ini bind-only) | `<appDir>` di target | restore `--target /` + include path yang sama, **tanpa** `--delete` |
 | Container / compose / vhost | — | dibuat **deploy target** | migrasi tidak menyalin container/artefak/Nginx |
+| Riwayat/seleksi backup (metadata) | `BackupSelection` + `BackupRegistry` scope server sumber | diremap ke scope server tujuan (hanya volume yang benar-benar dipindahkan) | kegagalan remap = **warning**, bukan gagal; `include_data=false` tidak remap. Snapshot tetap di repo restic masing-masing server (GOTCHA [`09-gotcha-multiserver.md`](./09-gotcha-multiserver.md) #101) |
 | Data sumber | tetap utuh | — | snapshot read-only; tidak ada `down -v`/`volume rm`; finalize belum ada |
 
 ```mermaid
@@ -439,7 +448,9 @@ flowchart TD
     ST --> PL[Pull data ke target<br/>restore :rw]
     PL --> SR[Start target]
     SR --> SS[Tarik state target]
-    SS --> OK[done]
+    SS --> RM[Remap seleksi + riwayat backup<br/>ke scope server tujuan]
+    RM --> OK[done]
+    RM -.warning non-fatal.-> OK
     S -.gagal sebelum switch.-> RS[Start sumber<br/>tanpa teardown]
     DP -.gagal.-> R[Rollback]
     ST -.gagal.-> R
@@ -452,9 +463,11 @@ flowchart TD
 
 > **GOTCHA — restore target `/`, bukan `/data`.** Snapshot berkas menyimpan path absolut `/data/<rel>` karena backup memakai bind `<appDir>:/data`. `restore --target /` memulihkannya ke `<appDir>/<rel>`; `--target /data` menghasilkan `<appDir>/data/<rel>` (dobel). Volume memakai bentuk yang sama (`--target / --delete --include /data`).
 
-**Batasan.** Finalize/penghapusan sumber otomatis **belum ada** (teardown sumber manual setelah verifikasi), UI migrasi **belum ada**, app `origin=folder`/`origin=imported` ditolak, dan tidak ada retry otomatis. Source agent memeriksa bind luar saat job `migration_push` berjalan (dry-run hanya warning); opsi `allow_outside_binds` tidak didukung.
+**Remap backup (warning non-fatal).** Setelah state ditarik, `MigrationService::remapBackupsAfterMigration()` memindahkan **seleksi** + **riwayat** backup volume yang benar-benar dipindahkan (`BackupSelection::remapBetweenServers()` / `BackupRegistry::remapBetweenServers()`) dari scope server sumber ke server tujuan supaya tab Backup app menunjuk server baru. Kegagalan remap **tidak** menggagalkan migrasi (data sudah berpindah) — dicatat di `warnings[]`; `include_data=false` tidak remap dan memberi warning. Remap hanya **metadata**: snapshot lama tetap berada di repo restic server sumber (lihat GOTCHA [`09-gotcha-multiserver.md`](./09-gotcha-multiserver.md) #101).
 
-**Pengujian**: `tests/MigrationServiceTest.php` (alur sukses, `--no-data`, rollback sebelum/setelah switch + pemulihan `host_ports`, `--keep-target-on-failure`, preflight folder/imported/server sama/repo/capability, busy & lock konkuren, setup lock = konfigurasi, dry-run tanpa efek samping, id unik), `tests/MigrationResticArgvTest.php` (argv volume/berkas tanpa secret, `:ro` saat push & `:rw` saat pull, `--delete --include /data` untuk volume, pull berkas tanpa `--delete` + target `/`, tolak project berjalan & volume tujuan hilang, tag unik, bind luar ditolak), `tests/MigrationAgentJobTest.php` (job push/pull tanpa materialisasi artefak, payload `migration_id`/`include_files`/`include_volumes`/`include_app_dir` divalidasi), `tests/MigrationEnvWiringTest.php` (compose/.env.example/agent README untuk empat key migrasi).
+**Batasan.** Finalize/penghapusan sumber otomatis **belum ada** (teardown sumber manual setelah verifikasi). **UI migrasi antar-agent sudah ada** (kartu Server & Migrasi, §5.48) — **UI `agentify` tetap CLI-only** (§5.51). App `origin=folder`/`origin=imported` ditolak, app legacy `local` diarahkan ke `agentify`, dan **tidak ada retry otomatis**. Migrasi tidak menyalin container/Nginx/sertifikat; repo restic server tujuan harus dapat membaca snapshot lama bila restore dari target diinginkan (bila tidak, jalankan Backup baru). Source agent memeriksa bind luar saat job `migration_push` berjalan (dry-run hanya warning); opsi `allow_outside_binds` tidak didukung.
+
+**Pengujian**: `tests/MigrationServiceTest.php` (alur sukses, `--no-data`, rollback sebelum/setelah switch + pemulihan `host_ports`, `--keep-target-on-failure`, preflight folder/imported/server sama/repo/capability, busy & lock konkuren, setup lock = konfigurasi, dry-run tanpa efek samping, id unik), `tests/MigrationResticArgvTest.php` (argv volume/berkas tanpa secret, `:ro` saat push & `:rw` saat pull, `--delete --include /data` untuk volume, pull berkas tanpa `--delete` + target `/`, tolak project berjalan & volume tujuan hilang, tag unik, bind luar ditolak), `tests/MigrationAgentJobTest.php` (job push/pull tanpa materialisasi artefak, payload `migration_id`/`include_files`/`include_volumes`/`include_app_dir` divalidasi), `tests/MigrationEnvWiringTest.php` (compose/.env.example/agent README untuk empat key migrasi), `tests/MigrationLauncherTest.php` (targets/preflight/spawn/status, rekaman `queued`, spawn gagal ⇒ `error`), `tests/MigrationControllerTest.php` (ability `migrate`, 422/409, polling `view`), serta remap backup di `tests/MigrationServiceTest.php`, `tests/BackupSelectionTest.php`, `tests/BackupRegistryTest.php`.
 
 ## 5.49 Konsolidasi Agent → Local (DINONAKTIFKAN — referensi historis)
 

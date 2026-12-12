@@ -156,6 +156,10 @@ $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
   </div>
 </div>
 
+<?php
+// Partial: kartu Server & Migrasi (pindah app antar-server agent)
+include app_path() . '/view/app/partials/detail-migration-card.php'; ?>
+
 <?php // Metrik live: CPU & memori (rolling 5 menit) + total storage app. Diisi public/js/app-metrics.js. ?>
     <section class="card mb-4" id="app-metrics" data-app-id="<?= e($app['id']) ?>">
       <div class="card-header d-flex justify-content-between align-items-center gap-2 flex-wrap">

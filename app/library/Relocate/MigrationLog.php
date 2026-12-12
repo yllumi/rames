@@ -118,6 +118,48 @@ final class MigrationLog
         return $this->store(MigrationRepo::assertMigrationId($migrationId))->read();
     }
 
+    /**
+     * Rekaman migrasi terbaru untuk satu app (`[]` bila belum ada).
+     *
+     * Dipakai UI detail app untuk melanjutkan polling setelah halaman dimuat
+     * ulang; hanya berkas `.json` yang dibaca (bukan `.bak`) dan berkas rusak
+     * diabaikan.
+     *
+     * @return array<string,mixed>
+     */
+    public function latestForApp(string $appId): array
+    {
+        $appId = trim($appId);
+        if ($appId === '') {
+            return [];
+        }
+
+        $files = glob($this->dir . '/*.json');
+        if (!is_array($files) || $files === []) {
+            return [];
+        }
+
+        usort($files, static function (string $a, string $b): int {
+            return (int) @filemtime($b) <=> (int) @filemtime($a);
+        });
+
+        foreach ($files as $file) {
+            $raw = @file_get_contents($file);
+            if (!is_string($raw) || $raw === '') {
+                continue;
+            }
+            $row = json_decode($raw, true);
+            if (!is_array($row)) {
+                continue;
+            }
+            if ((string) ($row['app_id'] ?? '') === $appId) {
+                return $row;
+            }
+        }
+
+        return [];
+    }
+
     private function store(string $migrationId): JsonStore
     {
         return new JsonStore($this->recordPath($migrationId));
