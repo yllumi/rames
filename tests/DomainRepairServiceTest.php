@@ -259,6 +259,79 @@ class DomainRepairServiceTest extends TestCase
         $this->assertSame([], $summary['plans']);
     }
 
+    public function testRewriteVhostsMenulisUlangVhostAppTanpaRebase(): void
+    {
+        // Subdomain sudah berupa label ⇒ tidak ada rebase, tetapi `--app` +
+        // `--rewrite-vhosts` tetap harus menulis ulang vhost app itu.
+        $this->app('wasender');
+
+        $summary = $this->service()->repair([
+            'app_id' => self::APP_ID,
+            'rewrite_vhosts' => true,
+        ]);
+
+        $this->assertTrue($summary['ok'], $summary['error']);
+        $this->assertSame([], $summary['warnings'], implode(' | ', $summary['warnings']));
+        $this->assertCount(1, $summary['plans']);
+        $this->assertTrue($summary['plans'][0]['rewrite_only'] ?? false);
+        $this->assertTrue($summary['plans'][0]['applied'] ?? false);
+
+        $this->assertCount(1, $this->deployer->writes, 'deployer dipanggil untuk app tanpa rebase');
+        $this->assertSame('srv-tc', $this->deployer->writes[0]['server_id'] ?? null);
+        $this->assertSame('wasender', $this->deployer->writes[0]['subdomain'] ?? null);
+        $this->assertSame([], $this->deployer->removes, 'tulis ulang vhost tidak menghapus vhost server lain');
+        $this->assertSame([], $this->redirects, 'tulis ulang vhost tidak membuat redirect');
+        $this->assertSame('wasender', $this->apps->find(self::APP_ID)['subdomain'] ?? null);
+    }
+
+    public function testRewriteVhostsMenulisSemuaAppTanpaFilterApp(): void
+    {
+        $this->app('wasender');
+        $this->apps->create([
+            'id' => 'b1b2c3d4e5f60719',
+            'name' => 'kedua',
+            'server_id' => 'srv-tc',
+            'subdomain' => 'kedua',
+            'status' => 'running',
+        ]);
+
+        $summary = $this->service()->repair(['rewrite_vhosts' => true]);
+
+        $this->assertTrue($summary['ok'], $summary['error']);
+        $this->assertCount(2, $summary['plans'], 'tanpa --app: setiap app ditulis ulang vhost-nya');
+        $this->assertCount(2, $this->deployer->writes);
+        $this->assertSame([], $this->redirects);
+    }
+
+    public function testRewriteVhostsDryRunHanyaMerencanakan(): void
+    {
+        $this->app('wasender');
+
+        $summary = $this->service()->repair([
+            'rewrite_vhosts' => true,
+            'dry_run' => true,
+        ]);
+
+        $this->assertTrue($summary['ok'], $summary['error']);
+        $this->assertCount(1, $summary['plans']);
+        $this->assertFalse($summary['plans'][0]['applied'] ?? true);
+        $this->assertNotSame([], $summary['plans'][0]['actions'] ?? []);
+        $this->assertSame([], $this->deployer->writes, 'dry-run tidak memanggil deployer');
+    }
+
+    public function testRewriteVhostsGagalMenjadiPeringatan(): void
+    {
+        $this->app('wasender');
+        $this->deployer->writeError = new RuntimeException('nginx menolak config (uji)');
+
+        $summary = $this->service()->repair(['rewrite_vhosts' => true]);
+
+        $this->assertTrue($summary['ok'], 'kegagalan vhost bukan kegagalan perintah');
+        $joined = implode(' | ', $summary['warnings']);
+        $this->assertStringContainsString('vhost gagal ditulis', $joined);
+        $this->assertStringContainsString('Deploy Ulang', $joined);
+    }
+
     private function service(): DomainRepairService
     {
         return new DomainRepairService(

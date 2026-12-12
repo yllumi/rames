@@ -17,7 +17,7 @@ use Throwable;
  * milik server sumber (pasca-migrasi antar-server versi lama).
  *
  * Dipakai CLI `php cli/relocate.php normalize-domains [--app=<id>]
- * [--dry-run] [--no-redirect]`. Per app yang terdeteksi
+ * [--dry-run] [--no-redirect] [--rewrite-vhosts]`. Per app yang terdeteksi
  * ({@see SubdomainRebase::detect()}) urutannya:
  *
  *  1. simpan `subdomain` = label + reset slot SSL subdomain persis seperti
@@ -29,13 +29,25 @@ use Throwable;
  *  4. buat redirect Domain Parkir 301 domain lama → domain baru (kecuali
  *     `no_redirect`).
  *
+ * `rewrite_vhosts` (`--rewrite-vhosts`) menambahkan langkah **tulis ulang
+ * vhost** untuk app target yang **tidak** terdeteksi rebase (dengan `--app`
+ * hanya app itu; tanpa `--app` semua app). Ini jalur pemulihan setelah state
+ * dipulihkan/dimigrasikan: worker agent menegakkan guard SSL host-local
+ * ({@see \app\library\SSL\SslStateGuard}) saat menulis vhost, sehingga vhost
+ * 443 yang menunjuk sertifikat yang tidak ada di host itu dibersihkan dan
+ * reload Nginx (yang tadinya gagal total) pulih. Best-effort: kegagalan tulis ⇒
+ * peringatan "jalankan Deploy Ulang", bukan kegagalan; `dry_run` hanya
+ * merencanakan (tanpa memanggil deployer).
+ *
  * `custom_domain`/`custom_domains[]` **tidak** disentuh. Idempoten: setelah
  * normalisasi, `subdomain` berupa label sehingga `detect()` menghasilkan
  * `null` dan run berikutnya tidak melakukan apa pun.
  *
  * Record yang FQDN-nya kebetulan turunan server **lain** berdomain dasar sama
- * (domain efektif tidak berubah) dilewati: itu bukan relokasi domain, dan
- * menghapus vhost/redirect ke diri sendiri hanya menimbulkan risiko.
+ * (domain efektif tidak berubah) dilewati untuk normalisasi/redirect: itu bukan
+ * relokasi domain, dan menghapus vhost/redirect ke diri sendiri hanya
+ * menimbulkan risiko. Vhost-nya tetap ditulis ulang bila `rewrite_vhosts`
+ * aktif (tujuannya membersihkan config basi, bukan memindahkan domain).
  *
  * Seluruh dependensi berupa seam (`AppStore`, `ServerResolver`,
  * `ParkedDomainStore`, factory deployer, redirector) sehingga teruji tanpa
@@ -68,9 +80,9 @@ final class DomainRepairService
     }
 
     /**
-     * Normalisasi record subdomain lama.
+     * Normalisasi record subdomain lama (+ opsional tulis ulang vhost semua app).
      *
-     * @param array{app_id?:mixed,dry_run?:mixed,no_redirect?:mixed} $options
+     * @param array{app_id?:mixed,dry_run?:mixed,no_redirect?:mixed,rewrite_vhosts?:mixed} $options
      * @return array{ok:bool,error:string,plans:array<int,array<string,mixed>>,warnings:array<int,string>}
      */
     public function repair(array $options = []): array
@@ -78,6 +90,7 @@ final class DomainRepairService
         $appId = is_scalar($options['app_id'] ?? null) ? trim((string) $options['app_id']) : '';
         $dryRun = (bool) ($options['dry_run'] ?? false);
         $noRedirect = (bool) ($options['no_redirect'] ?? false);
+        $rewriteVhosts = (bool) ($options['rewrite_vhosts'] ?? false);
 
         $apps = $this->apps();
         $resolver = $this->resolver();
@@ -113,24 +126,83 @@ final class DomainRepairService
 
             try {
                 $plan = SubdomainRebase::detect($app, $resolver);
-                if ($plan === null) {
-                    continue;
-                }
 
                 // Domain efektif tidak berubah (mis. server lain memakai domain
                 // dasar yang sama): ini bukan relokasi domain. Jangan sentuh
                 // vhost server lain & jangan buat redirect ke dirinya sendiri.
-                if ($plan['new'] === $plan['old']) {
-                    continue;
+                if ($plan !== null && $plan['new'] === $plan['old']) {
+                    $plan = null;
                 }
 
-                $plans[] = $this->applyPlan($app, $plan, $dryRun, $noRedirect, $warnings);
+                if ($plan !== null) {
+                    $plans[] = $this->applyPlan($app, $plan, $dryRun, $noRedirect, $warnings);
+                } elseif ($rewriteVhosts) {
+                    // App tanpa rebase tetap ditulis ulang vhost-nya: guard SSL
+                    // host-local (di worker agent) membersihkan blok 443 basi
+                    // sehingga reload Nginx yang tadinya gagal total pulih.
+                    $plans[] = $this->rewritePlan($app, $dryRun, $warnings);
+                }
             } catch (Throwable $e) {
                 $warnings[] = 'App ' . ($appIdRow !== '' ? $appIdRow : '?') . ': ' . $e->getMessage();
             }
         }
 
         return ['ok' => true, 'error' => '', 'plans' => $plans, 'warnings' => $warnings];
+    }
+
+    /**
+     * Tulis ulang vhost app di server tempat app berjalan (tanpa perubahan
+     * domain/state), best-effort.
+     *
+     * Dipakai `rewrite_vhosts`: vhost dirender ulang dari state yang sudah
+     * ditegakkan guard SSL host-local, sehingga blok `listen 443 ssl` yang
+     * menunjuk sertifikat hilang (sisa migrasi/restore) hilang dan reload Nginx
+     * pulih. Kegagalan tulis ⇒ peringatan "jalankan Deploy Ulang"; deployer
+     * tidak pernah dipanggil saat `$dryRun`.
+     *
+     * @param array<string,mixed> $app
+     * @param array<int,string>   $warnings ringkasan dimutasi
+     * @return array<string,mixed>
+     */
+    private function rewritePlan(array $app, bool $dryRun, array &$warnings): array
+    {
+        $appId = trim((string) ($app['id'] ?? ''));
+        $name = trim((string) ($app['name'] ?? ''));
+        $serverId = AppStore::serverIdOf($app);
+        $effective = app_subdomain_of($app);
+
+        $row = [
+            'app_id' => $appId,
+            'name' => $name,
+            'label' => trim((string) ($app['subdomain'] ?? '')),
+            'old' => $effective,
+            'new' => $effective,
+            'server_id' => $serverId,
+            'source_server_id' => '',
+            'source_domain' => '',
+            'actions' => [],
+            'redirect' => null,
+            'applied' => !$dryRun,
+            'rewrite_only' => true,
+        ];
+
+        if ($dryRun) {
+            $row['actions'][] = 'tulis ulang vhost di server saat ini (' . $serverId . ')';
+
+            return $row;
+        }
+
+        try {
+            $this->deployer($app)->writeNginxConfig($app);
+            $row['actions'][] = 'vhost ditulis ulang di server ' . $serverId;
+        } catch (Throwable $e) {
+            $row['actions'][] = 'vhost gagal ditulis di server ' . $serverId;
+            $warnings[] = 'App ' . ($name !== '' ? $name : $appId)
+                . ': vhost gagal ditulis di server ' . $serverId . ' (' . $e->getMessage()
+                . ') — jalankan Deploy Ulang.';
+        }
+
+        return $row;
     }
 
     /**

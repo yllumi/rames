@@ -606,6 +606,21 @@ class MigrationServiceTest extends TestCase
             'ssl_error' => null,
             'ssl_expires_at' => '2027-01-01T00:00:00+00:00',
             'needs_ssl' => true,
+            // Sertifikat bersifat host-local: slot custom domain utama & alias
+            // ikut direset saat pindah server.
+            'custom_domain' => 'wasender.cloudapp.web.id',
+            'custom_ssl_status' => 'active',
+            'custom_ssl_stage' => 'issued',
+            'custom_ssl_expires_at' => '2027-01-01T00:00:00+00:00',
+            'custom_needs_ssl' => true,
+            'custom_domains' => [
+                [
+                    'domain' => 'wasender-alias.cloudapp.web.id',
+                    'ssl_status' => 'active',
+                    'ssl_stage' => 'issued',
+                    'ssl_expires_at' => '2027-01-01T00:00:00+00:00',
+                ],
+            ],
         ]);
         $redirects = [];
         $redirector = static function (
@@ -638,6 +653,21 @@ class MigrationServiceTest extends TestCase
         $this->assertNull($stored['ssl_error']);
         $this->assertNull($stored['ssl_expires_at']);
         $this->assertFalse($stored['needs_ssl']);
+
+        // Sertifikat tidak ikut pindah host ⇒ slot domain utama & alias juga
+        // direset; domainnya sendiri TIDAK berubah.
+        $this->assertSame('disabled', $stored['custom_ssl_status'], 'slot SSL domain utama di-reset');
+        $this->assertNull($stored['custom_ssl_stage']);
+        $this->assertNull($stored['custom_ssl_expires_at']);
+        $this->assertFalse($stored['custom_needs_ssl']);
+        $this->assertSame('wasender.cloudapp.web.id', $stored['custom_domain'], 'domain utama tidak diubah');
+
+        $aliases = $stored['custom_domains'] ?? [];
+        $this->assertCount(1, $aliases);
+        $this->assertSame('wasender-alias.cloudapp.web.id', $aliases[0]['domain'] ?? null, 'domain alias tidak diubah');
+        $this->assertSame('disabled', $aliases[0]['ssl_status'] ?? null, 'slot SSL alias di-reset');
+        $this->assertNull($aliases[0]['ssl_stage'] ?? null);
+        $this->assertNull($aliases[0]['ssl_expires_at'] ?? null);
 
         $this->assertCount(1, $redirects, 'redirect domain lama dibuat sekali');
     }
@@ -698,6 +728,12 @@ class MigrationServiceTest extends TestCase
             'subdomain' => 'wasender.web.appdata.id',
             'ssl_status' => 'active',
             'needs_ssl' => true,
+            'custom_domain' => 'wasender.cloudapp.web.id',
+            'custom_ssl_status' => 'active',
+            'custom_needs_ssl' => true,
+            'custom_domains' => [
+                ['domain' => 'wasender-alias.cloudapp.web.id', 'ssl_status' => 'active'],
+            ],
         ]);
         $this->sides['srv-b']->deployError = new RuntimeException('deploy target gagal (uji domain)');
         $redirects = 0;
@@ -729,6 +765,13 @@ class MigrationServiceTest extends TestCase
         $this->assertSame('wasender.web.appdata.id', $stored['subdomain'], 'rollback memulihkan FQDN lama');
         $this->assertSame('active', $stored['ssl_status']);
         $this->assertTrue($stored['needs_ssl']);
+        $this->assertSame('active', $stored['custom_ssl_status'], 'rollback memulihkan status SSL domain utama');
+        $this->assertTrue($stored['custom_needs_ssl']);
+        $this->assertSame(
+            'active',
+            $stored['custom_domains'][0]['ssl_status'] ?? null,
+            'rollback memulihkan status SSL alias'
+        );
     }
 
     private function pullMigrationId(RecordingMigrationSide $side): string

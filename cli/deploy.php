@@ -103,6 +103,7 @@ use app\library\Domain\AppDomains;
 use app\library\Nginx\NginxReloader;
 use app\library\SSL\SslChallengeVhost;
 use app\library\SSL\SslIssuer;
+use app\library\SSL\SslStateGuard;
 use app\library\Storage\AppStore;
 use app\library\Support\ProcessRunner;
 
@@ -469,6 +470,34 @@ if (!is_dir($logDir)) {
 }
 $logFile = $logDir . '/' . $appId . '.log';
 file_put_contents($logFile, '[' . date('c') . "] start mode={$mode}\n", FILE_APPEND);
+
+// ---------------------------------------------------------------------------
+// Guard SSL **host-local** (dijalankan SEBELUM dispatch mode terikat app).
+//
+// Sertifikat Let's Encrypt tinggal di host yang menerbitkannya; metadata SSL
+// di apps.json ikut tersalin saat migrasi/restore/clone sedangkan
+// `/etc/letsencrypt` tidak. Vhost 443 yang dirender dari status `active` basi
+// membuat `nginx -t` di host ini gagal (`cannot load certificate …`), sehingga
+// reload SEBELUM penerbitan (`SslChallengeVhost::ensure()` pada `ssl_issue`)
+// dan SEMUA penulisan vhost/reload berikutnya ikut gagal — domain baru lalu
+// tampil sebagai "Welcome to Nginx". Guard menonaktifkan slot yang
+// sertifikatnya tidak ada (domain tidak diubah), lalu `$app` dimuat ulang agar
+// renderer/deployer memakai state yang sudah bersih.
+//
+// Best-effort: kegagalan guard tidak boleh menggagalkan mode apa pun.
+// ---------------------------------------------------------------------------
+try {
+    $sslWarnings = (new SslStateGuard())->pruneMissing($store, $appId);
+} catch (\Throwable $ignored) {
+    $sslWarnings = [];
+}
+foreach ($sslWarnings as $sslWarning) {
+    file_put_contents($logFile, '[' . date('c') . "] [ssl] {$sslWarning}" . PHP_EOL, FILE_APPEND);
+    $markJob(['status' => 'running', 'stage' => 'ssl', 'message' => $sslWarning]);
+}
+// Muat ulang dokumen app supaya mode berikutnya memakai status SSL terbaru
+// (guard sudah menonaktifkan slot tanpa sertifikat).
+$app = $store->find($appId) ?? $app;
 
 // ---------------------------------------------------------------------------
 // Adopsi app lama (Fase 3 relokasi) — **bukan deploy**.

@@ -15,7 +15,7 @@ declare(strict_types=1);
  *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
  *   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure] [--migration-id=<16hex>]
  *     (target `--to=local` ditolak — exit 2; dashboard bukan target deploy)
- *   php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect]
+ *   php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect] [--rewrite-vhosts]
  *     (normalisasi subdomain FQDN lama + vhost + redirect domain parkir)
  *   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
  *     (server agent diturunkan dari bukti host/daemon sama; `--server` = validasi silang)
@@ -48,6 +48,11 @@ declare(strict_types=1);
  * di-reset, vhost ditulis di server saat ini / dihapus di server sumber
  * (`kind=agent`), lalu domain lama didaftarkan sebagai **Domain Parkir**
  * redirect 301 ke domain baru (`--no-redirect` melewati langkah terakhir).
+ * `--rewrite-vhosts` menulis ulang vhost **semua app target** (atau hanya
+ * `--app` yang diberikan) walau tidak ada rebase — worker agent lalu
+ * menegakkan guard SSL host-local sehingga vhost 443 yang menunjuk sertifikat
+ * yang tidak ada di host itu dibersihkan dan reload Nginx pulih (gejala:
+ * domain baru tampil "Welcome to Nginx" setelah state dimigrasikan).
  * Idempoten; `--dry-run` hanya mencetak rencana. Opsi/argumen salah = exit 1,
  * `--app` tidak ada = exit 2, kegagalan nyata = exit 1.
  *
@@ -147,8 +152,9 @@ Usage:
   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure] [--migration-id=<16hex>]
       (target `--to=local` ditolak — exit 2)
-  php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect]
-      (record subdomain FQDN lama → label; tulis/hapus vhost + redirect 301)
+  php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect] [--rewrite-vhosts]
+      (record subdomain FQDN lama → label; tulis/hapus vhost + redirect 301;
+       --rewrite-vhosts juga menulis ulang vhost app tanpa rebase)
   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
       (server agent diturunkan dari bukti host/daemon sama; `--server` wajib cocok bila diisi)
   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
@@ -179,6 +185,7 @@ $all = in_array('--all', $options, true);
 $noData = in_array('--no-data', $options, true);
 $keepTargetOnFailure = in_array('--keep-target-on-failure', $options, true);
 $noRedirect = in_array('--no-redirect', $options, true);
+$rewriteVhosts = in_array('--rewrite-vhosts', $options, true);
 $dotenv = 'merge';
 $snapshot = null;
 $serverId = '';
@@ -199,7 +206,7 @@ foreach ($options as $option) {
     } elseif (str_starts_with($option, '--migration-id=')) {
         $migrationId = trim(substr($option, strlen('--migration-id=')));
     } elseif (str_starts_with($option, '--')) {
-        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure', '--all', '--no-redirect'], true)) {
+        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure', '--all', '--no-redirect', '--rewrite-vhosts'], true)) {
             $err('Opsi tidak dikenal: ' . $option);
             $err($usage);
             exit(1);
@@ -823,11 +830,12 @@ switch ($mode) {
         }
 
         $repairSummary = null;
-        $runGuarded(static function () use ($claimedAppId, $dryRun, $noRedirect, &$repairSummary): void {
+        $runGuarded(static function () use ($claimedAppId, $dryRun, $noRedirect, $rewriteVhosts, &$repairSummary): void {
             $repairSummary = (new DomainRepairService())->repair([
                 'app_id' => $claimedAppId,
                 'dry_run' => $dryRun,
                 'no_redirect' => $noRedirect,
+                'rewrite_vhosts' => $rewriteVhosts,
             ]);
         });
 
@@ -836,12 +844,29 @@ switch ($mode) {
         $plans = is_array($summary['plans'] ?? null) ? $summary['plans'] : [];
 
         $out('normalisasi: ' . ($claimedAppId !== '' ? 'app ' . $claimedAppId : 'semua app')
+            . ($rewriteVhosts ? ' + tulis ulang vhost' : '')
             . ($dryRun ? ' (dry-run)' : ''));
         if ($plans === []) {
             $out('hasil      : (tidak ada record subdomain FQDN lama yang perlu dinormalisasi)');
         }
         foreach ($plans as $row) {
             if (!is_array($row)) {
+                continue;
+            }
+            if (!empty($row['rewrite_only'])) {
+                $out(sprintf(
+                    '%-10s : %s — tulis ulang vhost (server %s)',
+                    !empty($row['applied']) ? 'ok' : 'rencana',
+                    (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app_id'] ?? ''),
+                    (string) ($row['server_id'] ?? '') !== ''
+                        ? (string) $row['server_id']
+                        : 'saat ini'
+                ));
+                foreach ((array) ($row['actions'] ?? []) as $action) {
+                    if (is_string($action) && $action !== '') {
+                        $out('           - ' . $action);
+                    }
+                }
                 continue;
             }
             $out(sprintf(

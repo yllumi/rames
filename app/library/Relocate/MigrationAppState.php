@@ -44,6 +44,10 @@ final class MigrationAppState
         'custom_ssl_message',
         'custom_ssl_error',
         'custom_ssl_expires_at',
+        // Flag "minta SSL" untuk domain utama & entri alias (status SSL-nya ikut
+        // direset saat switch server: sertifikat tidak ikut pindah).
+        'custom_needs_ssl',
+        'custom_domains',
         // Record subdomain lama (FQDN turunan server sumber) dinormalkan menjadi
         // label saat switch; rollback wajib mengembalikan nilai aslinya + slot
         // SSL subdomain yang ikut di-reset.
@@ -69,6 +73,15 @@ final class MigrationAppState
      * lama terikat FQDN lama). `custom_domain`/`custom_domains[]` tidak diubah.
      * Deteksi dijalankan **sebelum** `server_id` ditulis.
      *
+     * **Seluruh slot SSL direset** (subdomain, domain utama, dan setiap entri
+     * `custom_domains[]`), bukan hanya saat rebase: sertifikat Let's Encrypt
+     * bersifat **host-local** (`/etc/letsencrypt` tidak ikut pindah server), jadi
+     * status `active` di server tujuan pasti basi — vhost 443-nya akan membuat
+     * `nginx -t` gagal (`cannot load certificate`) dan memblokir semua reload
+     * Nginx berikutnya. Domain (`subdomain`, `custom_domain`,
+     * `custom_domains[].domain`) **tetap**; user menerbitkan ulang SSL dari
+     * halaman Domain setelah deploy di server tujuan.
+     *
      * @param array<string,mixed> $app dokumen app pra-switch
      * @return array<string,mixed> dokumen app setelah switch
      */
@@ -92,12 +105,34 @@ final class MigrationAppState
 
             if ($rebase !== null) {
                 $row['subdomain'] = (string) $rebase['label'];
-                $row['ssl_status'] = 'disabled';
-                $row['ssl_stage'] = null;
-                $row['ssl_message'] = null;
-                $row['ssl_error'] = null;
-                $row['ssl_expires_at'] = null;
-                $row['needs_ssl'] = false;
+            }
+
+            // Sertifikat tidak ikut pindah server ⇒ semua slot SSL direset.
+            $row['ssl_status'] = 'disabled';
+            $row['ssl_stage'] = null;
+            $row['ssl_message'] = null;
+            $row['ssl_error'] = null;
+            $row['ssl_expires_at'] = null;
+            $row['needs_ssl'] = false;
+            $row['custom_ssl_status'] = 'disabled';
+            $row['custom_ssl_stage'] = null;
+            $row['custom_ssl_message'] = null;
+            $row['custom_ssl_error'] = null;
+            $row['custom_ssl_expires_at'] = null;
+            $row['custom_needs_ssl'] = false;
+
+            // Domain tambahan: status SSL per entri, domainnya tidak disentuh.
+            if (is_array($row['custom_domains'] ?? null)) {
+                foreach ($row['custom_domains'] as $index => $entry) {
+                    if (!is_array($entry)) {
+                        continue;
+                    }
+                    $row['custom_domains'][$index]['ssl_status'] = 'disabled';
+                    $row['custom_domains'][$index]['ssl_stage'] = null;
+                    $row['custom_domains'][$index]['ssl_message'] = null;
+                    $row['custom_domains'][$index]['ssl_error'] = null;
+                    $row['custom_domains'][$index]['ssl_expires_at'] = null;
+                }
             }
         });
     }

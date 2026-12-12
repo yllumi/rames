@@ -218,7 +218,7 @@ flowchart TD
 
 App yang pindah server meninggalkan dua jejak yang harus dibereskan **tanpa** mengubah penempatan: (a) `subdomain` di record bisa masih berupa FQDN turunan domain server **sumber**, sehingga domain efektif tidak ikut berpindah; (b) FQDN lama berhenti dilayani, padahal pengunjung/klien lama masih memakainya.
 
-- **Penempatan tidak berubah.** Rebase/handover hanya menyentuh `subdomain`, slot SSL subdomain, vhost server sumber, dan entri Domain Parkir. `server_id`, ability, dan kebijakan `PlacementPolicy` (§5.50) tidak berubah; tidak ada app yang dideploy/dihentikan oleh langkah ini.
+- **Penempatan tidak berubah.** Rebase/handover hanya menyentuh `subdomain`, status slot SSL (semua slot direset saat switch karena sertifikat host-local), vhost server sumber, dan entri Domain Parkir. `server_id`, ability, dan kebijakan `PlacementPolicy` (§5.50) tidak berubah; tidak ada app yang dideploy/dihentikan oleh langkah ini.
 - **Redirect = objek routing di server sumber.** Entri Domain Parkir `mode=redirect` 301 dibuat dengan `server_id` = server **sumber** (`OldDomainRedirector` → `ParkedDomainManager`, §5.52), bukan server tujuan. Karena itu server sumber harus tetap menjadi target DNS domain lama (GOTCHA 09 no. 106).
 - **Sumber `local` tidak didukung.** Host dashboard tidak disentuh: vhost tidak dihapus dan redirect tidak dibuat; hasilnya warning untuk operator (buat redirect manual bila perlu).
 - **Migrasi baru otomatis.** `MigrationAppState::switchServer()` menormalkan label + reset SSL, lalu pasca-sukses `MigrationDomainHandover` menghapus vhost sumber + membuat redirect; kegagalan = `warnings[]`, bukan kegagalan migrasi (§5.48a).

@@ -483,7 +483,7 @@ flowchart TD
 
 **Remap backup (warning non-fatal).** Setelah state ditarik, `MigrationBackupRemap::remapBackupsAfterMigration()` memindahkan **seleksi** + **riwayat** backup volume yang benar-benar dipindahkan (`BackupSelection::remapBetweenServers()` / `BackupRegistry::remapBetweenServers()`) dari scope server sumber ke server tujuan supaya tab Backup app menunjuk server baru. Kegagalan remap **tidak** menggagalkan migrasi (data sudah berpindah) — dicatat di `warnings[]`; `include_data=false` tidak remap dan memberi warning. Remap hanya **metadata**: snapshot lama tetap berada di repo restic server sumber (lihat GOTCHA [`09-gotcha-multiserver.md`](./09-gotcha-multiserver.md) #101).
 
-**Domain lama (rebase + handover).** Sebelum switch, `MigrationAppState::switchServer()` menormalkan `subdomain` FQDN turunan server sumber menjadi label + mereset slot SSL subdomain; preflight bentrok memakai domain **baru**. Setelah migrasi `done` (dan setelah remap), `MigrationDomainHandover` menghapus vhost app lama di server sumber lalu membuat entri Domain Parkir redirect 301 domain lama → domain baru — best-effort, kegagalan hanya `warnings[]`. Rincian lengkap: §5.48a.
+**Domain lama (rebase + handover).** Sebelum switch, `MigrationAppState::switchServer()` menormalkan `subdomain` FQDN turunan server sumber menjadi label + mereset **seluruh slot SSL** (sertifikat host-local tidak ikut pindah); preflight bentrok memakai domain **baru**. Setelah migrasi `done` (dan setelah remap), `MigrationDomainHandover` menghapus vhost app lama di server sumber lalu membuat entri Domain Parkir redirect 301 domain lama → domain baru — best-effort, kegagalan hanya `warnings[]`. Rincian lengkap: §5.48a.
 
 **Batasan.** Finalize/penghapusan sumber otomatis **belum ada** (teardown sumber manual setelah verifikasi). **UI migrasi antar-agent sudah ada** (kartu Server & Migrasi, §5.48) — **UI `agentify` tetap CLI-only** (§5.51). App `origin=folder`/`origin=imported` ditolak, app legacy `local` diarahkan ke `agentify`, dan **tidak ada retry otomatis**. Migrasi tidak menyalin container/Nginx/sertifikat; repo restic server tujuan harus dapat membaca snapshot lama bila restore dari target diinginkan (bila tidak, jalankan Backup baru). Source agent memeriksa bind luar saat job `migration_push` berjalan (dry-run hanya warning); opsi `allow_outside_binds` tidak didukung.
 
@@ -493,7 +493,9 @@ flowchart TD
 
 > Spesifikasi produk: SPECS §8m.19; aturan subdomain & deteksi: §5.6d; alur migrasi: §5.48. Ringkas: setelah app pindah server, domain lamanya **tidak boleh** tetap dipakai sebagai `subdomain` app (FQDN turunan server sumber) dan trafik lama harus diarahkan ke domain baru.
 
-**1. Rebase saat switch.** `MigrationAppState::switchServer($app, $to, $migrationId, $resolver)` menjalankan `Deploy\SubdomainRebase::detect()` pada probe `$app` ber-`server_id` target **sebelum** menulis record. Bila terdeteksi: `subdomain` ← label, slot SSL subdomain direset (`ssl_status=disabled`, `ssl_*` null, `needs_ssl=false`). `custom_domain`/`custom_domains[]` tidak diubah. Snapshot rollback (`STATE_FIELDS`) memuat `subdomain` + `needs_ssl` + slot `ssl_*`/`custom_ssl_*`, jadi rollback memulihkan FQDN & status SSL lama (rollback **tidak** membuat redirect, vhost sumber yang sempat dihapus hanya dihapus **setelah** sukses).
+**1. Rebase saat switch + reset semua slot SSL.** `MigrationAppState::switchServer($app, $to, $migrationId, $resolver)` menjalankan `Deploy\SubdomainRebase::detect()` pada probe `$app` ber-`server_id` target **sebelum** menulis record. Bila terdeteksi: `subdomain` ← label. Terlepas dari rebase, **seluruh slot SSL direset** — subdomain (`ssl`), domain utama (`custom_ssl`), dan setiap entri `custom_domains[]`: `*_status=disabled`, field `*_stage`/`*_message`/`*_error`/`*_expires_at` null, `needs_ssl`/`custom_needs_ssl=false` — karena sertifikat **host-local** tidak ikut pindah server. Nama domain (`custom_domain`, `custom_domains[].domain`, `subdomain` hasil rebase) **tidak** diubah. Snapshot rollback (`STATE_FIELDS`) kini memuat `subdomain`, `needs_ssl`, `custom_needs_ssl`, `custom_domains`, dan seluruh slot `ssl_*`/`custom_ssl_*`, jadi rollback memulihkan FQDN **dan** status SSL lama (rollback **tidak** membuat redirect; vhost sumber hanya dihapus **setelah** sukses).
+
+**1a. Guard di worker target.** Deploy/pull target berjalan di worker agent yang memasang `SSL\SslStateGuard` (§5.6e) sebelum menulis vhost: slot `active` tanpa sertifikat di host itu dinonaktifkan + warning, sehingga `nginx -t`/reload tidak lagi gagal global. Status SSL di control plane untuk domain utama/alias bisa tertinggal `active` sampai diterbitkan ulang, tetapi vhost aman karena guard menegakkan per job.
 
 **2. Preflight memakai domain baru.** `MigrationPreflight::assertTargetAvailable()` menyusun probe dengan `server_id=target` dan menerapkan label hasil rebase sebelum memanggil `app_subdomain_of()`; keunikan di target diperiksa atas domain baru (plus `custom_domain` & alias). Memakai FQDN sumber akan lolos padahal target bentrok.
 
@@ -513,24 +515,27 @@ flowchart TD
 **4. Perbaikan record lama — CLI `normalize-domains`.** `DomainRepairService` menangani app yang sudah telanjur migrasi (record masih FQDN) atau yang vhost/redirect-nya belum tertata:
 
 ```bash
-php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect]
+php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect] [--rewrite-vhosts]
 ```
 
-| Tahap (per app terdeteksi) | Perilaku |
+| Tahap (per app) | Perilaku |
 |---|---|
 | Normalisasi record | `AppStore::update()`: `subdomain` = label + reset slot SSL subdomain (sentuhan sama dengan `NginxConfigGuard::applySubdomain()`); `custom_domain`/`custom_domains[]` tidak disentuh |
 | Tulis vhost server sekarang | `DeployerFactory::createForApp($updated)->writeNginxConfig()` — best-effort; gagal ⇒ warning "jalankan Deploy Ulang/Rebuild" |
 | Hapus vhost server sumber | Deployer dengan dokumen `server_id=sumber`, `subdomain=FQDN lama`; sumber `local`/tak dikenal ⇒ dilewati + warning |
 | Redirect parkir | `OldDomainRedirector` (`actor='repair:normalize-domains'`, skema sama seperti handover); `--no-redirect` melewati; entri yang sudah ada (`ParkedDomainStore::byDomain()`) dilaporkan `sudah terparkir` tanpa menulis ulang |
+| Tulis ulang vhost (`--rewrite-vhosts`) | Untuk app yang **tidak** terdeteksi rebase (atau domain efektif tidak berubah): `DeployerFactory::createForApp($app)->writeNginxConfig($app)` tanpa perubahan state. Pada agent memicu `SslStateGuard` sehingga blok 443 basi dibersihkan dan reload Nginx pulih; best-effort (gagal ⇒ warning "jalankan Deploy Ulang"); `--dry-run` hanya merencanakan |
 
-- **Idempoten**: setelah sukses `subdomain` berupa label ⇒ `detect()` = `null` ⇒ run berikutnya tidak melakukan apa pun. `--dry-run` hanya mengumpulkan `plans[].actions` (tanpa tulis vhost/record/redirect); yang dibaca hanya registry server + dokumen app (store parkir tidak disentuh).
-- **Dilewati**: FQDN yang bukan turunan server mana pun (dihormati apa adanya); domain efektif tidak berubah (`new === old`, mis. server lain berdomain dasar sama).
+- `--rewrite-vhosts` berlaku untuk semua app target, atau hanya `--app` yang diberikan; app yang terdeteksi rebase tetap memakai jalur normalisasi (vhost sudah ditulis di sana). Baris ringkasan memakai `rewrite_only=true` dengan `old == new ==` domain efektif saat ini.
+
+- **Idempoten**: setelah sukses `subdomain` berupa label ⇒ `detect()` = `null` ⇒ run berikutnya tidak mengubah record. `--dry-run` hanya mengumpulkan `plans[].actions` (tanpa tulis vhost/record/redirect); yang dibaca hanya registry server + dokumen app (store parkir tidak disentuh).
+- **Dilewati**: FQDN yang bukan turunan server mana pun (dihormati apa adanya); domain efektif tidak berubah (`new === old`, mis. server lain berdomain dasar sama). Keduanya **tetap** ditulis ulang vhost-nya bila `--rewrite-vhosts` aktif (tujuan flag itu membersihkan config basi, bukan memindahkan domain).
 - **Exit code**: **0** = selesai (termasuk "tidak ada record"); **1** = opsi/argumen tidak dikenal atau kegagalan nyata (`ok=false`); **2** = `--app` menunjuk record yang tidak ada (kesalahan konfigurasi, bukan kegagalan perbaikan).
 - Ringkasan JSON/teks memuat `plans[]` (`app_id`, `name`, `label`, `old`, `new`, `source_server_id`, `actions[]`, `redirect`, `applied`) dan `warnings[]`; tanpa secret.
 
 > **GOTCHA — redirect 301 hidup di server sumber; DNS domain lama wajib tetap ke sana.** Bila DNS domain lama sudah diarahkan ke server baru, entri parkir tidak pernah menerima trafik dan redirect tampak "tidak bekerja". Pertahankan DNS lama selama transisi; jangan menghapus vhost/entri parkir sumber sebelum redirect terverifikasi (GOTCHA [`09-gotcha-multiserver.md`](./09-gotcha-multiserver.md) no. 106/107). `custom_domain` sengaja tidak dinormalkan — domain itu milik user, bukan turunan domain server.
 
-**Pengujian**: `tests/SubdomainRebaseTest.php`, `tests/DomainRepairServiceTest.php` (alur lengkap, dry-run, idempoten, `--no-redirect`, warning vhost, domain dasar sama, app tak dikenal), `tests/OldDomainRedirectorTest.php` (https/http, SSL warning, sudah terparkir), `tests/MigrationServiceTest.php` (`testSuccessfulMigrationRebasesSubdomainFqdnToLabel`, `testRedirectorReceivesOldAndNewEffectiveDomainsAfterRemovingSourceVhost`, `testFailedMigrationRollsBackSubdomainAndSkipsRedirect`).
+**Pengujian**: `tests/SubdomainRebaseTest.php`, `tests/DomainRepairServiceTest.php` (alur lengkap, dry-run, idempoten, `--no-redirect`, `--rewrite-vhosts` untuk app tanpa rebase/semua app/dry-run/gagal ⇒ warning, domain dasar sama, app tak dikenal), `tests/OldDomainRedirectorTest.php` (https/http, SSL warning, sudah terparkir), `tests/MigrationServiceTest.php` (`testSuccessfulMigrationRebasesSubdomainFqdnToLabel`, `testRedirectorReceivesOldAndNewEffectiveDomainsAfterRemovingSourceVhost`, `testFailedMigrationRollsBackSubdomainAndSkipsRedirect`, reset semua slot SSL + rollback).
 
 ## 5.49 Konsolidasi Agent → Local (DINONAKTIFKAN — referensi historis)
 
