@@ -30,11 +30,29 @@ final class AgentSettingsOps extends AgentService
 
         $allow = (bool) $settings['update_allow_root'];
 
-        $data = $this->short('mengirim pengaturan agent', fn (): array => $this->ctx->client->post(
-            '/system/agent-settings',
-            ['update_allow_root' => $allow]
-        ));
-        $data = $this->ok($data, 'mengirim pengaturan agent');
+        try {
+            $data = $this->short('mengirim pengaturan agent', fn (): array => $this->ctx->client->post(
+                '/system/agent-settings',
+                ['update_allow_root' => $allow]
+            ));
+            $data = $this->ok($data, 'mengirim pengaturan agent');
+        } catch (AgentError $e) {
+            if ($e->reason === AgentError::NOT_FOUND) {
+                // Agen versi lama belum punya endpoint ini. Jangan tampilkan
+                // "404 Not Found" mentah: beri jalan keluar yang bisa langsung
+                // dijalankan operator (tanpa recreate lewat dashboard).
+                throw AgentError::unsupported(
+                    $this->label() . ': agen versi lama belum mendukung pengaturan lewat dashboard '
+                    . '(endpoint `/system/agent-settings` tidak ada). Perbarui agen dari server itu '
+                    . '(`git pull` + `docker compose -f docker-compose.agent.yml -p rames-agent up -d`) — atau, '
+                    . 'bila update agen masih tertahan kepemilikan repo, set `UPDATE_ALLOW_ROOT=true` di '
+                    . '`secrets/agent.env` lalu jalankan `./agent/install.sh` (recreate), atau perbaiki '
+                    . 'kepemilikan repo (`sudo chown -R <uid>:<gid> /opt/rames-agent`).'
+                );
+            }
+
+            throw $e;
+        }
 
         $applied = $data['settings']['update_allow_root'] ?? null;
 

@@ -26,11 +26,15 @@ final class AgentResticOps extends AgentService
      */
     public function pushConfig(array $config): array
     {
-        $data = $this->short('mengirim konfigurasi restic', fn (): array => $this->ctx->client->post(
-            '/system/restic-config',
-            $config
-        ));
-        $data = $this->ok($data, 'mengirim konfigurasi restic');
+        try {
+            $data = $this->short('mengirim konfigurasi restic', fn (): array => $this->ctx->client->post(
+                '/system/restic-config',
+                $config
+            ));
+            $data = $this->ok($data, 'mengirim konfigurasi restic');
+        } catch (AgentError $e) {
+            throw $this->translateNotFound($e, '/system/restic-config');
+        }
 
         $public = $data['config'] ?? null;
 
@@ -51,11 +55,15 @@ final class AgentResticOps extends AgentService
             throw AgentError::invalidConfig('Aksi repo restic tidak dikenal: gunakan `status` atau `init`.');
         }
 
-        $data = $this->short('memeriksa repo restic', fn (): array => $this->ctx->client->post(
-            '/system/restic-repo',
-            ['action' => $action]
-        ));
-        $data = $this->ok($data, 'memeriksa repo restic');
+        try {
+            $data = $this->short('memeriksa repo restic', fn (): array => $this->ctx->client->post(
+                '/system/restic-repo',
+                ['action' => $action]
+            ));
+            $data = $this->ok($data, 'memeriksa repo restic');
+        } catch (AgentError $e) {
+            throw $this->translateNotFound($e, '/system/restic-repo');
+        }
 
         $out = [
             'action' => (string) ($data['action'] ?? $action),
@@ -66,5 +74,22 @@ final class AgentResticOps extends AgentService
         }
 
         return $out;
+    }
+
+    /**
+     * 404 dari agen **versi lama** (endpoint belum ada) ⇒ pesan actionable,
+     * bukan "404 Not Found" yang membingungkan operator.
+     */
+    private function translateNotFound(AgentError $e, string $endpoint): AgentError
+    {
+        if ($e->reason !== AgentError::NOT_FOUND) {
+            return $e;
+        }
+
+        return AgentError::unsupported(
+            $this->label() . ': agen versi lama belum mendukung `' . $endpoint . '`. Perbarui agen di server '
+            . 'itu (`git pull` + `docker compose -f docker-compose.agent.yml -p rames-agent up -d`), lalu jalankan '
+            . 'Test connection sebelum mengulangi.'
+        );
     }
 }
