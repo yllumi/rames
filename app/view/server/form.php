@@ -109,6 +109,12 @@ $resticUpdatedAt = trim((string) ($restic['updated_at'] ?? ''));
 $resticSyncedAt = trim((string) ($restic['synced_at'] ?? ''));
 $resticSyncError = trim((string) ($restic['sync_error'] ?? ''));
 
+// Pengaturan runtime agent (self-update sebagai root). Bukan rahasia.
+$agentSettings = is_array($server['agent_settings'] ?? null) ? $server['agent_settings'] : [];
+$allowUpdateRoot = (bool) ($agentSettings['update_allow_root'] ?? false);
+$settingsSyncedAt = trim((string) ($agentSettings['synced_at'] ?? ''));
+$settingsSyncError = trim((string) ($agentSettings['sync_error'] ?? ''));
+
 $breadcrumbs = [
     ['label' => 'Apps', 'href' => '/apps'],
     ['label' => 'Servers', 'href' => '/servers'],
@@ -327,6 +333,33 @@ $breadcrumbs = [
       <?php endif; ?>
 
       <?php if (!$isLocal): ?>
+      <div class="border rounded p-3 mb-4" id="server-agent-settings-panel">
+        <div class="fw-semibold mb-1">Update agen (self-update)</div>
+        <div class="form-check">
+          <input type="hidden" name="agent_update_allow_root" value="0">
+          <input class="form-check-input" type="checkbox" value="1" id="server-update-allow-root"
+                 name="agent_update_allow_root" <?= $allowUpdateRoot ? 'checked' : '' ?>>
+          <label class="form-check-label" for="server-update-allow-root">
+            Izinkan self-update berjalan sebagai <span class="mono">root</span> (instalasi seluruhnya root)
+          </label>
+          <div class="form-text">
+            Diperlukan bila repo agent dimiliki <span class="mono">root:root</span> — helper update berjalan
+            sebagai pemilik direktori repo. Syaratnya tetap: direktori repo <strong>dan</strong>
+            <span class="mono">.git</span> sama-sama milik root; kepemilikan campuran tetap ditolak.
+            Disimpan ke agent saat server disimpan (tanpa recreate container). Default mati.
+          </div>
+        </div>
+        <?php if ($settingsSyncedAt !== '' || $settingsSyncError !== ''): ?>
+        <div class="small mt-2 <?= $settingsSyncError !== '' ? 'text-danger' : 'text-muted' ?>">
+          <?php if ($settingsSyncError !== ''): ?>
+            Penerapan terakhir gagal: <?= e($settingsSyncError) ?>
+          <?php else: ?>
+            Diterapkan ke agent: <?= e($settingsSyncedAt) ?>
+          <?php endif; ?>
+        </div>
+        <?php endif; ?>
+      </div>
+
       <div class="border rounded p-3 mb-4" id="server-restic-panel"
            data-server-id="<?= e((string) ($server['id'] ?? '')) ?>"
            data-is-edit="<?= $isEdit ? '1' : '0' ?>">

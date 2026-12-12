@@ -906,6 +906,64 @@ class ServerControllerTest extends TestCase
     }
 
     // ------------------------------------------------------------------
+    // (x) Pengaturan update agen (self-update sebagai root)
+    // ------------------------------------------------------------------
+
+    public function testStoreAndUpdatePersistAndPushUpdateAllowRoot(): void
+    {
+        $controller = $this->admin();
+        $controller->store($this->post('/servers', $this->payload([
+            'agent_update_allow_root' => '1',
+        ])));
+
+        $server = $this->store()->findByName('vps-jakarta-2');
+        self::assertNotNull($server);
+        self::assertTrue($server['agent_settings']['update_allow_root'] ?? null);
+        self::assertSame([], $controller->agentSettingsCalls, 'create tidak mendorong ke agent');
+
+        // Form edit memuat nilai (bukan rahasia).
+        $controller->editForm($this->get('/servers/' . $server['id']), (string) $server['id']);
+        $form = $controller->rendered['vars']['server'] ?? [];
+        self::assertTrue($form['agent_settings']['update_allow_root'] ?? false);
+
+        // Simpan ulang dengan checkbox tidak dicentang (hidden 0) ⇒ false + didorong.
+        $controller->update($this->post('/servers/' . $server['id'], $this->payload([
+            'agent_update_allow_root' => '0',
+        ])), (string) $server['id']);
+
+        $updated = $this->store()->find((string) $server['id']);
+        self::assertFalse($updated['agent_settings']['update_allow_root'] ?? true);
+        self::assertCount(1, $controller->agentSettingsCalls);
+        self::assertFalse($controller->agentSettingsCalls[0]['allow']);
+        self::assertNotEmpty($updated['agent_settings']['synced_at'] ?? '');
+    }
+
+    public function testUpdateAllowRootPushFailureWarnsButStillSaves(): void
+    {
+        $controller = $this->admin();
+        $controller->store($this->post('/servers', $this->payload()));
+        $server = $this->store()->findByName('vps-jakarta-2');
+        self::assertNotNull($server);
+
+        $controller->agentSettingsResult = ['ok' => false, 'error' => 'agent tidak terjangkau'];
+        $controller->update($this->post('/servers/' . $server['id'], $this->payload([
+            'agent_update_allow_root' => '1',
+        ])), (string) $server['id']);
+
+        $updated = $this->store()->find((string) $server['id']);
+        self::assertTrue($updated['agent_settings']['update_allow_root'] ?? false, 'nilai tetap tersimpan');
+        self::assertSame('agent tidak terjangkau', $updated['agent_settings']['sync_error'] ?? null);
+        $messages = array_map(
+            static fn (array $flash): string => (string) ($flash['message'] ?? ''),
+            $controller->flashes
+        );
+        self::assertNotEmpty(array_filter(
+            $messages,
+            static fn (string $message): bool => str_contains($message, 'belum diterapkan')
+        ), 'flash update wajib memuat peringatan: ' . implode(' | ', $messages));
+    }
+
+    // ------------------------------------------------------------------
     // (ix) Restic & S3 (repo migrasi)
     // ------------------------------------------------------------------
 
@@ -1270,6 +1328,22 @@ class FakeServerController extends ServerController
 
     /** @var array<int,array{server:string,config:array<string,mixed>,action:string}> */
     public array $resticSyncCalls = [];
+
+    /** @var array<int,array{server:string,allow:bool}> */
+    public array $agentSettingsCalls = [];
+
+    /** @var array{ok:bool,error:string} */
+    public array $agentSettingsResult = ['ok' => true, 'error' => ''];
+
+    protected function agentSettingsSync(array $server, bool $allow): array
+    {
+        $this->agentSettingsCalls[] = [
+            'server' => (string) ($server['id'] ?? ''),
+            'allow' => $allow,
+        ];
+
+        return $this->agentSettingsResult;
+    }
 
     /** @var array{ok:bool,error:string,action:string,repository:string,snapshots:?int} */
     public array $resticSyncResult = [

@@ -285,6 +285,34 @@ class SelfUpdatePreflightTest extends TestCase
     }
 
     /**
+     * `secrets/agent-settings.env` (dikelola dashboard) **menang atas env**:
+     * opt-in root aktif tanpa restart/recreate container.
+     */
+    public function testSettingsFileOverridesEnvForAllowRoot(): void
+    {
+        $root = $this->fixtureRepo();
+        $this->useUpdateConfig(['update_allow_root' => false]);
+
+        $settingsBase = $this->tmp . '/agent-settings';
+        mkdir($settingsBase . '/secrets', 0777, true);
+        file_put_contents($settingsBase . '/secrets/agent-settings.env', "UPDATE_ALLOW_ROOT=true\n");
+        putenv('RAMES_AGENT_SETTINGS_BASE_DIR=' . $settingsBase);
+
+        try {
+            $pf = $this->service($root, static fn (string $path): array => [0, 0])->preflight();
+            $this->assertTrue(
+                $pf['ok'],
+                'berkas pengaturan harus meloloskan repo root: ' . implode(' | ', $pf['errors'])
+            );
+            foreach ($pf['errors'] as $error) {
+                $this->assertStringNotContainsString('dimiliki root', $error, $error);
+            }
+        } finally {
+            putenv('RAMES_AGENT_SETTINGS_BASE_DIR');
+        }
+    }
+
+    /**
      * Opt-in + kepemilikan konsisten (repo dan `.git` sama-sama root): preflight
      * lolos dan `start()` tidak melempar galat kepemilikan — helper berjalan
      * `--user 0:0` dan run tercatat.

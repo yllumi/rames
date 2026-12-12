@@ -6,6 +6,7 @@ namespace app\controller;
 use app\library\Agent\AgentClient;
 use app\library\Agent\AgentError;
 use app\library\Agent\TlsPinMaterializer;
+use app\library\Agent\AgentSettingsConfig;
 use app\library\Auth\AppAccessDenied;
 use app\library\Auth\ServerAccess;
 use app\library\Deploy\AgentDeployer;
@@ -189,6 +190,13 @@ class ServerController
                 $server['restic'] = $restic;
             }
 
+            if (is_array($input['agent_settings'] ?? null)) {
+                $server['agent_settings'] = AgentSettingsConfig::merge(
+                    (bool) ($input['agent_settings']['update_allow_root'] ?? false),
+                    null
+                );
+            }
+
             $created = $this->servers()->create($server);
         } catch (RuntimeException $e) {
             return $this->invalidForm($request, $input, false, $e->getMessage());
@@ -259,6 +267,14 @@ class ServerController
 
             $ratesSubmitted = array_key_exists('rates', $input);
 
+            $settingsSubmitted = array_key_exists('agent_settings', $input);
+            $agentSettings = $settingsSubmitted
+                ? AgentSettingsConfig::merge(
+                    (bool) ($input['agent_settings']['update_allow_root'] ?? false),
+                    is_array($server['agent_settings'] ?? null) ? $server['agent_settings'] : null
+                )
+                : (is_array($server['agent_settings'] ?? null) ? $server['agent_settings'] : null);
+
             $resticSubmitted = array_key_exists('restic', $input);
             $restic = $resticSubmitted
                 ? ServerResticConfig::merge(
@@ -267,7 +283,7 @@ class ServerController
                 )
                 : (is_array($server['restic'] ?? null) ? $server['restic'] : null);
 
-            $this->servers()->update($id, static function (array &$row) use ($doc, $identityChanged, $ratesSubmitted, $resticSubmitted, $restic): void {
+            $this->servers()->update($id, static function (array &$row) use ($doc, $identityChanged, $ratesSubmitted, $resticSubmitted, $restic, $settingsSubmitted, $agentSettings): void {
                 // Hanya field yang dikelola form ini yang disentuh; `id`, `kind`,
                 // `created_at`, `status`, `agent_version`, `capabilities`, dan
                 // `last_seen_at` dipertahankan apa adanya (kecuali reset di bawah).
@@ -304,6 +320,10 @@ class ServerController
                     }
                 }
 
+                if ($settingsSubmitted && $agentSettings !== null) {
+                    $row['agent_settings'] = $agentSettings;
+                }
+
                 if ($identityChanged) {
                     $row['status'] = 'unknown';
                     unset(
@@ -319,6 +339,17 @@ class ServerController
         }
 
         $warning = '';
+        if ($settingsSubmitted && $agentSettings !== null && !ServerResolver::isLocal($server)) {
+            $sync = $this->agentSettingsSync(
+                $this->servers()->find($id) ?? $server,
+                (bool) ($agentSettings['update_allow_root'] ?? false)
+            );
+            $this->recordAgentSettingsSync($id, $sync);
+            if (!$sync['ok']) {
+                $warning .= ' Pengaturan update agen tersimpan tetapi belum diterapkan: ' . $sync['error'];
+            }
+        }
+
         if ($resticSubmitted && $restic !== null && !ServerResolver::isLocal($server)) {
             // Terapkan langsung ke agent supaya nilai yang disimpan == nilai
             // yang dipakai restic. Kegagalan tidak menggagalkan simpan.
@@ -415,6 +446,42 @@ class ServerController
     protected function resticSync(array $server, array $config, string $action = 'status'): array
     {
         return ServerResticConfig::sync($server, $config, $action);
+    }
+
+    /**
+     * Dorong pengaturan runtime agent (seam uji — harness mengganti nilai balik
+     * tanpa jaringan nyata).
+     *
+     * @param array<string,mixed> $server
+     * @return array{ok:bool,error:string}
+     */
+    protected function agentSettingsSync(array $server, bool $allow): array
+    {
+        return AgentSettingsConfig::sync($server, $allow);
+    }
+
+    /**
+     * Catat hasil sinkronisasi pengaturan agent (best-effort).
+     *
+     * @param array{ok:bool,error:string} $result
+     */
+    private function recordAgentSettingsSync(string $id, array $result): void
+    {
+        try {
+            $this->servers()->update($id, static function (array &$row) use ($result): void {
+                if (!is_array($row['agent_settings'] ?? null)) {
+                    return;
+                }
+                if ($result['ok']) {
+                    $row['agent_settings']['synced_at'] = date('c');
+                    $row['agent_settings']['sync_error'] = '';
+                } else {
+                    $row['agent_settings']['sync_error'] = $result['error'];
+                }
+            });
+        } catch (Throwable) {
+            // baris hilang / store sibuk — hanya jejak diagnostik
+        }
     }
 
     /**
@@ -1086,6 +1153,12 @@ class ServerController
             $input['rates'] = $rates;
         }
 
+        if (AgentSettingsConfig::submitted((array) $request->post())) {
+            $input['agent_settings'] = [
+                'update_allow_root' => AgentSettingsConfig::fromForm((array) $request->post()),
+            ];
+        }
+
         if (ServerResticConfig::submitted((array) $request->post())) {
             $input['restic'] = ServerResticConfig::fromForm((array) $request->post());
         }
@@ -1127,6 +1200,9 @@ class ServerController
         // Konfigurasi restic: diganti ringkasan publik (tanpa secret).
         $server['restic'] = ServerResticConfig::publicView(
             is_array($server['restic'] ?? null) ? $server['restic'] : null
+        );
+        $server['agent_settings'] = AgentSettingsConfig::publicView(
+            is_array($server['agent_settings'] ?? null) ? $server['agent_settings'] : null
         );
         // Ringkasan kompatibilitas versi (F4 lanjutan) untuk halaman Servers:
         // `ok`/`errors`/`warnings` + versi yang terlibat. Murni turunan dokumen

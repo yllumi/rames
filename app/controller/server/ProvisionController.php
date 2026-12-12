@@ -230,6 +230,9 @@ class ProvisionController
         $pid = 0;
         try {
             $env = ['RAMES_PROVISION_JOB_ID' => $jobId];
+            if (!empty($input['update_allow_root'])) {
+                $env['RAMES_PROVISION_UPDATE_ALLOW_ROOT'] = '1';
+            }
             if ($resticFile !== '') {
                 $env['RAMES_PROVISION_RESTIC_FILE'] = $resticFile;
             }

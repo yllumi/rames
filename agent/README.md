@@ -393,6 +393,11 @@ SSL_WEBROOT=/srv/rames-agent/webroot
   dengan mengisi form lalu **Inisialisasi repo** (atau `restic init` manual).
   Passphrase **wajib sama** di dashboard + setiap agent dan disimpan di luar
   server; **jangan** menaruhnya di payload job/log.
+- **Self-update pada instalasi root (`UPDATE_ALLOW_ROOT`)** — dapat dikelola dari dashboard:
+  checkbox **Update agen** di `/servers/{id}` (dan form provisioning). Agent menulis
+  `secrets/agent-settings.env` (0600) yang **dibaca ulang setiap preflight**, jadi berlaku
+  **tanpa recreate** container. Syaratnya tetap: direktori repo **dan** `.git` sama-sama
+  milik `root`; kepemilikan campuran tetap ditolak (`sudo chown -R 0:0 <root>`). Default mati.
 - **Env `secrets/agent.env` tetap didukung sebagai fallback** (mis. instalasi
   yang tidak dikelola dashboard): tambahkan `RESTIC_MIGRATION_REPOSITORY` +
   `RESTIC_MIGRATION_PASSWORD_FILE` (path berkas 0600 di server itu) di

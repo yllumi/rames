@@ -347,6 +347,22 @@ $breadcrumbs = [
       </div>
 
       <div class="border rounded p-3 mt-4">
+        <div class="fw-semibold mb-1">Update agen (self-update)</div>
+        <div class="form-check">
+          <input type="hidden" name="update_allow_root" value="0">
+          <input class="form-check-input" type="checkbox" value="1" id="provision-update-allow-root"
+                 name="update_allow_root" <?= $field('update_allow_root') === '1' ? 'checked' : '' ?>>
+          <label class="form-check-label" for="provision-update-allow-root">
+            Izinkan self-update berjalan sebagai <span class="mono">root</span>
+          </label>
+          <div class="form-text">
+            Centang bila instalasi ini seluruhnya dijalankan sebagai root (repo + <span class="mono">.git</span>
+            milik <span class="mono">root:root</span>) — tanpa ini update agen dari dashboard ditolak.
+          </div>
+        </div>
+      </div>
+
+      <div class="border rounded p-3 mt-4">
         <div class="fw-semibold mb-1">Restic &amp; S3 — repo migrasi <span class="text-muted small fw-normal">(opsional)</span></div>
         <p class="text-muted small mb-3">
           Isi bila fitur <strong>pindahkan app antar-server</strong> akan dipakai. Nilai dikirim ke agent

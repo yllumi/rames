@@ -376,6 +376,7 @@ class AgentModeTest extends TestCase
                 'POST /networks/{id}/delete',
                 'POST /networks/{id}/disconnect',
                 'POST /nginx/check',
+                'POST /system/agent-settings',
                 'POST /system/docker-host/pool',
                 'POST /system/docker-host/prune',
                 'POST /system/restic-config',
@@ -581,7 +582,7 @@ class AgentModeTest extends TestCase
             $routes['pairs']['GET /healthz']->getCallback()
         );
         $this->assertCount(
-            50,
+            51,
             $routes['definitions'],
             'route agent F0 (diagnostik) + F1 (3 job + proyeksi app + preflight nama app + cancel job) + F2 (nginx)'
             . ' + F3a (log + 5 terminal)'
@@ -592,6 +593,7 @@ class AgentModeTest extends TestCase
             . ' + pemeliharaan host Docker (laporan, status, prune, pool = 4 route)'
             . ' + inventaris project compose server ini (1 route: fase 3 relokasi/claim)'
             . ' + konfigurasi restic repo migrasi (2 route: terapkan konfigurasi S3/restic + probe/init repo)'
+            . ' + pengaturan runtime agent (1 route: update_allow_root untuk self-update)'
         );
     }
 

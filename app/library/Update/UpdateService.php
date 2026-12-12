@@ -1077,6 +1077,14 @@ final class UpdateService implements UpdateRunner
      */
     private function allowRootEnabled(): bool
     {
+        // Pengaturan per agent yang dikelola dashboard MENANG atas env:
+        // `secrets/agent-settings.env` dibaca ulang tiap preflight, sedangkan
+        // env hanya terbaca saat container dibuat (butuh recreate).
+        $fromSettings = \app\library\Agent\AgentRuntimeSettings::updateAllowRoot();
+        if ($fromSettings !== null) {
+            return $fromSettings;
+        }
+
         return (bool) config('deploy.update_allow_root', false);
     }
 

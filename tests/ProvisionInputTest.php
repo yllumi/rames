@@ -71,10 +71,11 @@ class ProvisionInputTest extends TestCase
         $this->assertSame([
             'name', 'host', 'ssh_user', 'ssh_port', 'domain', 'email',
             'port_range_start', 'port_range_end', 'agent_port', 'bind', 'ip',
-            'restic', 'ssl_challenge', 'ssl_ca_server', 'control_plane_ips',
+            'restic', 'update_allow_root', 'ssl_challenge', 'ssl_ca_server', 'control_plane_ips',
             'manage_firewall', 'allow_identity_change', 'playbook',
         ], array_keys($input));
         $this->assertNull($input['restic'], 'bawaan: tanpa konfigurasi restic');
+        $this->assertFalse($input['update_allow_root'], 'bawaan: self-update sebagai root tidak diizinkan');
         $this->assertArrayNotHasKey('ssh_private_key', $input);
         $this->assertArrayNotHasKey('token', $input);
     }

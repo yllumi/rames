@@ -224,6 +224,10 @@ if ($ramesMode === 'agent') {
         // container. `action=status|init` memprobe/menginisialisasi repo.
         Route::post('/system/restic-config', [AgentResticController::class, 'store']);
         Route::post('/system/restic-repo', [AgentResticController::class, 'repo']);
+        // Pengaturan runtime agent yang dikelola dashboard (mis.
+        // `UPDATE_ALLOW_ROOT` untuk self-update pada instalasi root) — ditulis
+        // ke `secrets/agent-settings.env` dan dibaca ulang tiap preflight.
+        Route::post('/system/agent-settings', [AgentResticController::class, 'settings']);
 
         // F3d multi-server (plan §4.1/§5): **database/Adminer** & **network/volume**
         // app yang berjalan di server ini. Helper Adminer dijalankan di sini

@@ -33,6 +33,7 @@ use app\library\Provision\ProvisionInput;
 use app\library\Provision\ProvisionJobStore;
 use app\library\Provision\ProvisionLog;
 use app\library\Provision\ProvisionOnboarding;
+use app\library\Agent\AgentSettingsConfig;
 use app\library\Provision\ServerSshKeyStore;
 use app\library\Relocate\ServerResticConfig;
 use app\library\Storage\ServerStore;
@@ -288,6 +289,11 @@ try {
                     // yang sudah sukses (server tetap terdaftar & terverifikasi).
                 }
 
+                // Opt-in self-update sebagai root (form provisioning).
+                if (trim((string) getenv('RAMES_PROVISION_UPDATE_ALLOW_ROOT')) === '1') {
+                    provisionPushUpdateAllowRoot($stage, $log, $jobId, $registeredId);
+                }
+
                 // Konfigurasi restic/S3 yang diisi di form provisioning:
                 // didorong ke agent yang baru terdaftar (tanpa menyimpannya di
                 // rekaman job atau inventaris Ansible).
@@ -352,6 +358,45 @@ try {
         } catch (\Throwable) {
             // Pembersihan best-effort; jangan menutupi hasil job.
         }
+    }
+}
+
+/**
+ * Dorong saklar `update_allow_root` ke agent yang baru terdaftar (best-effort).
+ *
+ * @param callable(string,string):void $stage
+ */
+function provisionPushUpdateAllowRoot(callable $stage, ProvisionLog $log, string $jobId, string $serverId): void
+{
+    $store = new ServerStore();
+    $server = $store->find($serverId);
+    if (!is_array($server)) {
+        return;
+    }
+
+    $stage('settings', 'Menerapkan pengaturan update agen ...');
+    $result = AgentSettingsConfig::sync($server, true);
+    if (!$result['ok']) {
+        try {
+            $log->append($jobId, '[settings] gagal: ' . $result['error']);
+        } catch (\Throwable) {
+            // log diagnostik
+        }
+
+        return;
+    }
+
+    try {
+        $store->update($serverId, static function (array &$row): void {
+            $row['agent_settings'] = [
+                'update_allow_root' => true,
+                'updated_at' => date('c'),
+                'synced_at' => date('c'),
+                'sync_error' => '',
+            ];
+        });
+    } catch (\Throwable) {
+        // jejak sinkronisasi best-effort
     }
 }
 

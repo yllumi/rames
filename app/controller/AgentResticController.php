@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace app\controller;
 
+use app\library\Agent\AgentRuntimeSettings;
 use app\library\Relocate\MigrationRepo;
 use app\library\Relocate\MigrationResticConfig;
 use RuntimeException;
@@ -120,6 +121,40 @@ class AgentResticController
         } catch (RuntimeException $e) {
             return $this->error($e->getMessage(), 422);
         }
+    }
+
+    /**
+     * `POST /system/agent-settings` — pengaturan runtime agent yang dikelola
+     * dashboard. Implementasi pertama: `update_allow_root` (opt-in self-update
+     * pada instalasi root). Berkas `secrets/agent-settings.env` dibaca ulang
+     * tiap preflight, jadi berlaku tanpa recreate container.
+     */
+    public function settings(Request $request): Response
+    {
+        $payload = json_decode((string) $request->rawBody(), true);
+        if (!is_array($payload) || !array_key_exists('update_allow_root', $payload)) {
+            return $this->error('`update_allow_root` wajib diisi (boolean).', 422);
+        }
+
+        $raw = $payload['update_allow_root'];
+        if (!is_bool($raw) && !is_int($raw) && !is_string($raw)) {
+            return $this->error('`update_allow_root` wajib boolean.', 422);
+        }
+
+        $allow = is_bool($raw)
+            ? $raw
+            : in_array(strtolower(trim((string) $raw)), ['1', 'true', 'on', 'yes', 'ya'], true);
+
+        try {
+            AgentRuntimeSettings::writeUpdateAllowRoot($allow);
+        } catch (RuntimeException $e) {
+            return $this->error($e->getMessage(), 500);
+        }
+
+        return json([
+            'code' => 0,
+            'settings' => ['update_allow_root' => $allow],
+        ]);
     }
 
     private function error(string $message, int $status): Response

@@ -1,0 +1,43 @@
+<?php
+declare(strict_types=1);
+
+namespace app\library\Deploy\Remote;
+
+use app\library\Agent\AgentError;
+
+/**
+ * Pengaturan runtime **agent** yang dikelola dashboard (`POST /system/agent-settings`).
+ *
+ * Saat ini satu saklar: `update_allow_root` — opt-in self-update untuk
+ * instalasi yang seluruhnya dijalankan sebagai root (repo + `.git` sama-sama
+ * root). Agent menulisnya ke `secrets/agent-settings.env`; preflight
+ * self-update membacanya ulang, sehingga berlaku **tanpa** recreate container.
+ *
+ * Hasil pemecahan `AgentDeployer` (facade `app\library\Deploy\AgentDeployer`).
+ */
+final class AgentSettingsOps extends AgentService
+{
+    /**
+     * @param array{update_allow_root:bool} $settings
+     * @return array{update_allow_root:bool}
+     * @throws AgentError
+     */
+    public function pushSettings(array $settings): array
+    {
+        if (!array_key_exists('update_allow_root', $settings)) {
+            throw AgentError::invalidConfig('`update_allow_root` wajib dikirim.');
+        }
+
+        $allow = (bool) $settings['update_allow_root'];
+
+        $data = $this->short('mengirim pengaturan agent', fn (): array => $this->ctx->client->post(
+            '/system/agent-settings',
+            ['update_allow_root' => $allow]
+        ));
+        $data = $this->ok($data, 'mengirim pengaturan agent');
+
+        $applied = $data['settings']['update_allow_root'] ?? null;
+
+        return ['update_allow_root' => is_bool($applied) ? $applied : $allow];
+    }
+}

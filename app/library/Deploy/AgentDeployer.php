@@ -14,6 +14,7 @@ use app\library\Deploy\Remote\AgentMigrationOps;
 use app\library\Deploy\Remote\AgentNetworkOps;
 use app\library\Deploy\Remote\AgentNginxSslOps;
 use app\library\Deploy\Remote\AgentResticOps;
+use app\library\Deploy\Remote\AgentSettingsOps;
 use app\library\Deploy\Remote\AgentService;
 use app\library\Docker\AppContainers;
 use app\library\Docker\VolumeUsage;
@@ -83,6 +84,7 @@ final class AgentDeployer extends AgentService implements DeployerInterface
     private readonly AgentBackupOps $backup;
     private readonly AgentMigrationOps $migration;
     private readonly AgentResticOps $restic;
+    private readonly AgentSettingsOps $settings;
 
     /**
      * @param array<string,mixed> $server dokumen server (identitas di pesan galat
@@ -139,6 +141,7 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         $this->backup = new AgentBackupOps($ctx, $this->jobs);
         $this->migration = new AgentMigrationOps($ctx, $this->jobs);
         $this->restic = new AgentResticOps($ctx);
+        $this->settings = new AgentSettingsOps($ctx);
 
         parent::__construct($ctx);
     }
@@ -1165,6 +1168,17 @@ final class AgentDeployer extends AgentService implements DeployerInterface
     public function adminerTempDir(): string
     {
         return $this->ctx->adminerTempDir ?? runtime_path() . '/adminer-proxy';
+    }
+
+    /**
+     * Kirim pengaturan runtime agent (`POST /system/agent-settings`).
+     *
+     * @param array{update_allow_root:bool} $settings
+     * @return array{update_allow_root:bool}
+     */
+    public function pushAgentSettings(array $settings): array
+    {
+        return $this->settings->pushSettings($settings);
     }
 
     /**

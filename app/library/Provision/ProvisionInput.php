@@ -167,6 +167,10 @@ final class ProvisionInput
             );
         }
 
+        // Opt-in self-update sebagai root (bukan rahasia) — dikirim ke worker
+        // lewat env dan didorong ke agent setelah registrasi.
+        $updateAllowRoot = self::boolValue($payload['update_allow_root'] ?? null, 'update_allow_root', false);
+
         // Restic & S3 (opsional) untuk repo migrasi antar-server. Nilai ini
         // TIDAK disimpan di rekaman job: controller menuliskannya ke berkas
         // sementara 0600 yang dibaca worker setelah server terdaftar.
@@ -203,6 +207,7 @@ final class ProvisionInput
             'bind' => $bind,
             'ip' => $ip,
             'restic' => $restic,
+            'update_allow_root' => $updateAllowRoot,
             'ssl_challenge' => $sslChallenge,
             'ssl_ca_server' => $sslCaServer,
             'control_plane_ips' => $controlPlaneIps,

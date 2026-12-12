@@ -423,6 +423,8 @@ class ServerViewTest extends TestCase
             'active' => 'servers',
         ]);
 
+        self::assertStringContainsString('id="server-agent-settings-panel"', $html);
+        self::assertStringContainsString('name="agent_update_allow_root"', $html);
         self::assertStringContainsString('id="server-restic-panel"', $html);
         self::assertStringContainsString('name="restic_repository"', $html);
         self::assertStringContainsString('s3:https://s3.example.test/rames/migration', $html);
@@ -444,6 +446,7 @@ class ServerViewTest extends TestCase
         ]);
 
         self::assertStringNotContainsString('id="server-restic-panel"', $html);
+        self::assertStringNotContainsString('id="server-agent-settings-panel"', $html);
     }
 
     // ------------------------------------------------------------------
