@@ -304,16 +304,33 @@ class MigrationServiceTest extends TestCase
         self::assertSame('srv-a', AppStore::serverIdOf($this->apps->find(self::APP_ID) ?? []));
     }
 
-    public function testMissingMigrationRepositoryFailsFast(): void
+    public function testMissingMigrationRepositoryFailsFastForLocalSource(): void
     {
         $this->servers_();
-        $this->app('srv-a');
+        // Sumber lokal: control plane sendiri yang menjalankan restic untuk push,
+        // jadi repo di dashboard wajib terkonfigurasi.
+        $this->app(ServerStore::LOCAL_ID);
         $emptyRepo = new MigrationRepo('', $this->tmp . '/x', 120, 'restic:test', null, null, [], $this->tmp . '/env');
 
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessageMatches('/RESTIC_MIGRATION_REPOSITORY/');
 
         $this->service($emptyRepo)->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+    }
+
+    /**
+     * Agent → agent: repo dibaca dari konfigurasi **server sumber/tujuan**,
+     * sehingga `.env` dashboard yang kosong tidak boleh memblokir migrasi.
+     */
+    public function testAgentToAgentMigrationDoesNotRequireControlPlaneRepository(): void
+    {
+        $this->servers_();
+        $this->app('srv-a');
+        $emptyRepo = new MigrationRepo('', $this->tmp . '/x', 120, 'restic:test', null, null, [], $this->tmp . '/env');
+
+        $summary = $this->service($emptyRepo)->migrate(['app_id' => self::APP_ID, 'to' => 'srv-b']);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
     }
 
     public function testTargetWithoutPullCapabilityIsRejected(): void

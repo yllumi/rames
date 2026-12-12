@@ -13,6 +13,7 @@ use app\library\Deploy\Remote\AgentJobRunner;
 use app\library\Deploy\Remote\AgentMigrationOps;
 use app\library\Deploy\Remote\AgentNetworkOps;
 use app\library\Deploy\Remote\AgentNginxSslOps;
+use app\library\Deploy\Remote\AgentResticOps;
 use app\library\Deploy\Remote\AgentService;
 use app\library\Docker\AppContainers;
 use app\library\Docker\VolumeUsage;
@@ -81,6 +82,7 @@ final class AgentDeployer extends AgentService implements DeployerInterface
     private readonly AgentNginxSslOps $nginxSsl;
     private readonly AgentBackupOps $backup;
     private readonly AgentMigrationOps $migration;
+    private readonly AgentResticOps $restic;
 
     /**
      * @param array<string,mixed> $server dokumen server (identitas di pesan galat
@@ -136,6 +138,7 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         $this->nginxSsl = new AgentNginxSslOps($ctx, $this->jobs);
         $this->backup = new AgentBackupOps($ctx, $this->jobs);
         $this->migration = new AgentMigrationOps($ctx, $this->jobs);
+        $this->restic = new AgentResticOps($ctx);
 
         parent::__construct($ctx);
     }
@@ -1162,6 +1165,27 @@ final class AgentDeployer extends AgentService implements DeployerInterface
     public function adminerTempDir(): string
     {
         return $this->ctx->adminerTempDir ?? runtime_path() . '/adminer-proxy';
+    }
+
+    /**
+     * Kirim konfigurasi repo restic migrasi ke agent (`POST /system/restic-config`).
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    public function pushResticConfig(array $config): array
+    {
+        return $this->restic->pushConfig($config);
+    }
+
+    /**
+     * Probe/inisialisasi repo restic migrasi di agent (`POST /system/restic-repo`).
+     *
+     * @return array{action:string,repository:string,snapshots?:int}
+     */
+    public function resticRepoAction(string $action): array
+    {
+        return $this->restic->repoAction($action);
     }
 
     /** Daftar network Docker server agent. {@see AgentNetworkOps::networks()} */

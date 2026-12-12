@@ -370,17 +370,39 @@ SSL_WEBROOT=/srv/rames-agent/webroot
 - **Migrasi app antar-server (Fase 4a)** — agent yang menjadi **sumber** atau
   **target** migrasi butuh repo restic ketiga, terpisah dari
   `RESTIC_REPOSITORY` (volume app per-server) dan `RESTIC_STATE_REPOSITORY`
-  (state dashboard). Tambahkan kunci-kunci berikut **di wilayah operator**
-  (`# rames-installer:preserved` ke bawah) `secrets/agent.env` agar aman
-  terhadap rerun `agent/install.sh`:
-  `RESTIC_MIGRATION_REPOSITORY` + `RESTIC_MIGRATION_PASSWORD_FILE` (path berkas
-  password 0600 yang **tidak** masuk repo), plus `MIGRATION_TIMEOUT` /
-  `MIGRATION_IMAGE` bila perlu. Passphrase repo migrasi **wajib sama / dapat
-  diakses oleh setiap server** yang ikut migrasi (dashboard + agent sumber &
-  target) dan disimpan di luar server; **jangan** menaruhnya di payload job/log.
-  Env hanya berlaku **setelah container agent di-recreate**
-  (`./agent/install.sh`, bukan `restart`) karena `env_file` dibaca saat create.
-  Setelah recreate, jalankan **Test connection** dari dashboard (capability
+  (state dashboard). **Cara utama: isi dari dashboard**, tanpa menyunting
+  `secrets/agent.env` + recreate. Di `/servers/{id}` bagian **Restic & S3 — repo
+  migrasi** (admin; form provisioning `/servers/provision` punya field opsional
+  yang sama) isi `Repository` (mis. `s3:https://…/<bucket>/rames-migration`),
+  region, access key, secret access key, dan passphrase. Control plane mengirim
+  nilai ke agent lewat `POST /system/restic-config` (di balik token agent);
+  agent menulis **`secrets/agent-restic.env`** (0600) + berkas passphrase
+  `database/restic/migration-password` (0600). `MigrationRepo` **membaca berkas
+  itu lebih dulu** daripada env (`RESTIC_MIGRATION_*` di `secrets/agent.env`),
+  sehingga perubahan dari dashboard berlaku pada operasi restic berikutnya —
+  **tanpa recreate container**. Tombol **Terapkan & uji repo**
+  (`POST /servers/{id}/restic/test` → agent `POST /system/restic-repo`
+  `action=status`) dan **Inisialisasi repo** (`action=init`, aman diulang)
+  memakai jalur yang sama; respons agent hanya ringkasan tanpa nilai rahasia.
+- **WAJIB — repo migrasi SAMA untuk semua server yang ikut migrasi** (sumber &
+  target) dan **di-`init` sekali**. Jangan memakai path per-server
+  (`…/<nama-server>-migration`): snapshot sumber ditulis ke repo yang tidak
+  dibaca target sehingga push sukses tetapi pull gagal. Repo baru yang belum
+  di-`init` menjawab "repository does not exist"; agent tanpa konfigurasi
+  menjawab "Repo restic migrasi belum dikonfigurasi" — keduanya diperbaiki
+  dengan mengisi form lalu **Inisialisasi repo** (atau `restic init` manual).
+  Passphrase **wajib sama** di dashboard + setiap agent dan disimpan di luar
+  server; **jangan** menaruhnya di payload job/log.
+- **Env `secrets/agent.env` tetap didukung sebagai fallback** (mis. instalasi
+  yang tidak dikelola dashboard): tambahkan `RESTIC_MIGRATION_REPOSITORY` +
+  `RESTIC_MIGRATION_PASSWORD_FILE` (path berkas 0600 di server itu) di
+  **wilayah operator** (`# rames-installer:preserved` ke bawah), plus `MIGRATION_TIMEOUT` /
+  `MIGRATION_IMAGE` bila perlu. Env hanya berlaku **setelah container agent
+  di-recreate** (`./agent/install.sh`, bukan `restart`) karena `env_file` dibaca
+  saat create — jadi jangan menulis `secrets/agent.env` lalu berharap nilainya
+  terpakai tanpa recreate. Konfigurasi yang ditulis dashboard tidak punya
+  batasan itu (berkas dibaca ulang setiap operasi restic). Setelah recreate,
+  jalankan **Test connection** dari dashboard (capability
   `migration_push`/`migration_pull` dibaca dari registry). Runbook lengkap:
   [DETAILS.md § Memindahkan app antar-server](../DETAILS.md#memindahkan-app-antar-server-beserta-data).
 - **Jangan menyunting `secrets/agent.env` dengan editor Windows (Notepad/WordPad).**

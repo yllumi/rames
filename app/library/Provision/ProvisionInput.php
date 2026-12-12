@@ -167,6 +167,11 @@ final class ProvisionInput
             );
         }
 
+        // Restic & S3 (opsional) untuk repo migrasi antar-server. Nilai ini
+        // TIDAK disimpan di rekaman job: controller menuliskannya ke berkas
+        // sementara 0600 yang dibaca worker setelah server terdaftar.
+        $restic = self::normalizeRestic($payload);
+
         $controlPlaneIps = self::normalizeControlPlaneIps($payload['control_plane_ips'] ?? null);
         $manageFirewall = self::boolValue($payload['manage_firewall'] ?? null, 'manage_firewall', true);
 
@@ -197,6 +202,7 @@ final class ProvisionInput
             'agent_port' => $agentPort,
             'bind' => $bind,
             'ip' => $ip,
+            'restic' => $restic,
             'ssl_challenge' => $sslChallenge,
             'ssl_ca_server' => $sslCaServer,
             'control_plane_ips' => $controlPlaneIps,
@@ -264,6 +270,65 @@ final class ProvisionInput
      *
      * @param array<string,mixed> $payload
      */
+    /**
+     * Field restic opsional dari form provisioning (`restic_*`). Kosong ⇒ `null`
+     * (tidak ada yang perlu didorong setelah registrasi).
+     *
+     * @param array<string,mixed> $payload
+     * @return array{repository:string,region:string,access_key_id:string,secret_access_key:string,passphrase:string}|null
+     * @throws RuntimeException nilai tidak sah
+     */
+    private static function normalizeRestic(array $payload): ?array
+    {
+        $fields = [
+            'restic_repository',
+            'restic_region',
+            'restic_access_key_id',
+            'restic_s3_access_key',
+            'restic_secret_access_key',
+            'restic_passphrase',
+        ];
+
+        $any = false;
+        foreach ($fields as $field) {
+            if (array_key_exists($field, $payload) && trim(self::text($payload[$field])) !== '') {
+                $any = true;
+                break;
+            }
+        }
+        if (!$any) {
+            return null;
+        }
+
+        try {
+            $config = \app\library\Relocate\MigrationResticConfig::normalize([
+                'repository' => $payload['restic_repository'] ?? '',
+                'region' => $payload['restic_region'] ?? '',
+                'access_key_id' => $payload['restic_access_key_id'] ?? '',
+                'secret_access_key' => ($payload['restic_s3_access_key'] ?? '')
+                    ?: ($payload['restic_secret_access_key'] ?? ''),
+                'passphrase' => $payload['restic_passphrase'] ?? '',
+            ]);
+        } catch (RuntimeException $e) {
+            throw new RuntimeException('Konfigurasi restic: ' . $e->getMessage());
+        }
+
+        if ($config['repository'] === '') {
+            throw new RuntimeException('Field "restic_repository" wajib diisi bila konfigurasi restic diisi.');
+        }
+        if ($config['passphrase'] === '') {
+            throw new RuntimeException('Field "restic_passphrase" wajib diisi bila konfigurasi restic diisi.');
+        }
+
+        return [
+            'repository' => $config['repository'],
+            'region' => $config['region'],
+            'access_key_id' => $config['access_key_id'],
+            'secret_access_key' => $config['secret_access_key'],
+            'passphrase' => $config['passphrase'],
+        ];
+    }
+
     private static function rejectForce(array $payload): void
     {
         foreach (['force', '--force'] as $key) {

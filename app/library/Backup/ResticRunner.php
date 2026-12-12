@@ -93,7 +93,22 @@ class ResticRunner
     }
 
     /**
-     * `restic snapshots --json` (opsional difilter tag).
+     * `restic init` — inisialisasi repo (idempoten: repo yang sudah ada
+     * ditolak restic dengan pesan "already initialized").
+     *
+     * Dipakai tombol admin **Inisialisasi repo** pada form server (repo migrasi
+     * antar-server), karena repo S3 baru tidak punya config file sehingga
+     * seluruh operasi migrasi gagal "repository does not exist".
+     *
+     * @return array{code:int,stdout:string,stderr:string,timedOut:bool}
+     * @throws RuntimeException bila restic gagal / timeout
+     */
+    public function init(): array
+    {
+        return $this->runArgv(self::buildHelperArgv($this->spec, ['init']));
+    }
+
+    /** `restic snapshots --json` (opsional difilter tag).
      *
      * @param array<int,string> $tags
      * @return array<int,array> daftar snapshot hasil parse JSON

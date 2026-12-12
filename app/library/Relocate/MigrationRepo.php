@@ -77,14 +77,44 @@ final class MigrationRepo
         ?array $credentialEnv = null,
         ?string $envDir = null,
     ) {
-        $this->repository = trim($repository ?? (string) config('deploy.restic_migration_repository', ''));
-        $this->passwordFile = trim($passwordFile ?? (string) config('deploy.restic_migration_password_file', ''));
+        // Konfigurasi yang dikelola dashboard (berkas `secrets/agent-restic.env`)
+        // MENANG atas env: env_file compose hanya dibaca saat container dibuat,
+        // sedangkan berkas ini ditulis agent lewat `/system/restic-config` dan
+        // dibaca ulang setiap operasi restic.
+        $fileConfig = MigrationResticConfig::load();
+
+        $this->repository = trim($repository ?? (
+            $fileConfig['repository'] !== ''
+                ? $fileConfig['repository']
+                : (string) config('deploy.restic_migration_repository', '')
+        ));
+        $this->passwordFile = trim($passwordFile ?? (
+            $fileConfig['password_file'] !== ''
+                ? $fileConfig['password_file']
+                : (string) config('deploy.restic_migration_password_file', '')
+        ));
         $this->timeout = max(1, $timeout ?? (int) config('deploy.migration_timeout', 3600));
         $this->configuredImage = trim(
             $image ?? (string) (config('deploy.migration_image', '') ?: config('deploy.volume_backup_image', ''))
         );
         $this->docker = $docker;
         $this->imageResolver = $imageResolver;
+
+        // Pasangan kunci S3 dari berkas dipakai hanya bila lengkap; pasangan
+        // setengah jadi (hanya access/secret) lebih baik jatuh ke env server
+        // daripada menghasilkan kredensial rusak yang membingungkan.
+        if (
+            $credentialEnv === null
+            && $fileConfig['access_key_id'] !== ''
+            && $fileConfig['secret_access_key'] !== ''
+        ) {
+            $credentialEnv = array_filter([
+                'AWS_ACCESS_KEY_ID' => $fileConfig['access_key_id'],
+                'AWS_SECRET_ACCESS_KEY' => $fileConfig['secret_access_key'],
+                'AWS_DEFAULT_REGION' => $fileConfig['region'],
+            ], static fn (string $value): bool => $value !== '');
+        }
+
         $this->envFiles = new CredentialEnvFile(
             CredentialEnvFile::credentialsFromConfig($credentialEnv),
             $envDir,
@@ -278,6 +308,40 @@ final class MigrationRepo
         }
 
         return $repository;
+    }
+
+    /**
+     * Probe repo (jumlah snapshot) — dipakai tombol admin **Uji repo**.
+     *
+     * @return array{repository:string,snapshots:int}
+     * @throws InvalidArgumentException konfigurasi repo/passphrase belum lengkap
+     * @throws RuntimeException restic gagal (mis. repo belum di-`init`)
+     */
+    public function probe(): array
+    {
+        $snapshots = $this->withSpec([], false, static function (array $spec): array {
+            return (new ResticRunner(null, $spec))->snapshots([]);
+        });
+
+        return ['repository' => $this->repository, 'snapshots' => count($snapshots)];
+    }
+
+    /**
+     * Inisialisasi repo (`restic init`) — dipakai tombol admin
+     * **Inisialisasi repo**. Tidak idempoten: repo yang sudah ada ditolak
+     * restic dengan pesan jelas (pemanggil meneruskan pesan itu).
+     *
+     * @return array{repository:string,initialized:bool}
+     * @throws InvalidArgumentException konfigurasi repo/passphrase belum lengkap
+     * @throws RuntimeException restic gagal
+     */
+    public function initialize(): array
+    {
+        $this->withSpec([], false, static function (array $spec): void {
+            (new ResticRunner(null, $spec))->init();
+        });
+
+        return ['repository' => $this->repository, 'initialized' => true];
     }
 
     private function resolver(): HelperImageResolver

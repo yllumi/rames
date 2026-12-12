@@ -234,10 +234,14 @@ final class MigrationService
         $this->assertCapable($sourceServer, 'migration_push');
         $this->assertCapable($targetServer, 'migration_pull');
 
-        // Repo migrasi di control plane wajib terkonfigurasi. Di server remote,
-        // keberadaannya diperiksa oleh worker job itu sendiri (control plane
-        // tidak pernah mengirim/menyalin kredensial).
-        $this->repo()->assertConfigured();
+        // Repo migrasi di control plane hanya dipakai bila **sumber lokal**
+        // (control plane menjalankan restic untuk push). Untuk agent → agent,
+        // kedua worker memakai konfigurasi repo server masing-masing — termasuk
+        // yang dikelola dashboard (`secrets/agent-restic.env`), sehingga .env
+        // dashboard yang kosong tidak boleh memblokir migrasi antar-agent.
+        if ($from === ServerStore::LOCAL_ID) {
+            $this->repo()->assertConfigured();
+        }
 
         $this->assertTargetAvailable($app, $to, $resolver);
 

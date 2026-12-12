@@ -13,6 +13,7 @@ use app\library\Deploy\DeployWorkerLauncher;
 use app\library\Deploy\ServerResolver;
 use app\library\Docker\DockerHostMaintenance;
 use app\library\Docker\DockerHostService;
+use app\library\Relocate\ServerResticConfig;
 use app\library\Storage\ServerStore;
 use app\library\Update\AgentVersionGate;
 use app\library\Update\UpdateService;
@@ -179,6 +180,15 @@ class ServerController
             $server = $this->resolver()->validate($input);
             $server['tls_fingerprint'] = self::fingerprint($server);
             $server['status'] = 'unknown';
+
+            $restic = ServerResticConfig::merge(
+                is_array($input['restic'] ?? null) ? $input['restic'] : [],
+                null
+            );
+            if ($restic !== null) {
+                $server['restic'] = $restic;
+            }
+
             $created = $this->servers()->create($server);
         } catch (RuntimeException $e) {
             return $this->invalidForm($request, $input, false, $e->getMessage());
@@ -249,7 +259,15 @@ class ServerController
 
             $ratesSubmitted = array_key_exists('rates', $input);
 
-            $this->servers()->update($id, static function (array &$row) use ($doc, $identityChanged, $ratesSubmitted): void {
+            $resticSubmitted = array_key_exists('restic', $input);
+            $restic = $resticSubmitted
+                ? ServerResticConfig::merge(
+                    is_array($input['restic']) ? $input['restic'] : [],
+                    is_array($server['restic'] ?? null) ? $server['restic'] : null
+                )
+                : (is_array($server['restic'] ?? null) ? $server['restic'] : null);
+
+            $this->servers()->update($id, static function (array &$row) use ($doc, $identityChanged, $ratesSubmitted, $resticSubmitted, $restic): void {
                 // Hanya field yang dikelola form ini yang disentuh; `id`, `kind`,
                 // `created_at`, `status`, `agent_version`, `capabilities`, dan
                 // `last_seen_at` dipertahankan apa adanya (kecuali reset di bawah).
@@ -276,6 +294,16 @@ class ServerController
                     $row['rates'] = $doc['rates'];
                 }
 
+                // Konfigurasi restic hanya ditulis bila form mengirim field-nya
+                // (form lama/halaman lain tidak menghapus konfigurasi tersimpan).
+                if ($resticSubmitted) {
+                    if ($restic === null) {
+                        unset($row['restic']);
+                    } else {
+                        $row['restic'] = $restic;
+                    }
+                }
+
                 if ($identityChanged) {
                     $row['status'] = 'unknown';
                     unset(
@@ -290,9 +318,128 @@ class ServerController
             return $this->invalidForm($request, $input + ['id' => $id], true, $e->getMessage(), $storedToken !== '');
         }
 
-        $this->flash('success', sprintf('Server "%s" diperbarui.', $doc['name']));
+        $warning = '';
+        if ($resticSubmitted && $restic !== null && !ServerResolver::isLocal($server)) {
+            // Terapkan langsung ke agent supaya nilai yang disimpan == nilai
+            // yang dipakai restic. Kegagalan tidak menggagalkan simpan.
+            $sync = $this->resticSync($this->servers()->find($id) ?? $server, $restic, 'status');
+            $this->recordResticSync($id, $sync);
+            if (!$sync['ok']) {
+                $warning = ' Konfigurasi restic tersimpan tetapi belum diterapkan ke agent: ' . $sync['error'];
+            }
+        }
+
+        $this->flash(
+            'success',
+            sprintf('Server "%s" diperbarui.', $doc['name']) . $warning
+        );
 
         return redirect('/servers');
+    }
+
+    /**
+     * `POST /servers/{id}/restic/test` — terapkan konfigurasi restic ke agent
+     * lalu probe repo (`restic snapshots`). JSON, admin-only.
+     */
+    public function resticTest(Request $request, string $id): Response
+    {
+        return $this->resticAction($request, $id, 'status');
+    }
+
+    /**
+     * `POST /servers/{id}/restic/init` — terapkan konfigurasi lalu `restic init`
+     * (repo baru). Idempoten terhadap repo yang sudah ada.
+     */
+    public function resticInit(Request $request, string $id): Response
+    {
+        return $this->resticAction($request, $id, 'init');
+    }
+
+    /**
+     * Aksi repo restic (uji/init) untuk server agent.
+     *
+     * Fail-fast: admin-only (404), server ada, bukan lokal, konfigurasi
+     * lengkap (repository + passphrase). Galat agent disanitasi.
+     */
+    private function resticAction(Request $request, string $id, string $action): Response
+    {
+        $denied = $this->guard($request);
+        if ($denied !== null) {
+            return $denied;
+        }
+
+        $server = $this->servers()->find($id);
+        if ($server === null) {
+            return json(['code' => 1, 'error' => 'Server tidak ditemukan.'])->withStatus(404);
+        }
+
+        if (ServerResolver::isLocal($server)) {
+            return json([
+                'code' => 1,
+                'error' => 'Server lokal memakai konfigurasi restic dari .env dashboard; repo diuji dari host dashboard.',
+            ])->withStatus(422);
+        }
+
+        $config = is_array($server['restic'] ?? null) ? $server['restic'] : [];
+        if (!ServerResticConfig::isComplete($config)) {
+            return json([
+                'code' => 1,
+                'error' => 'Lengkapi Repository + Passphrase restic dulu, lalu simpan server.',
+            ])->withStatus(422);
+        }
+
+        $result = $this->resticSync($server, $config, $action);
+        $this->recordResticSync($id, $result);
+
+        if (!$result['ok']) {
+            return json(['code' => 1, 'error' => $result['error']])->withStatus(422);
+        }
+
+        return json([
+            'code' => 0,
+            'action' => $result['action'],
+            'repository' => $result['repository'],
+            'snapshots' => $result['snapshots'],
+            'restic' => ServerResticConfig::publicView($this->servers()->find($id)['restic'] ?? $config),
+        ]);
+    }
+
+    /**
+     * Dorong konfigurasi restic ke agent (seam uji — harness mengganti nilai
+     * balik tanpa jaringan nyata).
+     *
+     * @param array<string,mixed> $server
+     * @param array<string,mixed> $config
+     * @return array{ok:bool,error:string,action:string,repository:string,snapshots:?int}
+     */
+    protected function resticSync(array $server, array $config, string $action = 'status'): array
+    {
+        return ServerResticConfig::sync($server, $config, $action);
+    }
+
+    /**
+     * Catat hasil sinkronisasi restic ke baris server (best-effort; baris bisa
+     * sudah hilang bila admin menghapus server bersamaan).
+     *
+     * @param array{ok:bool,error:string} $result
+     */
+    private function recordResticSync(string $id, array $result): void
+    {
+        try {
+            $this->servers()->update($id, static function (array &$row) use ($result): void {
+                if (!is_array($row['restic'] ?? null)) {
+                    return;
+                }
+                if ($result['ok']) {
+                    $row['restic']['synced_at'] = date('c');
+                    $row['restic']['sync_error'] = '';
+                } else {
+                    $row['restic']['sync_error'] = $result['error'];
+                }
+            });
+        } catch (Throwable) {
+            // baris hilang / store sibuk — hanya jejak diagnostik
+        }
     }
 
     /**
@@ -939,6 +1086,10 @@ class ServerController
             $input['rates'] = $rates;
         }
 
+        if (ServerResticConfig::submitted((array) $request->post())) {
+            $input['restic'] = ServerResticConfig::fromForm((array) $request->post());
+        }
+
         $range = $request->post('port_range');
         if (is_array($range)) {
             $input['port_range'] = $range;
@@ -973,6 +1124,10 @@ class ServerController
         $hasToken = trim((string) ($server['token'] ?? $server['token_ref'] ?? '')) !== '';
         unset($server['token'], $server['token_ref'], $server['tls_cert_pem']);
         $server['has_token'] = $hasToken;
+        // Konfigurasi restic: diganti ringkasan publik (tanpa secret).
+        $server['restic'] = ServerResticConfig::publicView(
+            is_array($server['restic'] ?? null) ? $server['restic'] : null
+        );
         // Ringkasan kompatibilitas versi (F4 lanjutan) untuk halaman Servers:
         // `ok`/`errors`/`warnings` + versi yang terlibat. Murni turunan dokumen
         // server (tanpa jaringan, tanpa rahasia) — server lokal selalu `ok`.
@@ -1006,6 +1161,11 @@ class ServerController
         // tidak diubah; nilai tersimpan tetap dipertahankan controller).
         $server['token'] = '';
         $server['has_token'] = $hasToken;
+        // Rahasia restic tidak pernah dirender: field isian dikosongkan, yang
+        // tersisa hanya ringkasan publik + penanda "sudah tersimpan".
+        $server['restic'] = ServerResticConfig::publicView(
+            is_array($server['restic'] ?? null) ? $server['restic'] : null
+        );
 
         return $server;
     }

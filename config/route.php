@@ -22,6 +22,7 @@ use app\controller\AgentInventoryController;
 use app\controller\AgentJobController;
 use app\controller\AgentLogController;
 use app\controller\AgentNetworkController;
+use app\controller\AgentResticController;
 use app\controller\AgentTerminalController;
 use app\controller\api\ApiDocsController;
 use app\controller\api\AppApiController;
@@ -216,6 +217,13 @@ if ($ramesMode === 'agent') {
         Route::get('/system/docker-host/status', [AgentDockerController::class, 'dockerHostStatus']);
         Route::post('/system/docker-host/prune', [AgentDockerController::class, 'dockerHostPrune']);
         Route::post('/system/docker-host/pool', [AgentDockerController::class, 'dockerHostPool']);
+
+        // Repo restic migrasi (relokasi fase 4a) — konfigurasi S3/restic yang
+        // dikelola dashboard. Ditulis ke `secrets/agent-restic.env` (0600) dan
+        // dibaca ulang setiap operasi restic, sehingga berlaku tanpa recreate
+        // container. `action=status|init` memprobe/menginisialisasi repo.
+        Route::post('/system/restic-config', [AgentResticController::class, 'store']);
+        Route::post('/system/restic-repo', [AgentResticController::class, 'repo']);
 
         // F3d multi-server (plan §4.1/§5): **database/Adminer** & **network/volume**
         // app yang berjalan di server ini. Helper Adminer dijalankan di sini
@@ -502,6 +510,11 @@ Route::post('/servers/{id}/delete', [ServerController::class, 'delete']);
 Route::post('/servers/{id}/test', [ServerController::class, 'testConnection']);
 // Perbarui agen di server itu (JSON; job async `self_update` dijalankan DI agen,
 // dengan gerbang versi/kapabilitas sebelum efek samping) — F4 lanjutan.
+// Terapkan konfigurasi S3/restic (repo migrasi) ke agent lalu uji / inisialisasi
+// repo. Admin-only (non-admin ⇒ 404); server lokal ditolak 422 (konfigurasinya
+// dari .env dashboard).
+Route::post('/servers/{id}/restic/test', [ServerController::class, 'resticTest']);
+Route::post('/servers/{id}/restic/init', [ServerController::class, 'resticInit']);
 Route::post('/servers/{id}/agent-update', [ServerController::class, 'agentUpdate']);
 // Polling status job update agen (JSON, admin-only ⇒ 404 untuk non-admin): rekaman
 // job + potongan log baru dari agen, supaya kegagalan preflight di sana terlihat.

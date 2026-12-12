@@ -97,6 +97,18 @@ $globalRateCpu = trim((string) config('deploy.billing_rate_cpu_per_core_hour', 1
 $globalRateRam = trim((string) config('deploy.billing_rate_ram_per_gb_hour', 20));
 $globalRateBackup = trim((string) config('deploy.billing_rate_backup_per_gb_month', 1000));
 
+// Restic & S3 (repo migrasi antar-server). Nilai rahasia TIDAK pernah dirender —
+// hanya ringkasan publik dikirim controller (`has_*` + sidik jari).
+$restic = is_array($server['restic'] ?? null) ? $server['restic'] : [];
+$resticRepository = trim((string) ($restic['repository'] ?? ''));
+$resticRegion = trim((string) ($restic['region'] ?? ''));
+$hasResticAccess = (bool) ($restic['has_access_key'] ?? false);
+$hasResticSecret = (bool) ($restic['has_secret_key'] ?? false);
+$hasResticPassphrase = (bool) ($restic['has_passphrase'] ?? false);
+$resticUpdatedAt = trim((string) ($restic['updated_at'] ?? ''));
+$resticSyncedAt = trim((string) ($restic['synced_at'] ?? ''));
+$resticSyncError = trim((string) ($restic['sync_error'] ?? ''));
+
 $breadcrumbs = [
     ['label' => 'Apps', 'href' => '/apps'],
     ['label' => 'Servers', 'href' => '/servers'],
@@ -314,6 +326,93 @@ $breadcrumbs = [
       </div>
       <?php endif; ?>
 
+      <?php if (!$isLocal): ?>
+      <div class="border rounded p-3 mb-4" id="server-restic-panel"
+           data-server-id="<?= e((string) ($server['id'] ?? '')) ?>"
+           data-is-edit="<?= $isEdit ? '1' : '0' ?>">
+        <div class="fw-semibold mb-1">Restic &amp; S3 — repo migrasi <span class="text-muted small fw-normal">(opsional)</span></div>
+        <p class="text-muted small mb-3">
+          Dipakai fitur <strong>pindahkan app antar-server</strong>. Repo harus <strong>sama</strong> untuk semua
+          server yang ikut migrasi (sumber &amp; tujuan) — jangan memakai path per-server seperti
+          <span class="mono">…/nama-server-migration</span>, karena target tidak akan menemukan snapshot sumber.
+          Nilai diterapkan ke agent lewat API dan langsung dipakai operasi restic berikutnya.
+        </p>
+
+        <div class="mb-3">
+          <label class="form-label" for="server-restic-repository">Repository</label>
+          <input type="text" class="form-control mono" id="server-restic-repository" name="restic_repository"
+                 value="<?= e($resticRepository) ?>" autocomplete="off" spellcheck="false"
+                 placeholder="s3:https://<endpoint>/<bucket>/rames/migration">
+          <div class="form-text">Bentuk <span class="mono">s3:https://…</span> tanpa kredensial di URL.</div>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label" for="server-restic-region">Region S3 <span class="text-muted small">(opsional)</span></label>
+          <input type="text" class="form-control mono" id="server-restic-region" name="restic_region"
+                 value="<?= e($resticRegion) ?>" autocomplete="off" spellcheck="false" placeholder="sg-sgp-1">
+        </div>
+
+        <div class="row g-3 mb-3">
+          <div class="col-md-6">
+            <label class="form-label" for="server-restic-access">Access key ID</label>
+            <input type="password" class="form-control mono" id="server-restic-access" name="restic_access_key_id"
+                   value="" autocomplete="new-password" spellcheck="false"
+                   placeholder="<?= $hasResticAccess ? 'tersimpan — kosongkan untuk mempertahankan' : 'wajib untuk S3 privat' ?>">
+          </div>
+          <div class="col-md-6">
+            <label class="form-label" for="server-restic-s3-access">Secret access key</label>
+            <input type="password" class="form-control mono" id="server-restic-s3-access" name="restic_s3_access_key"
+                   value="" autocomplete="new-password" spellcheck="false"
+                   placeholder="<?= $hasResticSecret ? 'tersimpan — kosongkan untuk mempertahankan' : 'wajib untuk S3 privat' ?>">
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label" for="server-restic-passphrase">Passphrase repo</label>
+          <input type="password" class="form-control mono" id="server-restic-passphrase" name="restic_passphrase"
+                 value="" autocomplete="new-password" spellcheck="false"
+                 placeholder="<?= $hasResticPassphrase ? 'tersimpan — kosongkan untuk mempertahankan' : 'wajib (dipakai juga oleh agent)' ?>">
+          <div class="form-text">
+            Passphrase yang sama harus dipakai di semua server (dan dashboard) yang ikut migrasi.
+          </div>
+        </div>
+
+        <?php if ($isEdit && $resticRepository !== ''): ?>
+        <div class="small text-muted mb-2">
+          Repo aktif: <span class="mono"><?= e($resticRepository) ?></span>
+          <?php if ($resticSyncedAt !== ''): ?> · diterapkan <?= e($resticSyncedAt) ?><?php endif; ?>
+          <?php if ($resticUpdatedAt !== ''): ?> · diubah <?= e($resticUpdatedAt) ?><?php endif; ?>
+        </div>
+        <?php endif; ?>
+        <?php if ($resticSyncError !== ''): ?>
+        <div class="alert alert-warning py-2 small mb-2" role="alert">Penerapan terakhir gagal: <?= e($resticSyncError) ?></div>
+        <?php endif; ?>
+
+        <?php if ($isEdit && (string) ($server['id'] ?? '') !== ''): ?>
+        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="restic-test-btn">
+            <?= svg_icon('refresh') ?> Terapkan &amp; uji repo
+          </button>
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="restic-init-btn">
+            <?= svg_icon('database') ?> Inisialisasi repo
+          </button>
+          <span class="small text-muted" id="restic-action-status"></span>
+        </div>
+        <div class="form-text mb-2">
+          Simpan server lebih dulu bila nilai di atas baru diubah. <strong>Inisialisasi</strong> hanya perlu sekali
+          untuk repo baru (aman diulang — repo yang sudah ada tidak ditimpa).
+        </div>
+        <?php endif; ?>
+
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" value="1" id="server-restic-clear" name="restic_clear">
+          <label class="form-check-label small" for="server-restic-clear">
+            Hapus konfigurasi restic server ini
+          </label>
+        </div>
+      </div>
+      <?php endif; ?>
+
       <div class="mb-3">
         <label class="form-label" for="server-notes">Catatan <span class="text-muted small">(opsional)</span></label>
         <textarea class="form-control" id="server-notes" name="notes" rows="3"
@@ -454,6 +553,7 @@ $breadcrumbs = [
   </div>
 </section>
 <script src="/js/server.js?v=7"></script>
+<script src="/js/server-restic.js?v=1"></script>
 <?php endif; ?>
 
 <?php if (!$isLocal): ?>

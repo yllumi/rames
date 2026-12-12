@@ -34,6 +34,8 @@ use app\library\Provision\ProvisionJobStore;
 use app\library\Provision\ProvisionLog;
 use app\library\Provision\ProvisionOnboarding;
 use app\library\Provision\ServerSshKeyStore;
+use app\library\Relocate\ServerResticConfig;
+use app\library\Storage\ServerStore;
 use Symfony\Component\Yaml\Yaml;
 
 if (PHP_SAPI !== 'cli') {
@@ -285,12 +287,22 @@ try {
                     // Kegagalan menautkan tidak boleh menggagalkan registrasi
                     // yang sudah sukses (server tetap terdaftar & terverifikasi).
                 }
+
+                // Konfigurasi restic/S3 yang diisi di form provisioning:
+                // didorong ke agent yang baru terdaftar (tanpa menyimpannya di
+                // rekaman job atau inventaris Ansible).
+                $resticWarning = provisionPushRestic($stage, $log, $jobId, $registeredId);
+                if ($resticWarning !== '') {
+                    $doneMessage = 'Provisioning selesai; konfigurasi restic belum diterapkan: ' . $resticWarning;
+                }
             }
         }
 
-        $doneMessage = $agentVersion !== ''
-            ? "Provisioning selesai; agent terdaftar (versi {$agentVersion})."
-            : 'Provisioning selesai.';
+        if (!isset($doneMessage) || $doneMessage === '') {
+            $doneMessage = $agentVersion !== ''
+                ? "Provisioning selesai; agent terdaftar (versi {$agentVersion})."
+                : 'Provisioning selesai.';
+        }
         $store->markDone($jobId, $doneMessage);
         try {
             $log->append($jobId, "[done] {$doneMessage}");
@@ -325,6 +337,13 @@ try {
 
     $exitCode = 1;
 } finally {
+    // Berkas konfigurasi restic sementara (berisi kredensial S3 + passphrase)
+    // WAJIB hilang, apa pun hasilnya.
+    $resticFile = trim((string) getenv('RAMES_PROVISION_RESTIC_FILE'));
+    if ($resticFile !== '' && is_file($resticFile)) {
+        @unlink($resticFile);
+    }
+
     // Direktori kerja memuat onboarding.txt (token agent + PEM) — WAJIB hilang
     // baik job sukses maupun gagal. `finally` tetap jalan walau ada exception.
     if ($runner !== null && $jobDir !== '') {
@@ -334,6 +353,86 @@ try {
             // Pembersihan best-effort; jangan menutupi hasil job.
         }
     }
+}
+
+/**
+ * Dorong konfigurasi restic ke agent yang baru terdaftar (dari berkas sementara
+ * 0600). Mengembalikan pesan peringatan ('' = sukses/tidak ada konfigurasi);
+ * kegagalan TIDAK menggagalkan provisioning (agent sudah sah terdaftar).
+ *
+ * @param callable(string,string):void $stage
+ */
+function provisionPushRestic(callable $stage, ProvisionLog $log, string $jobId, string $serverId): string
+{
+    $path = trim((string) getenv('RAMES_PROVISION_RESTIC_FILE'));
+    if ($path === '' || !is_file($path)) {
+        return '';
+    }
+
+    $raw = @file_get_contents($path);
+    if (!is_string($raw) || trim($raw) === '') {
+        return '';
+    }
+
+    $values = [];
+    foreach (preg_split('/\r\n|\r|\n/', $raw) ?: [] as $line) {
+        $pos = strpos($line, '=');
+        if ($pos === false) {
+            continue;
+        }
+        $values[trim(substr($line, 0, $pos))] = trim(substr($line, $pos + 1));
+    }
+
+    $config = [
+        'repository' => (string) ($values['RESTIC_MIGRATION_REPOSITORY'] ?? ''),
+        'region' => (string) ($values['AWS_DEFAULT_REGION'] ?? ''),
+        'access_key_id' => (string) ($values['AWS_ACCESS_KEY_ID'] ?? ''),
+        'secret_access_key' => (string) ($values['AWS_SECRET_ACCESS_KEY'] ?? ''),
+        'passphrase' => (string) ($values['RESTIC_MIGRATION_PASSPHRASE'] ?? ''),
+    ];
+
+    $server = (new ServerStore())->find($serverId);
+    if (!is_array($server)) {
+        return 'server terdaftar tidak ditemukan di registry.';
+    }
+
+    $stage('restic', 'Menerapkan konfigurasi S3/restic ke agent ...');
+    $result = ServerResticConfig::sync($server, $config, 'status');
+    if (!$result['ok']) {
+        try {
+            $log->append($jobId, '[restic] gagal: ' . $result['error']);
+        } catch (\Throwable) {
+            // log diagnostik
+        }
+
+        return $result['error'];
+    }
+
+    try {
+        (new ServerStore())->update($serverId, static function (array &$row) use ($config, $result): void {
+            $row['restic'] = [
+                'repository' => (string) $config['repository'],
+                'region' => (string) $config['region'],
+                'access_key_id' => (string) $config['access_key_id'],
+                'secret_access_key' => (string) $config['secret_access_key'],
+                'passphrase' => (string) $config['passphrase'],
+                'updated_at' => date('c'),
+                'synced_at' => date('c'),
+                'sync_error' => '',
+            ];
+        });
+    } catch (\Throwable) {
+        // jejak sinkronisasi best-effort
+    }
+
+    try {
+        $log->append($jobId, '[restic] konfigurasi diterapkan; repo dapat diakses ('
+            . (int) ($result['snapshots'] ?? 0) . ' snapshot).');
+    } catch (\Throwable) {
+        // log diagnostik
+    }
+
+    return '';
 }
 
 exit($exitCode);

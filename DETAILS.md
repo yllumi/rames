@@ -577,34 +577,46 @@ Fase 4a relokasi (SPECS §8m.15, alur §5.48): memindahkan **satu** app managed 
 | Bind di luar direktori app, `~`, variabel tak dikenal | tidak | preflight **menolak** dengan daftar path; pindahkan manual atau pakai `--no-data` |
 | Data sumber | tetap | sumber hanya dibaca (`:ro`); tidak ada `down -v`/`volume rm` |
 
-**1. Siapkan repo migrasi + passphrase (di luar server).**
-Repo migrasi adalah repo restic **ketiga**, terpisah dari repo volume app (`RESTIC_REPOSITORY`) dan repo state (`RESTIC_STATE_REPOSITORY`). Inisialisasi repo (mis. dari mesin operator yang punya `restic` + kredensial S3, atau dari helper container):
-```bash
-restic -r <repo-migrasi> --password-file /path/migration-password init
-```
-Simpan **satu** passphrase yang sama untuk semua server (password manager). Salin berkas passphrase ke tiap server yang ikut migrasi:
-- dashboard: `database/restic/migration-password` (default) atau path lain yang ditunjuk `RESTIC_MIGRATION_PASSWORD_FILE`, chmod `0600`;
-- agent sumber/target: path yang sama di server itu (boleh di luar repo, asal 0600).
+**1. Siapkan repo migrasi + passphrase — lewat dashboard (disarankan).**
+Repo migrasi adalah repo restic **ketiga**, terpisah dari repo volume app (`RESTIC_REPOSITORY`) dan repo state (`RESTIC_STATE_REPOSITORY`). Simpan **satu** passphrase yang sama untuk semua server (password manager). **Repo juga harus SAMA untuk semua server yang ikut migrasi** (sumber **dan** target) — jangan memakai path per-server seperti `…/<nama-server>-migration`, karena snapshot sumber ditulis ke repo yang tidak dibaca target (push sukses, pull gagal).
 
-> **WAJIB** — passphrase repo migrasi harus **sama/dapat diakses di dashboard + agent sumber + agent target**. Snapshot ditulis di satu server dan dibaca di server lain; repo/passphrase yang berbeda membuat `migrate` gagal di tengah jalan. **DILARANG** menaruh passphrase di payload job/log, dan **DILARANG** memakai repo volume/state sebagai repo migrasi.
+Untuk **setiap** server agent yang ikut migrasi (sumber dan target):
 
-**2. Set env di dashboard dan agent, lalu recreate.**
-Dashboard `.env`:
+1. Buka **Servers → server itu** (`/servers/{id}`) → bagian **Restic & S3 — repo migrasi** (admin-only; server lokal tidak punya panel ini).
+2. Isi **Repository** (bentuk backend, mis. `s3:https://<endpoint>/<bucket>/rames-migration` — bukan URL http(s) polos dan tanpa kredensial di URL), **Region S3** (opsional), **Access key ID**, **Secret access key**, dan **Passphrase repo** (passphrase yang sama di semua server).
+3. Simpan server. Nilai rahasia tidak pernah dirender kembali — field hanya menampilkan penanda "tersimpan" (ringkasan publik memakai `has_*` + sidik jari 8 hex, tanpa nilai). Simpan mendorong konfigurasi ke agent (**best-effort**): berhasil ⇒ `diterapkan <waktu>`; gagal ⇒ flash **warning** + `sync_error` di panel, tetapi nilai **tetap tersimpan** (ulangi dengan **Terapkan & uji repo** setelah agent hidup).
+4. Klik **Inisialisasi repo** **sekali** untuk repo baru — cukup dari salah satu server yang memakai repo itu (tombol pada server lain aman diulang: repo yang sudah ada dianggap sukses dan tidak ditimpa). Tombol **Terapkan & uji repo** menjalankan `restic snapshots` dan melaporkan jumlah snapshot.
+
+Panel menampilkan status `diterapkan`/`diubah` dan `sync_error` bila penerapan terakhir gagal. Menyimpan form **tidak** membutuhkan recreate container: agent menulis `secrets/agent-restic.env` (0600) + berkas passphrase `database/restic/migration-password` (0600), dan operasi restic berikutnya membaca berkas itu lebih dulu daripada env.
+
+> **Form provisioning sekali jalan.** Saat memasang agent baru lewat `/servers/provision`, isi field restic opsional (repository, region, access key, secret access key, passphrase). Nilainya **tidak** masuk inventaris Ansible/rekaman job: controller menulis berkas sementara 0600 `runtime/provision/restic-<jobId>.env`, worker `cli/provision.php` mendorongnya ke agent **setelah** registrasi, lalu berkas dihapus di `finally`. Kegagalan push hanya menjadi pesan peringatan pada status job (provisioning tetap sukses) — ulangi dengan tombol **Terapkan & uji repo** di `/servers/{id}`.
+
+**2. (Fallback) set env di dashboard dan agent, lalu recreate.**
+Dashboard tetap butuh repo migrasi untuk sisi lokal `.env`:
 ```dotenv
 RESTIC_MIGRATION_REPOSITORY=s3:https://<endpoint>/<bucket>/rames-migration
 RESTIC_MIGRATION_PASSWORD_FILE=            # kosong = <proyek>/database/restic/migration-password
 MIGRATION_TIMEOUT=3600
 MIGRATION_IMAGE=
 ```
-Agent sumber & target — tambahkan kunci yang sama di **wilayah operator** `secrets/agent.env` (baris setelah `# rames-installer:preserved`), lalu recreate:
+Agent sumber & target — **hanya bila tidak memakai form dashboard**: tambahkan kunci yang sama di **wilayah operator** `secrets/agent.env` (baris setelah `# rames-installer:preserved`), lalu recreate:
 ```bash
 cd /opt/rames-agent
 ./agent/install.sh            # idempoten: memperbarui kunci terkelola, mempertahankan wilayah operator
 docker compose -f docker-compose.agent.yml -p rames-agent up -d --force-recreate
 ```
-`restart` **tidak cukup** — `env_file` dibaca saat container dibuat. Untuk dashboard: `docker compose up -d` setelah mengubah `.env`.
+`restart` **tidak cukup** — `env_file` dibaca saat container dibuat, jadi menulis `secrets/agent.env` tanpa recreate **tidak** mengubah nilai yang dipakai agent. Untuk dashboard: `docker compose up -d` setelah mengubah `.env`.
 
 > **WAJIB — Test connection ulang.** Capability `migration_push`/`migration_pull` dibaca dari **registry** (`servers.capabilities`, hasil Test connection), bukan ditebak dari versi. Agent yang baru diperbarui/di-recreate tetapi belum diuji akan ditolak migrasi.
+
+> **GOTCHA — env vs berkas.** Jangan "memperbaiki" konfigurasi restic dengan menulis `secrets/agent.env` manual lalu berharap nilainya berlaku — env hanya dibaca saat container **dibuat**. Jalur yang berlaku tanpa recreate adalah form server (berkas `secrets/agent-restic.env`). Bila tetap memakai env, recreate lalu Test connection.
+
+**Bila dua galat ini muncul saat migrasi:**
+
+| Gejala | Sebab | Perbaikan |
+|---|---|---|
+| Agent menjawab **"repository does not exist"** | repo baru belum di-`init` (tombol **Inisialisasi repo** belum dijalankan) | Isi **Restic & S3** di server yang melaporkan galat (repo **sama** dengan server lain), simpan, lalu klik **Inisialisasi repo** sekali |
+| Agent menjawab **"Repo restic migrasi belum dikonfigurasi"** | agent belum menerima konfigurasi: `secrets/agent-restic.env` belum ada dan env fallback belum di-recreate | Isi **Restic & S3** di server itu (repository + passphrase), simpan, lalu **Terapkan & uji repo**; periksa `sync_error` bila agent sedang tidak terjangkau |
 
 **3. Cek prasyarat app.**
 - **Target wajib server `kind=agent`**: `--to=local` **ditolak** (exit 2) — dashboard bukan target deploy (SPECS §7.14a). App legacy `local` pada host/daemon yang sama dipindahkan dengan **`agentify`**, bukan `migrate` (lihat [Memindahkan app legacy lokal ke server agent](#memindahkan-app-legacy-lokal-ke-server-agent-agentify)).
@@ -753,7 +765,7 @@ Fase 5b (SPECS §8m.18, alur §5.51): memindahkan **satu app legacy** yang masih
 
 - **Dashboard dan agent berjalan kode versi commit ini** — op `migration_pull` harus ada di worker deploy agent; agen lama tanpa dukungan `include_app_dir` mengabaikan field itu dan **gagal saat pull** (lihat langkah 4).
 - Server agent sudah terdaftar di **Servers**, `kind=agent`, `enabled`, dan **Test connection** dijalankan **setelah** upgrade terakhir. Capability `migration_pull` dibaca dari registry (`servers.capabilities`) — fail-closed; capabilities kosong ⇒ `agentify` berhenti dengan exit 2.
-- **Repo migrasi terkonfigurasi di dashboard dan di agent**: `RESTIC_MIGRATION_REPOSITORY` + berkas passphrase (dashboard: `database/restic/migration-password` atau `RESTIC_MIGRATION_PASSWORD_FILE`; agent: wilayah operator `secrets/agent.env`). **Passphrase wajib identik** — snapshot ditulis di sisi lokal dan dibaca di agent. Cara menyiapkan repo/passphrase: lihat [Memindahkan app antar-server](#memindahkan-app-antar-server-beserta-data) langkah 1–2 (repo ketiga yang sama).
+- **Repo migrasi terkonfigurasi di dashboard dan di agent**: `RESTIC_MIGRATION_REPOSITORY` + berkas passphrase (dashboard: `.env` + `database/restic/migration-password` atau `RESTIC_MIGRATION_PASSWORD_FILE`; agent: form **Restic & S3** di `/servers/{id}` yang menulis `secrets/agent-restic.env`, atau fallback wilayah operator `secrets/agent.env` + recreate). **Passphrase wajib identik** — snapshot ditulis di sisi lokal dan dibaca di agent. Cara menyiapkan repo/passphrase: lihat [Memindahkan app antar-server](#memindahkan-app-antar-server-beserta-data) langkah 1–2 (repo ketiga yang sama).
 - **Agent mendukung `include_app_dir`.** Belum ada gate kapabilitasnya: buktinya adalah hasil langkah 2 (`pull` sukses, direktori app agent terisi). Bila agen masih lama, agentify **rollback** (lihat langkah 4).
 - App **legacy lokal**: tampil dengan badge `lokal (legacy)`, container-nya masih berjalan di host ini (Engine dashboard melihat project compose-nya). App legacy yang container-nya sudah hilang ⇒ jalankan `reconcile` lebih dulu.
 - App **tidak sibuk** (`status=deploying`, `stage=migration|localizing|agentifying` ⇒ `skipped`), tidak ada **bind di luar direktori app**, dan tidak ada bentrok nama app/domain/prefix container di server agent.
@@ -827,13 +839,13 @@ Setelah semua app terbukti Running di agent, baru arsipkan root lama (`mv /opt/r
 
 Tujuan: seluruh snapshot (volume app per server, state dashboard, migrasi) berada di **satu bucket/zone** dengan **prefix terpisah**, sehingga kredensial & kebijakan retensi mudah dikelola setelah beberapa agent dikonsolidasikan.
 
-**Skema path yang dipakai Rames.** Repo dibaca dari env **server tempat worker berjalan**, bukan dari registry:
+**Skema path yang dipakai Rames.** Repo **volume** & **state** dibaca dari env **server tempat worker berjalan**, bukan dari registry; repo **migrasi** kini dapat berasal dari form server (`secrets/agent-restic.env`, menang atas env) dengan env sebagai fallback (§ SPECS §8m.15):
 
 | Jenis snapshot | Env (server yang menjalankannya) | Contoh repo |
 |---|---|---|
 | Volume app | `RESTIC_REPOSITORY` + `RESTIC_PASSWORD_FILE` (`config/deploy.php` → `restic_repository`) — **per server** | `s3:https://<endpoint>/<bucket>/rames/volumes/local`, `…/rames/volumes/agent-a` |
 | State dashboard | `RESTIC_STATE_REPOSITORY` + `RESTIC_STATE_PASSWORD_FILE` (dashboard saja) | `s3:https://<endpoint>/<bucket>/rames/state` |
-| Migrasi app | `RESTIC_MIGRATION_REPOSITORY` + `RESTIC_MIGRATION_PASSWORD_FILE` (dashboard **dan** agent sumber/target) | `s3:https://<endpoint>/<bucket>/rames/migration` |
+| Migrasi app | `RESTIC_MIGRATION_REPOSITORY` + `RESTIC_MIGRATION_PASSWORD_FILE` — dashboard: `.env`; agent: form **Restic & S3** (`secrets/agent-restic.env`) **atau** env fallback | `s3:https://<endpoint>/<bucket>/rames/migration` |
 
 Ketiganya **wajib berbeda** dan boleh berbagi bucket selama prefix berbeda. Repo volume **tidak** di-prefix otomatis oleh Rames — prefix per server ditulis operator di env server itu.
 
@@ -846,7 +858,7 @@ Ketiganya **wajib berbeda** dan boleh berbagi bucket selama prefix berbeda. Repo
    restic -r s3:https://<endpoint>/<bucket>/rames/migration      --password-file /path/migration-password init
    ```
    `cli/relocate.php init` hanya untuk repo **state**.
-4. **Set env di tiap server lalu recreate** (bukan restart — env dibaca saat container dibuat). Dashboard: `.env` + `docker compose up -d`. Agent: wilayah operator `secrets/agent.env` + `docker compose -f docker-compose.agent.yml -p rames-agent up -d --force-recreate`.
+4. **Set env di tiap server lalu recreate** (bukan restart — env dibaca saat container dibuat). Dashboard: `.env` + `docker compose up -d`. Agent: untuk repo **volume** wilayah operator `secrets/agent.env` + `docker compose -f docker-compose.agent.yml -p rames-agent up -d --force-recreate`; untuk repo **migrasi** lebih ringkas lewat form **Restic & S3** di `/servers/{id}` (berkas `secrets/agent-restic.env`, tanpa recreate — SPECS §8m.15).
 5. **Verifikasi** sebelum menghapus konfigurasi lama: `restic snapshots` pada tiap repo, lalu tombol **Segarkan status** di `/backups` (admin) dan `docker exec rames-webman php cli/relocate.php inspect --snapshot=latest` untuk repo state.
 
 **Catatan `restic copy` lintas zone.** `restic copy` membaca **dua** repo dalam satu proses dengan satu set kredensial lingkungan; bila zone/endpoint berbeda, satu set `AWS_*` tidak bisa menunjuk dua endpoint sekaligus — jadi **tidak ada jalur langsung** memindahkan riwayat antar zone. Snapshot lama **tetap di repo lama** dan hanya bisa dibaca selama repo itu masih dikonfigurasi (atau diakses manual dari mesin yang punya kredensialnya). Praktisnya: pertahankan repo lama (read-only) sampai retensi habis, atau pulihkan snapshot lama secara manual ke volume lalu backup ulang ke repo baru. **Jangan** menghapus repo lama sebelum ada salinan yang terverifikasi.
@@ -1135,7 +1147,7 @@ token admin global — dokumentasi `/api-docs` wajib login.
 | `STATE_BACKUP_INCLUDE_DOTENV` | `true` | Sertakan `.env` dashboard (`etc/dashboard.env`); env app (`data/env/**`) **selalu** ikut |
 | `STATE_BACKUP_INCLUDE_LETSENCRYPT` | `true` | Sertakan `LETSENCRYPT_PATH` (folder `live/` berisi private key) |
 | `STATE_BACKUP_INCLUDE_APPS` | `false` | Sertakan isi `apps/` (kode hasil clone; `.git/` dikecualikan) — setara `--with-apps` |
-| `RESTIC_MIGRATION_REPOSITORY` | — | Repo restic **ketiga** untuk migrasi app antar-server (relokasi fase 4a, SPECS §8m.15) — **jangan** disamakan dengan `RESTIC_REPOSITORY`/`RESTIC_STATE_REPOSITORY`. Kosong ⇒ `cli/relocate.php migrate` menolak (exit 2). Repo harus sudah di-`init`; tidak ada subcommand `init` migrasi |
+| `RESTIC_MIGRATION_REPOSITORY` | — | Repo restic **ketiga** untuk migrasi app antar-server (relokasi fase 4a, SPECS §8m.15) — **jangan** disamakan dengan `RESTIC_REPOSITORY`/`RESTIC_STATE_REPOSITORY`. Kosong ⇒ `cli/relocate.php migrate` menolak (exit 2). Repo harus sudah di-`init` (dashboard: tombol **Inisialisasi repo**; CLI migrasi sendiri tidak punya subcommand `init`). Di agent, nilai dari form **Restic & S3** menang atas env ini |
 | `RESTIC_MIGRATION_PASSWORD_FILE` | `{proyek}/database/restic/migration-password` | Berkas passphrase repo migrasi (chmod `0600`, gitignored). **Wajib sama/dapat diakses setiap server** yang ikut migrasi (dashboard + agent sumber/target); salinan induk di luar server. Isinya **DILARANG** masuk payload job/log |
 | `MIGRATION_TIMEOUT` | `3600` | Timeout satu operasi restic migrasi (detik) |
 | `MIGRATION_IMAGE` | (kosong) | Image helper restic migrasi; kosong = `VOLUME_BACKUP_IMAGE` lalu image container dashboard |

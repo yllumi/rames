@@ -187,11 +187,15 @@ class AgentModeTest extends TestCase
      * `POST /apps/{id}/migrate` (ability `migrate` — owner/admin) dan
      * `GET /api/apps/{id}/migration/status` (polling UI) — dashboard-only:
      * preflight/spawn worker hanya ada di control plane.
+     *
+     * +2 (konfigurasi S3/restic repo migrasi): `POST /servers/{id}/restic/test`
+     * dan `POST /servers/{id}/restic/init` — admin-only, dashboard-only (agent
+     * melayani `/system/restic-config` & `/system/restic-repo` sendiri).
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 186;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 188;
 
-    /** Definisi di atas menghasilkan 192 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 192;
+    /** Definisi di atas menghasilkan 194 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 194;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [
@@ -374,6 +378,8 @@ class AgentModeTest extends TestCase
                 'POST /nginx/check',
                 'POST /system/docker-host/pool',
                 'POST /system/docker-host/prune',
+                'POST /system/restic-config',
+                'POST /system/restic-repo',
                 'POST /terminal/open',
                 'POST /terminal/run',
                 'POST /terminal/{token}/close',
@@ -575,7 +581,7 @@ class AgentModeTest extends TestCase
             $routes['pairs']['GET /healthz']->getCallback()
         );
         $this->assertCount(
-            48,
+            50,
             $routes['definitions'],
             'route agent F0 (diagnostik) + F1 (3 job + proyeksi app + preflight nama app + cancel job) + F2 (nginx)'
             . ' + F3a (log + 5 terminal)'
@@ -585,6 +591,7 @@ class AgentModeTest extends TestCase
             . ' + batas resource app agent (1 daftar service dari base compose server itu)'
             . ' + pemeliharaan host Docker (laporan, status, prune, pool = 4 route)'
             . ' + inventaris project compose server ini (1 route: fase 3 relokasi/claim)'
+            . ' + konfigurasi restic repo migrasi (2 route: terapkan konfigurasi S3/restic + probe/init repo)'
         );
     }
 

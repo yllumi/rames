@@ -379,6 +379,74 @@ class ServerViewTest extends TestCase
     }
 
     // ------------------------------------------------------------------
+    // (ix) panel Restic & S3 (view `form.php`)
+    // ------------------------------------------------------------------
+
+    /**
+     * Panel restic dirender untuk server agent (create & edit), dengan nilai
+     * rahasia **tidak pernah** masuk HTML: hanya penanda "tersimpan" dan repo
+     * aktif. Server lokal tidak menampilkan panel (konfigurasinya dari .env).
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testFormResticPanelNeverRendersSecretValues(): void
+    {
+        $server = [
+            'id' => 'vps-jakarta',
+            'name' => 'vps-jakarta',
+            'kind' => 'agent',
+            'enabled' => true,
+            'base_url' => 'https://10.0.0.12:8443',
+            'has_token' => true,
+            'tls_cert_pem' => self::SAMPLE_PEM,
+            'tls_fingerprint' => self::SAMPLE_PIN,
+            'domain' => 'contoh2.id',
+            'port_range' => ['start' => 31000, 'end' => 31999],
+            'restic' => [
+                'repository' => 's3:https://s3.example.test/rames/migration',
+                'region' => 'sg-sgp-1',
+                'has_access_key' => true,
+                'has_secret_key' => true,
+                'has_passphrase' => true,
+                'access_key_fingerprint' => 'abcd1234',
+                'passphrase_fingerprint' => 'efgh5678',
+                'updated_at' => '2026-01-01T00:00:00+00:00',
+                'synced_at' => '2026-01-01T00:05:00+00:00',
+                'sync_error' => '',
+            ],
+        ];
+
+        $html = $this->renderView('server/form.php', [
+            'server' => $server,
+            'errors' => [],
+            'isEdit' => true,
+            'active' => 'servers',
+        ]);
+
+        self::assertStringContainsString('id="server-restic-panel"', $html);
+        self::assertStringContainsString('name="restic_repository"', $html);
+        self::assertStringContainsString('s3:https://s3.example.test/rames/migration', $html);
+        self::assertStringContainsString('id="restic-test-btn"', $html);
+        self::assertStringContainsString('id="restic-init-btn"', $html);
+        self::assertStringContainsString('name="restic_clear"', $html);
+        $this->assertNoSecretLeak($html);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testFormResticPanelAbsentForLocalServer(): void
+    {
+        $html = $this->renderView('server/form.php', [
+            'server' => array_merge($this->localRow(), []),
+            'errors' => [],
+            'isEdit' => true,
+            'active' => 'servers',
+        ]);
+
+        self::assertStringNotContainsString('id="server-restic-panel"', $html);
+    }
+
+    // ------------------------------------------------------------------
     // (viii) blok bantu onboarding agent (view `form.php`)
     // ------------------------------------------------------------------
 
