@@ -788,6 +788,8 @@ App yang **sudah ter-claim** ke agent tidak bisa memakai `agentify` (itu hanya u
 - `app repo Git`: *"Direktori artefak app (…) sudah ada dan bukan clone git (tanpa remote `.git`)"* — pemeriksaan `git -C <dir> remote get-url origin` berjalan **di dalam container agent**, jadi kepemilikan direktori wajib sama dengan user container.
 - `app compose`: *"…tidak punya file compose … di server agent ini"* atau *"…bukan milik app ini (tanpa penanda kepemilikan)"* — agent menolak direktori non-kosong **tanpa** penanda `.rames-artifact.json`.
 
+> **GOTCHA** klasifikasi repo: `git -C <dir> remote get-url origin` menelusuri direktori induk, sedangkan root control plane lama biasanya berada **di dalam** repo Rames — semua direktori app akan tampak "repo". Skrip ini mensyaratkan `<dir>/.git` ada **dan** `git rev-parse --show-toplevel` menunjuk direktori itu sendiri.
+
 Skrip host (jalankan **sebagai root di host agent**, default dry-run):
 
 ```bash

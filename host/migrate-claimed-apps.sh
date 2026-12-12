@@ -114,9 +114,18 @@ resolve_owner() {
     printf '%s:%s' "$uid" "$gid"
 }
 
+# Klasifikasi WAJIB memastikan direktori itu punya repo SENDIRI.
+# `git -C <dir> remote get-url origin` saja tidak cukup: git menelusuri ke
+# direktori induk, dan root control plane lama biasanya berada DI DALAM repo
+# Rames — semua direktori app akan tampak "repo" dengan remote repo Rames.
 app_kind() {
-    local dir="$1"
-    if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    local dir="$1" top other
+    [ -d "$dir/.git" ] || { printf 'compose'; return 0; }
+    top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
+    [ -n "$top" ] || { printf 'compose'; return 0; }
+    other="$(realpath -e "$dir" 2>/dev/null || printf '%s' "$dir")"
+    top="$(realpath -e "$top" 2>/dev/null || printf '%s' "$top")"
+    if [ "$top" = "$other" ] && git -C "$dir" remote get-url origin >/dev/null 2>&1; then
         printf 'repo'
         return 0
     fi
@@ -244,7 +253,7 @@ main() {
                 run_ok=$((run_ok + 1))
             else
                 log "[WARN] $name — rsync+chown selesai, tetapi 'git -C $dst remote get-url origin' gagal DI DALAM container $CONTAINER."
-                log "       Periksa: docker exec $CONTAINER sh -lc 'git -C $dst remote -v; id'"
+                log "       Periksa: docker exec $CONTAINER sh -lc 'git -C $dst remote -v; id; ls -a $dst | head'"
                 log "       Bila 'dubious ownership': owner tujuan harus sama dengan user container (sekarang $owner)."
                 run_fail=$((run_fail + 1))
             fi
