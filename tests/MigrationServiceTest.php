@@ -5,6 +5,7 @@ namespace Tests;
 
 use app\library\Backup\BackupRegistry;
 use app\library\Backup\BackupSelection;
+use app\library\Deploy\ServerResolver;
 use app\library\Relocate\MigrationBusyException;
 use app\library\Relocate\MigrationLock;
 use app\library\Relocate\MigrationLog;
@@ -20,6 +21,9 @@ use RuntimeException;
 
 if (!defined('BASE_PATH')) {
     define('BASE_PATH', dirname(__DIR__));
+}
+if (!function_exists('app_subdomain_of')) {
+    require_once dirname(__DIR__) . '/app/functions.php';
 }
 
 /**
@@ -64,6 +68,13 @@ final class RecordingMigrationSide implements MigrationSide
     public function teardown(array $app): void
     {
         $this->calls[] = ['teardown'];
+    }
+
+    public function removeVhost(array $app): void
+    {
+        // No-op tercatat: verifikasi bahwa handover domain lama memanggil sisi
+        // sumber sebelum redirect parkir dibuat.
+        $this->calls[] = ['removeVhost', $app];
     }
 
     public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
@@ -584,6 +595,142 @@ class MigrationServiceTest extends TestCase
         $this->assertFalse($freshSelection->isScheduled('demo_data', 'srv-b'));
     }
 
+    public function testSuccessfulMigrationRebasesSubdomainFqdnToLabel(): void
+    {
+        $this->servers_(['srv-a' => 'web.appdata.id', 'srv-b' => 'tc.appdata.id']);
+        $this->app('srv-a', [
+            'subdomain' => 'wasender.web.appdata.id',
+            'ssl_status' => 'active',
+            'ssl_stage' => null,
+            'ssl_message' => null,
+            'ssl_error' => null,
+            'ssl_expires_at' => '2027-01-01T00:00:00+00:00',
+            'needs_ssl' => true,
+        ]);
+        $redirects = [];
+        $redirector = static function (
+            string $old,
+            string $new,
+            string $source,
+            string $actor,
+            bool $issueSsl,
+            bool $secure = false
+        ) use (&$redirects): array {
+            $redirects[] = compact('old', 'new', 'source', 'actor', 'issueSsl', 'secure');
+
+            return ['ok' => true, 'error' => '', 'id' => 'pd_0123456789ab'];
+        };
+
+        $summary = $this->service(null, null, null, $redirector)->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
+
+        $stored = $this->apps->find(self::APP_ID);
+        $this->assertNotNull($stored);
+        $this->assertSame('wasender', $stored['subdomain'], 'FQDN lama dinormalkan menjadi label');
+        $this->assertSame('wasender.tc.appdata.id', app_subdomain_of($stored, new ServerResolver($this->servers)));
+        $this->assertSame('disabled', $stored['ssl_status'], 'slot SSL subdomain di-reset');
+        $this->assertNull($stored['ssl_stage']);
+        $this->assertNull($stored['ssl_message']);
+        $this->assertNull($stored['ssl_error']);
+        $this->assertNull($stored['ssl_expires_at']);
+        $this->assertFalse($stored['needs_ssl']);
+
+        $this->assertCount(1, $redirects, 'redirect domain lama dibuat sekali');
+    }
+
+    public function testRedirectorReceivesOldAndNewEffectiveDomainsAfterRemovingSourceVhost(): void
+    {
+        $this->servers_(['srv-a' => 'web.appdata.id', 'srv-b' => 'tc.appdata.id']);
+        $this->app('srv-a', [
+            'subdomain' => 'wasender.web.appdata.id',
+            'ssl_status' => 'active',
+        ]);
+        $redirects = [];
+        $redirector = static function (
+            string $old,
+            string $new,
+            string $source,
+            string $actor,
+            bool $issueSsl,
+            bool $secure = false
+        ) use (&$redirects): array {
+            $redirects[] = compact('old', 'new', 'source', 'actor', 'issueSsl', 'secure');
+
+            return ['ok' => true, 'error' => '', 'id' => 'pd_0123456789ab'];
+        };
+
+        $summary = $this->service(null, null, null, $redirector)->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_DONE, $summary['status'], (string) ($summary['error'] ?? ''));
+        $this->assertCount(1, $redirects);
+        $this->assertSame('wasender.web.appdata.id', $redirects[0]['old']);
+        $this->assertSame('wasender.tc.appdata.id', $redirects[0]['new']);
+        $this->assertSame('srv-a', $redirects[0]['source']);
+        $this->assertSame('migration:' . $summary['migration_id'], $redirects[0]['actor']);
+        $this->assertTrue($redirects[0]['issueSsl'], 'SSL subdomain lama aktif ⇒ terbitkan SSL entri parkir');
+        $this->assertTrue($redirects[0]['secure'], 'domain lama ber-SSL ⇒ redirect https');
+
+        $stages = $this->sides['srv-a']->stages();
+        $this->assertContains('removeVhost', $stages, 'vhost app lama di server sumber dihapus');
+
+        // Dokumen yang dikirim ke sisi sumber masih dokumen PRA-switch.
+        foreach ($this->sides['srv-a']->calls as $call) {
+            if ($call[0] !== 'removeVhost') {
+                continue;
+            }
+            $doc = is_array($call[1] ?? null) ? $call[1] : [];
+            $this->assertSame('srv-a', $doc['server_id'] ?? null);
+            $this->assertSame('wasender.web.appdata.id', $doc['subdomain'] ?? null);
+        }
+    }
+
+    public function testFailedMigrationRollsBackSubdomainAndSkipsRedirect(): void
+    {
+        $this->servers_(['srv-a' => 'web.appdata.id', 'srv-b' => 'tc.appdata.id']);
+        $this->app('srv-a', [
+            'subdomain' => 'wasender.web.appdata.id',
+            'ssl_status' => 'active',
+            'needs_ssl' => true,
+        ]);
+        $this->sides['srv-b']->deployError = new RuntimeException('deploy target gagal (uji domain)');
+        $redirects = 0;
+        $redirector = static function (
+            string $old,
+            string $new,
+            string $source,
+            string $actor,
+            bool $issueSsl,
+            bool $secure = false
+        ) use (&$redirects): array {
+            $redirects++;
+
+            return ['ok' => true, 'error' => '', 'id' => 'pd_0123456789ab'];
+        };
+
+        $summary = $this->service(null, null, null, $redirector)->migrate([
+            'app_id' => self::APP_ID,
+            'to' => 'srv-b',
+        ]);
+
+        $this->assertSame(MigrationService::STATUS_ERROR, $summary['status']);
+        $this->assertTrue($summary['rolled_back']);
+        $this->assertSame(0, $redirects, 'migrasi gagal/rollback tidak membuat redirect');
+        $this->assertNotContains('removeVhost', $this->sides['srv-a']->stages());
+
+        $stored = $this->apps->find(self::APP_ID);
+        $this->assertNotNull($stored);
+        $this->assertSame('wasender.web.appdata.id', $stored['subdomain'], 'rollback memulihkan FQDN lama');
+        $this->assertSame('active', $stored['ssl_status']);
+        $this->assertTrue($stored['needs_ssl']);
+    }
+
     private function pullMigrationId(RecordingMigrationSide $side): string
     {
         foreach ($side->calls as $call) {
@@ -598,7 +745,8 @@ class MigrationServiceTest extends TestCase
     private function service(
         ?MigrationRepo $repo = null,
         ?BackupSelection $selection = null,
-        ?BackupRegistry $registry = null
+        ?BackupRegistry $registry = null,
+        ?callable $redirector = null
     ): MigrationService {
         return new MigrationService(
             $this->apps,
@@ -613,11 +761,15 @@ class MigrationServiceTest extends TestCase
             null,
             null,
             $selection,
-            $registry
+            $registry,
+            $redirector
         );
     }
 
-    private function servers_(): void
+    /**
+     * @param array<string,string> $domains domain server per id (kosong = fallback APP_DOMAIN)
+     */
+    private function servers_(array $domains = []): void
     {
         foreach (['srv-a', 'srv-b', 'srv-c'] as $id) {
             $this->servers->create([
@@ -625,6 +777,7 @@ class MigrationServiceTest extends TestCase
                 'name' => $id,
                 'kind' => 'agent',
                 'enabled' => true,
+                'domain' => $domains[$id] ?? '',
                 'base_url' => 'https://' . $id . '.test:8443',
                 'token' => 'agt_uji_migration_123',
                 'capabilities' => ['deploy', 'migration_push', 'migration_pull'],

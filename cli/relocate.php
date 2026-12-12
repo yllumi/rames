@@ -15,6 +15,8 @@ declare(strict_types=1);
  *   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
  *   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure] [--migration-id=<16hex>]
  *     (target `--to=local` ditolak — exit 2; dashboard bukan target deploy)
+ *   php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect]
+ *     (normalisasi subdomain FQDN lama + vhost + redirect domain parkir)
  *   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
  *     (server agent diturunkan dari bukti host/daemon sama; `--server` = validasi silang)
  *   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
@@ -39,6 +41,15 @@ declare(strict_types=1);
  * setelah switch di-rollback (server_id kembali, sumber di-start, target
  * di-teardown kecuali `--keep-target-on-failure`). `--no-data` melewati
  * push/pull data (stop sumber tetap dilakukan agar tidak dobel).
+ *
+ * `normalize-domains` (perbaikan data pasca-migrasi): record `subdomain` lama
+ * yang masih berupa FQDN turunan domain server **sumber** dinormalkan menjadi
+ * label (domain efektif mengikuti server app saat ini), slot SSL subdomain
+ * di-reset, vhost ditulis di server saat ini / dihapus di server sumber
+ * (`kind=agent`), lalu domain lama didaftarkan sebagai **Domain Parkir**
+ * redirect 301 ke domain baru (`--no-redirect` melewati langkah terakhir).
+ * Idempoten; `--dry-run` hanya mencetak rencana. Opsi/argumen salah = exit 1,
+ * `--app` tidak ada = exit 2, kegagalan nyata = exit 1.
  *
  * `agentify` (Fase 5b — kebalikan `localize`): memindahkan app **legacy scope
  * local** ke server `kind=agent` pada **host/daemon yang sama**. Server target
@@ -94,6 +105,7 @@ declare(strict_types=1);
 
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\ServerResolver;
+use app\library\Domain\DomainRepairService;
 use app\library\Relocate\AgentifyService;
 use app\library\Relocate\ClaimService;
 use app\library\Relocate\MigrationBusyException;
@@ -104,6 +116,7 @@ use app\library\Relocate\ReconcileService;
 use app\library\Relocate\StateBackup;
 use app\library\Relocate\StateRestore;
 use app\library\Relocate\StateRestic;
+use app\library\Storage\AppStore;
 
 if (PHP_SAPI !== 'cli') {
     exit(1);
@@ -134,6 +147,8 @@ Usage:
   php cli/relocate.php reconcile [--server=<id|local>] [--app=<id>] [--all] [--dry-run]
   php cli/relocate.php migrate --app=<id> --to=<server_id> [--no-data] [--dry-run] [--keep-target-on-failure] [--migration-id=<16hex>]
       (target `--to=local` ditolak — exit 2)
+  php cli/relocate.php normalize-domains [--app=<id>] [--dry-run] [--no-redirect]
+      (record subdomain FQDN lama → label; tulis/hapus vhost + redirect 301)
   php cli/relocate.php agentify --app=<id> [--server=<id>] [--dry-run]
       (server agent diturunkan dari bukti host/daemon sama; `--server` wajib cocok bila diisi)
   php cli/relocate.php localize --server=<id> [--app=<id>] [--dry-run]   (dinonaktifkan, exit 2)
@@ -142,12 +157,13 @@ Exit: 1 = opsi/argumen tidak dikenal atau kegagalan; 2 = konfigurasi kurang
       (mis. --server wajib, repo state belum dikonfigurasi, reconcile tanpa
       --server/--app/--all, target migrate `local` / `localize` tidak
       didukung, agentify pada app non-legacy / app tidak ada / bukti
-      host-daemon tidak cocok, server tak dikenal).
+      host-daemon tidak cocok, normalize-domains dengan --app tidak ada,
+      server tak dikenal).
 
 TXT;
 
 $mode = (string) ($argv[1] ?? '');
-if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate', 'agentify', 'localize'], true)) {
+if (!in_array($mode, ['backup', 'init', 'inspect', 'restore', 'claim', 'inventory', 'reconcile', 'migrate', 'agentify', 'localize', 'normalize-domains'], true)) {
     $err($usage);
     exit(1);
 }
@@ -162,6 +178,7 @@ $json = in_array('--json', $options, true);
 $all = in_array('--all', $options, true);
 $noData = in_array('--no-data', $options, true);
 $keepTargetOnFailure = in_array('--keep-target-on-failure', $options, true);
+$noRedirect = in_array('--no-redirect', $options, true);
 $dotenv = 'merge';
 $snapshot = null;
 $serverId = '';
@@ -182,7 +199,7 @@ foreach ($options as $option) {
     } elseif (str_starts_with($option, '--migration-id=')) {
         $migrationId = trim(substr($option, strlen('--migration-id=')));
     } elseif (str_starts_with($option, '--')) {
-        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure', '--all'], true)) {
+        if (!in_array($option, ['--dry-run', '--with-apps', '--no-dotenv', '--no-letsencrypt', '--force', '--json', '--no-data', '--keep-target-on-failure', '--all', '--no-redirect'], true)) {
             $err('Opsi tidak dikenal: ' . $option);
             $err($usage);
             exit(1);
@@ -792,6 +809,71 @@ switch ($mode) {
 
         // Kegagalan per app adalah kegagalan perintah (skipped bukan kegagalan).
         if (($summary['failed'] ?? []) !== []) {
+            exit(1);
+        }
+        break;
+
+    case 'normalize-domains':
+        // `--app` menunjuk record yang tidak ada ⇒ kesalahan konfigurasi (exit
+        // 2), bukan kegagalan perbaikan. Diperiksa di sini supaya service tetap
+        // bisa dipakai pemanggil lain tanpa ketergantungan exit code CLI.
+        if ($claimedAppId !== '' && (new AppStore())->find($claimedAppId) === null) {
+            $err('App tidak ditemukan: ' . $claimedAppId . '.');
+            exit(2);
+        }
+
+        $repairSummary = null;
+        $runGuarded(static function () use ($claimedAppId, $dryRun, $noRedirect, &$repairSummary): void {
+            $repairSummary = (new DomainRepairService())->repair([
+                'app_id' => $claimedAppId,
+                'dry_run' => $dryRun,
+                'no_redirect' => $noRedirect,
+            ]);
+        });
+
+        /** @var array<string,mixed> $summary */
+        $summary = is_array($repairSummary) ? $repairSummary : [];
+        $plans = is_array($summary['plans'] ?? null) ? $summary['plans'] : [];
+
+        $out('normalisasi: ' . ($claimedAppId !== '' ? 'app ' . $claimedAppId : 'semua app')
+            . ($dryRun ? ' (dry-run)' : ''));
+        if ($plans === []) {
+            $out('hasil      : (tidak ada record subdomain FQDN lama yang perlu dinormalisasi)');
+        }
+        foreach ($plans as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $out(sprintf(
+                '%-10s : %s — %s → %s',
+                !empty($row['applied']) ? 'ok' : 'rencana',
+                (string) ($row['name'] ?? '') !== '' ? (string) $row['name'] : (string) ($row['app_id'] ?? ''),
+                (string) ($row['old'] ?? '-'),
+                (string) ($row['new'] ?? '-')
+            ));
+            foreach ((array) ($row['actions'] ?? []) as $action) {
+                if (is_string($action) && $action !== '') {
+                    $out('           - ' . $action);
+                }
+            }
+            $redirect = is_array($row['redirect'] ?? null) ? $row['redirect'] : null;
+            if ($redirect !== null) {
+                $out('           redirect : ' . (!empty($redirect['ok']) ? 'ok' : 'gagal')
+                    . (trim((string) ($redirect['id'] ?? '')) !== '' ? ' (' . (string) $redirect['id'] . ')' : '')
+                    . (trim((string) ($redirect['error'] ?? '')) !== ''
+                        ? ' — ' . (string) $redirect['error']
+                        : ''));
+            }
+        }
+
+        foreach ((array) ($summary['warnings'] ?? []) as $warning) {
+            if (is_string($warning) && $warning !== '') {
+                $err('warning    : ' . $warning);
+            }
+        }
+
+        if (($summary['ok'] ?? true) !== true) {
+            $err('error      : ' . (string) ($summary['error'] ?? 'normalisasi domain gagal'));
             exit(1);
         }
         break;

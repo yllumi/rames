@@ -40,6 +40,11 @@ final class AgentMigrationSide implements MigrationSide
         $this->agent->teardown($app);
     }
 
+    public function removeVhost(array $app): void
+    {
+        $this->agent->removeNginxConfig($app);
+    }
+
     public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
         $result = $this->agent->migrationPush($app, $migrationId, $includeFiles, $logger, $includeVolumes, $includeAppDir);

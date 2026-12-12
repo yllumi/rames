@@ -230,6 +230,13 @@ final class AgentifyRecordingSide implements MigrationSide
         $this->track('side:teardown');
     }
 
+    public function removeVhost(array $app): void
+    {
+        // No-op tercatat (kontrak MigrationSide baru).
+        $this->calls[] = ['removeVhost', $app];
+        $this->track('side:removeVhost');
+    }
+
     public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
         $this->calls[] = ['push', $migrationId, $includeFiles, $includeVolumes, $includeAppDir];

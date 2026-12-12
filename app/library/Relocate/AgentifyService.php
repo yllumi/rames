@@ -4,24 +4,13 @@ declare(strict_types=1);
 namespace app\library\Relocate;
 
 use app\library\Agent\AgentClient;
-use app\library\Agent\AgentError;
 use app\library\Backup\BackupRegistry;
 use app\library\Backup\BackupSelection;
 use app\library\Deploy\AgentDeployer;
-use app\library\Deploy\AppDirectory;
-use app\library\Deploy\ComposeSource;
-use app\library\Deploy\ContainerNames;
-use app\library\Deploy\DeployWorkerLauncher;
-use app\library\Deploy\PlacementPolicy;
-use app\library\Deploy\PortOverrides;
 use app\library\Deploy\ServerResolver;
-use app\library\Docker\AppPorts;
 use app\library\Docker\DockerClient;
-use app\library\Domain\AppDomains;
 use app\library\Storage\AppStore;
-use app\library\Storage\JsonStore;
 use app\library\Storage\ServerStore;
-use app\library\Update\AgentVersionGate;
 use Closure;
 use InvalidArgumentException;
 use RuntimeException;
@@ -69,7 +58,10 @@ use RuntimeException;
  *
  * Tanpa secret di ringkasan/rekaman/log: hanya nama app/container/volume dan
  * nomor port. Instance (path store/lock/log dapat di-override) untuk tes;
- * tanpa state lintas-request.
+ * tanpa state lintas-request. Kelas ini adalah mediator alur; klaster preflight
+ * ada di {@see AgentifyProof}, port di {@see AgentifyPorts}, efek samping
+ * switch/rollback di {@see AgentifyRollback}, rekaman/progres di
+ * {@see AgentifyProgress}, dan remap metadata backup di {@see AgentifyState}.
  */
 final class AgentifyService
 {
@@ -208,8 +200,10 @@ final class AgentifyService
             throw new InvalidArgumentException('App tidak ditemukan di dashboard ini: ' . $appId . '.');
         }
 
+        $proof = $this->proof();
+        $progress = $this->progressService();
         $name = trim((string) ($app['name'] ?? ''));
-        $this->assertLegacyManaged($app);
+        $proof->assertLegacyManaged($app);
 
         // Guard sibuk **sebelum** I/O apa pun (termasuk HTTP agent/dry-run).
         $busy = RelocationSupport::busyReason($app);
@@ -221,19 +215,19 @@ final class AgentifyService
 
         $this->repo()->assertConfigured();
 
-        $target = $this->resolveTarget($app, $requestedServer);
+        $target = $proof->resolveTarget($app, $requestedServer);
         $server = $target['server'];
         $serverId = (string) ($server['id'] ?? '');
-        $this->assertCapable($server);
-        $this->assertServerAvailable($app, $serverId);
-        $this->assertBindsMovable($app);
+        $proof->assertCapable($server);
+        $proof->assertServerAvailable($app, $serverId);
+        $proof->assertBindsMovable($app);
 
-        $plan = $this->planPorts($app, $server, $serverId);
+        $plan = $this->ports()->planPorts($app, $server, $serverId);
         $warnings = array_merge($target['warnings'], $plan['warnings']);
         $summary['warnings'] = $warnings;
 
         if ($dryRun) {
-            $this->logLine('plan', 'Rencana agentify "' . $name . '" ke server ' . $serverId . ' (dry-run) — tidak ada yang ditulis/dihapus.');
+            $progress->logLine('plan', 'Rencana agentify "' . $name . '" ke server ' . $serverId . ' (dry-run) — tidak ada yang ditulis/dihapus.');
 
             $summary['agentified'][] = [
                 'app' => $appId,
@@ -266,7 +260,7 @@ final class AgentifyService
         }
 
         try {
-            $result = $this->agentifyOne($app, $server, $target['proof'], $plan, $warnings);
+            $result = $this->agentifyOne($app, $server, $target['proof'], $plan, $warnings, $progress);
             if (($result['failed'] ?? false) === true) {
                 $summary['failed'][] = [
                     'app' => $appId,
@@ -307,8 +301,14 @@ final class AgentifyService
      * @param array<int,string>   $warnings
      * @return array<string,mixed>
      */
-    private function agentifyOne(array $app, array $server, array $proof, array $plan, array $warnings): array
-    {
+    private function agentifyOne(
+        array $app,
+        array $server,
+        array $proof,
+        array $plan,
+        array $warnings,
+        AgentifyProgress $progress,
+    ): array {
         $appId = (string) $app['id'];
         $name = trim((string) ($app['name'] ?? ''));
         $serverId = (string) ($server['id'] ?? '');
@@ -331,7 +331,11 @@ final class AgentifyService
             'warnings' => $warnings,
             'rolled_back' => false,
         ];
-        $this->writeRecord($runId, $record);
+        $progress->writeRecord($runId, $record);
+
+        $ports = $this->ports();
+        $rollbacks = $this->rollbacks($progress);
+        $stateService = $this->stateService();
 
         $localSide = $this->localSide !== null ? ($this->localSide)($app) : new LocalMigrationSide();
         $agentSide = $this->agentSide !== null
@@ -345,40 +349,40 @@ final class AgentifyService
         $switched = false;
 
         try {
-            $this->step($runId, 'stop', 'Menghentikan app "' . $name . '" di server lokal ...', $record);
+            $progress->step($runId, 'stop', 'Menghentikan app "' . $name . '" di server lokal ...', $record);
             $localSide->stop($app);
             $stopped = true;
 
-            $this->step($runId, 'push', 'Mengirim snapshot seluruh direktori app (tanpa named volume) ke repo migrasi ...', $record);
-            $snapshots = $localSide->pushData($app, $runId, true, $this->progressLogger($runId), false, true);
+            $progress->step($runId, 'push', 'Mengirim snapshot seluruh direktori app (tanpa named volume) ke repo migrasi ...', $record);
+            $snapshots = $localSide->pushData($app, $runId, true, $progress->progressLogger($runId), false, true);
             RelocationSupport::assertFilesTransferred(
                 is_array($snapshots['files'] ?? null) ? $snapshots['files'] : [],
                 'push',
                 'Periksa repo restic migrasi dan direktori app lokal lalu ulangi agentify.'
             );
             $record['snapshots'] = $snapshots;
-            $this->writeRecord($runId, $record);
+            $progress->writeRecord($runId, $record);
 
-            $this->step($runId, 'switch', 'Memindahkan app ke server agent ' . $serverId . ' ...', $record);
-            $this->switchToServer($appId, $serverId, $runId);
+            $progress->step($runId, 'switch', 'Memindahkan app ke server agent ' . $serverId . ' ...', $record);
+            $rollbacks->switchToServer($appId, $serverId, $runId);
             $switched = true;
 
-            $this->step($runId, 'containers', 'Menghapus container project lokal (volume dipertahankan) ...', $record);
+            $progress->step($runId, 'containers', 'Menghapus container project lokal (volume dipertahankan) ...', $record);
             RelocationSupport::removeProjectContainers($this->docker(), $name);
 
             // Rencana port dihitung ulang di dalam lock (sumber: dokumen app
             // sebelum switch agar metadata/protokol port tidak hilang) memakai
             // port terpakai scope server agent yang terbaru.
-            $applyPlan = $this->planPorts($app, $server, $serverId);
+            $applyPlan = $ports->planPorts($app, $server, $serverId);
             $warnings = array_merge($warnings, $applyPlan['warnings']);
             $record['warnings'] = $warnings;
 
-            $this->step($runId, 'ports', 'Mengalokasikan host port dari rentang server agent ' . $serverId . ' ...', $record);
-            $deployDoc = $this->writeAgentPorts($appId, $applyPlan['ports'], $record);
+            $progress->step($runId, 'ports', 'Mengalokasikan host port dari rentang server agent ' . $serverId . ' ...', $record);
+            $deployDoc = $ports->writeAgentPorts($appId, $applyPlan['ports'], $record);
             $record['plan']['ports'] = is_array($deployDoc['host_ports'] ?? null) ? $deployDoc['host_ports'] : [];
 
-            $this->step($runId, 'pull', 'Memulihkan seluruh direktori app di server agent ...', $record);
-            $pulled = $agentSide->pullData($deployDoc, $runId, true, $this->progressLogger($runId), false, true);
+            $progress->step($runId, 'pull', 'Memulihkan seluruh direktori app di server agent ...', $record);
+            $pulled = $agentSide->pullData($deployDoc, $runId, true, $progress->progressLogger($runId), false, true);
             RelocationSupport::assertFilesTransferred(
                 is_array($pulled['files'] ?? null) ? $pulled['files'] : [],
                 'pull',
@@ -386,11 +390,11 @@ final class AgentifyService
                 . 'perbarui kode agent di server itu lalu ulangi agentify.'
             );
 
-            $this->step($runId, 'deploy', 'Deploy app di server agent ' . $serverId . ' ...', $record);
-            $patch = $agentSide->deploy($deployDoc, $this->progressLogger($runId));
+            $progress->step($runId, 'deploy', 'Deploy app di server agent ' . $serverId . ' ...', $record);
+            $patch = $agentSide->deploy($deployDoc, $progress->progressLogger($runId));
             $agentDoc = RelocationSupport::applyState($this->apps(), $appId, $deployDoc, $patch);
 
-            $this->step($runId, 'verify', 'Memverifikasi container & menarik state agent ...', $record);
+            $progress->step($runId, 'verify', 'Memverifikasi container & menarik state agent ...', $record);
             $state = $agentSide->state($agentDoc);
             if ($state !== []) {
                 $agentDoc = RelocationSupport::applyState($this->apps(), $appId, $agentDoc, $state);
@@ -410,18 +414,18 @@ final class AgentifyService
             }
             $agentDoc = $this->apps()->find($appId) ?? $agentDoc;
 
-            $this->step($runId, 'backup', 'Memindahkan entri backup ke scope server agent ...', $record);
-            $backupWarnings = $this->remapBackups($serverId, $appId, $name, $proof['volumes']);
+            $progress->step($runId, 'backup', 'Memindahkan entri backup ke scope server agent ...', $record);
+            $backupWarnings = $stateService->remapBackups($serverId, $appId, $name, $proof['volumes']);
             $warnings = array_merge($warnings, $backupWarnings);
             $record['warnings'] = $warnings;
 
-            $this->progress($runId, 'done', 'App "' . $name . '" berhasil dipindahkan ke server agent ' . $serverId . '.');
+            $progress->progress($runId, 'done', 'App "' . $name . '" berhasil dipindahkan ke server agent ' . $serverId . '.');
 
             $record['status'] = self::STATUS_DONE;
             $record['server_id'] = $serverId;
             $record['warnings'] = $warnings;
             $record['finished_at'] = date('c');
-            $this->writeRecord($runId, $record);
+            $progress->writeRecord($runId, $record);
 
             return [
                 'row' => [
@@ -442,7 +446,7 @@ final class AgentifyService
             ];
         } catch (\Throwable $e) {
             $error = RelocationSupport::errorText($e);
-            $this->progress($runId, 'error', $error);
+            $progress->progress($runId, 'error', $error);
 
             if (!$switched) {
                 if ($stopped) {
@@ -455,7 +459,7 @@ final class AgentifyService
             } else {
                 $warnings = array_merge(
                     $warnings,
-                    $this->rollback($appId, $server, $name, $previous, $previousComposeFiles, $proof['volumes'], $localSide, $runId)
+                    $rollbacks->rollback($appId, $server, $name, $previous, $previousComposeFiles, $proof['volumes'], $localSide, $runId)
                 );
             }
 
@@ -465,7 +469,7 @@ final class AgentifyService
             $record['warnings'] = $warnings;
             $record['rolled_back'] = $switched;
             $record['finished_at'] = date('c');
-            $this->writeRecord($runId, $record);
+            $progress->writeRecord($runId, $record);
 
             return [
                 'failed' => true,
@@ -473,658 +477,6 @@ final class AgentifyService
                 'error' => $error,
                 'warnings' => $warnings,
             ];
-        }
-    }
-
-    /**
-     * Rollback setelah `server_id` dipindahkan: kembalikan record + metadata
-     * lama, bersihkan container agent **tanpa volume**, deploy + start lokal,
-     * lalu tarik state lokal.
-     *
-     * @param array<string,mixed>    $previous            snapshot state sebelum switch
-     * @param array<int,string>|null $previousComposeFiles daftar compose_files lama
-     * @param array<int,string>      $proofVolumes        volume project (fallback bukti)
-     * @return array<int,string> warning tambahan
-     */
-    private function rollback(
-        string $appId,
-        array $server,
-        string $name,
-        array $previous,
-        ?array $previousComposeFiles,
-        array $proofVolumes,
-        MigrationSide $localSide,
-        string $runId,
-    ): array {
-        $warnings = [];
-        $this->progress($runId, 'rollback', 'Rollback: mengembalikan app ke server lokal ...');
-
-        $reverted = $this->apps()->update($appId, static function (array &$row) use ($previous, $previousComposeFiles): void {
-            $row['server_id'] = ServerStore::LOCAL_ID;
-            foreach (RelocationSupport::STATE_FIELDS as $field) {
-                unset($row[$field]);
-            }
-            unset($row['host_ports']);
-            foreach ($previous as $field => $value) {
-                $row[$field] = $value;
-            }
-            if ($previousComposeFiles !== null) {
-                $row['compose_files'] = $previousComposeFiles;
-            }
-            $row['stage'] = self::STAGE_ROLLBACK;
-            $row['message'] = 'Rollback agentify: memulihkan app di server lokal ...';
-        });
-
-        $warnings = array_merge($warnings, $this->removeAgentContainers($server, $reverted, $proofVolumes, $runId));
-
-        try {
-            $this->progress($runId, 'rollback', 'Deploy ulang app di server lokal ...');
-            $patch = $localSide->deploy($reverted, $this->progressLogger($runId));
-            $reverted = RelocationSupport::applyState($this->apps(), $appId, $reverted, $patch);
-        } catch (\Throwable $e) {
-            $warnings[] = 'Deploy ulang di server lokal gagal: ' . RelocationSupport::errorText($e);
-        }
-
-        try {
-            $localSide->start($reverted);
-        } catch (\Throwable $e) {
-            $warnings[] = 'App lokal gagal dijalankan kembali: ' . RelocationSupport::errorText($e);
-        }
-
-        try {
-            $doc = $localSide->state($reverted);
-            if ($doc === []) {
-                $doc = RelocationSupport::engineState($this->docker(), $name, $reverted);
-            }
-            if ($doc !== []) {
-                $reverted = RelocationSupport::applyState($this->apps(), $appId, $reverted, $doc);
-            }
-        } catch (\Throwable $e) {
-            $warnings[] = 'State app lokal belum tersalin setelah rollback: ' . RelocationSupport::errorText($e);
-            $this->apps()->update($appId, static function (array &$row): void {
-                $row['status'] = 'unknown';
-                $row['stage'] = self::STAGE_ROLLBACK;
-            });
-        }
-
-        return $warnings;
-    }
-
-    /**
-     * Bersihkan container app di server agent **tanpa menghapus volume**.
-     *
-     * Implementasi bawaan memakai `AgentDeployer::teardown()` dengan daftar
-     * volume project **saat ini** sebagai `preserve_volumes` — daftar itu
-     * dibaca ulang tepat sebelum teardown agar volume yang baru dibuat deploy
-     * pun tidak pernah ikut dihapus. Bila daftar volume tidak terbaca, teardown
-     * **tidak** dijalankan (lebih aman meninggalkan container daripada
-     * menebak volume mana yang boleh dihapus).
-     *
-     * @param array<int,string> $proofVolumes volume project hasil bukti host
-     * @return array<int,string> warning
-     */
-    private function removeAgentContainers(array $server, array $app, array $proofVolumes, string $runId): array
-    {
-        $name = trim((string) ($app['name'] ?? ''));
-
-        if ($this->agentTeardown !== null) {
-            try {
-                ($this->agentTeardown)($server, $app, $proofVolumes);
-            } catch (\Throwable $e) {
-                return ['Container agent tidak bisa dibersihkan otomatis: ' . RelocationSupport::errorText($e)];
-            }
-
-            return [];
-        }
-
-        try {
-            $agent = $this->agentFor($server);
-            // Gabungkan volume bukti + volume yang dilaporkan saat ini: daftar
-            // laporan bisa terpotong, sedangkan volume bukti pernah ada sebelum
-            // pemindahan. Semua nama dipertahankan (tidak ada yang dihapus).
-            $volumes = array_values(array_unique(array_merge(
-                array_map('strval', $proofVolumes),
-                $agent->getProjectVolumes($name)
-            )));
-        } catch (\Throwable $e) {
-            return [
-                'Container agent "' . $name . '" tidak dibersihkan otomatis: daftar volume project tidak terbaca ('
-                . RelocationSupport::errorText($e) . ') — bersihkan manual tanpa menghapus volume.',
-            ];
-        }
-
-        try {
-            $this->progress($runId, 'rollback', 'Membersihkan container app di server agent (volume dipertahankan) ...');
-            // `preserve_volumes` = SELURUH volume project saat ini → tidak ada
-            // volume yang dihapus, termasuk volume yang baru dibuat deploy.
-            $agent->teardown($app, $volumes);
-        } catch (\Throwable $e) {
-            return ['Container agent tidak bisa dibersihkan otomatis: ' . RelocationSupport::errorText($e)];
-        }
-
-        return [];
-    }
-
-    /**
-     * Pindahkan `server_id` ke agent + reset state turunan (atomik). Metadata
-     * (`container_prefix`, `primary_*`, subdomain/domain, SSL, limits, env,
-     * repo_url) tidak disentuh.
-     *
-     * @return array<string,mixed> dokumen app setelah switch
-     */
-    private function switchToServer(string $appId, string $serverId, string $runId): array
-    {
-        return $this->apps()->update($appId, static function (array &$row) use ($serverId, $runId): void {
-            $row['server_id'] = $serverId;
-            $row['status'] = 'unknown';
-            $row['stage'] = self::STAGE;
-            $row['message'] = 'Pemindahan app ke server agent berjalan (agentify ' . $runId . ') — downtime terjadwal.';
-            $row['error'] = null;
-            $row['containers'] = [];
-            unset($row['host_ports']);
-        });
-    }
-
-    /**
-     * Tulis metadata port agent (`compose_files` + `host_ports`) hasil alokasi.
-     *
-     * Agent membangkitkan override port dari `host_ports` lewat
-     * `AgentArtifactPackager`, jadi host ini **tidak** menulis berkas override
-     * untuk app agent.
-     *
-     * @param array<int,array<string,mixed>> $ports
-     * @param array<string,mixed>            $record (by ref)
-     * @return array<string,mixed>
-     */
-    private function writeAgentPorts(string $appId, array $ports, array &$record): array
-    {
-        $app = $this->apps()->find($appId);
-        if ($app === null) {
-            throw new RuntimeException('App hilang dari store saat menyiapkan port server agent.');
-        }
-
-        $files = RelocationSupport::agentComposeFiles($app, $ports);
-
-        $updated = $this->apps()->update($appId, static function (array &$row) use ($files, $ports): void {
-            $row['compose_files'] = $files;
-            if ($ports === []) {
-                unset($row['host_ports']);
-            } else {
-                $row['host_ports'] = $ports;
-            }
-        });
-
-        $record['steps'][] = [
-            'at' => date('c'),
-            'stage' => 'ports',
-            'message' => 'Host port server agent: ' . ($ports === []
-                ? '(tanpa port terpublish)'
-                : implode(', ', array_map(
-                    static fn (array $port): string => (string) $port['host'] . '→' . (string) $port['container'],
-                    $ports
-                ))),
-        ];
-        $this->writeRecord((string) $record['id'], $record);
-
-        return $updated;
-    }
-
-    /**
-     * Rencana host port dari rentang server agent — **read-only** (aman untuk
-     * `--dry-run`).
-     *
-     * @param array<string,mixed> $app
-     * @param array<string,mixed> $server
-     * @return array{rows:array<int,array<string,mixed>>,ports:array<int,array<string,mixed>>,warnings:array<int,string>}
-     */
-    private function planPorts(array $app, array $server, string $serverId): array
-    {
-        $name = trim((string) ($app['name'] ?? ''));
-        $warnings = [];
-        $dir = AppDirectory::of($app, $this->appsPath);
-        $hasDir = $dir !== '' && $dir !== '/' && is_dir($dir);
-
-        $rows = [];
-        if ($hasDir) {
-            $rows = PortOverrides::rows(
-                $app,
-                $dir,
-                array_values(array_map('strval', (array) ($app['compose_files'] ?? [])))
-            );
-        }
-        if ($rows === []) {
-            $rows = RelocationSupport::rowsFromAppPorts($app);
-            if ($rows !== []) {
-                $warnings[] = $hasDir
-                    ? $name . ': compose tidak memuat port — rencana port memakai metadata/state lokal.'
-                    : $name . ': direktori app tidak ditemukan — rencana port memakai metadata/state lokal.';
-            }
-        }
-        if ($rows === []) {
-            return ['rows' => [], 'ports' => [], 'warnings' => $warnings];
-        }
-
-        $used = AppPorts::usedOn($this->apps()->all(), $serverId);
-        try {
-            $rows = RelocationSupport::allocatePorts($rows, $server, $used);
-        } catch (RuntimeException $e) {
-            throw new InvalidArgumentException(
-                'Rentang port server agent tidak bisa dipakai untuk rencana port: '
-                . RelocationSupport::errorText($e),
-                0,
-                $e
-            );
-        }
-
-        return [
-            'rows' => $rows,
-            'ports' => RelocationSupport::metadataFromRows($rows),
-            'warnings' => $warnings,
-        ];
-    }
-
-    /**
-     * Bukti host/daemon sama + pemilihan server agent target.
-     *
-     * @param array<string,mixed> $app
-     * @return array{server:array<string,mixed>,proof:array{containers:array<int,string>,volumes:array<int,string>},warnings:array<int,string>}
-     * @throws InvalidArgumentException tidak ada kandidat/bukti tidak cocok
-     * @throws RuntimeException Engine/agent tidak bisa dibaca (galat konektivitas)
-     */
-    private function resolveTarget(array $app, string $requestedServer): array
-    {
-        $name = trim((string) ($app['name'] ?? ''));
-        $proof = $this->localProof($app);
-
-        if ($requestedServer !== '') {
-            if ($requestedServer === ServerStore::LOCAL_ID) {
-                throw new InvalidArgumentException(
-                    'Server "local" tidak bisa menjadi target agentify — pilih server agent.'
-                );
-            }
-            $server = $this->agentServer($requestedServer);
-            $remote = $this->agentVolumes($server, $name);
-            $this->assertVolumeProof($name, $proof['volumes'], $remote);
-
-            return ['server' => $server, 'proof' => $proof, 'warnings' => []];
-        }
-
-        $agents = [];
-        foreach ($this->resolver()->all() as $server) {
-            if (strtolower(trim((string) ($server['kind'] ?? ''))) !== 'agent') {
-                continue;
-            }
-            if (!ServerResolver::isEnabled($server)) {
-                continue;
-            }
-            $agents[] = $server;
-        }
-        if ($agents === []) {
-            throw new InvalidArgumentException(
-                'Tidak ada server agent aktif di registry — tambahkan/aktifkan server agent yang menunjuk '
-                . 'daemon Docker host ini terlebih dahulu.'
-            );
-        }
-
-        $matches = [];
-        $mismatches = [];
-        $errors = [];
-        foreach ($agents as $server) {
-            $serverId = (string) ($server['id'] ?? '');
-            try {
-                $remote = $this->agentVolumes($server, $name);
-                if (self::sameNames($proof['volumes'], $remote)) {
-                    $matches[] = $server;
-                } else {
-                    $mismatches[] = $serverId;
-                }
-            } catch (\Throwable $e) {
-                $errors[] = ['server' => $serverId, 'message' => RelocationSupport::errorText($e)];
-            }
-        }
-
-        if (count($matches) === 1) {
-            return ['server' => $matches[0], 'proof' => $proof, 'warnings' => []];
-        }
-        if (count($matches) > 1) {
-            $ids = array_map(
-                static fn (array $server): string => (string) ($server['id'] ?? ''),
-                $matches
-            );
-            throw new InvalidArgumentException(
-                'Lebih dari satu server agent menunjuk daemon/host yang sama (' . implode(', ', $ids)
-                . ') — pilih target eksplisit dengan `--server=<id>`.'
-            );
-        }
-
-        if ($errors !== []) {
-            $first = $errors[0];
-            throw new RuntimeException(
-                'Gagal menghubungi server agent untuk bukti host/daemon: server ' . $first['server']
-                . ' — ' . $first['message']
-            );
-        }
-
-        throw new InvalidArgumentException(
-            'Tidak ada server agent yang menunjuk daemon/host yang sama untuk app "' . $name . '"'
-            . ($mismatches !== [] ? ' (kandidat: ' . implode(', ', $mismatches) . ')' : '')
-            . ' — bukan host/daemon yang sama atau volume/container tidak cocok dengan Docker host ini.'
-        );
-    }
-
-    /**
-     * Bukti sisi lokal: nama container Engine == `containers[].container_name`
-     * state app, dan daftar volume project lokal.
-     *
-     * @param array<string,mixed> $app
-     * @return array{containers:array<int,string>,volumes:array<int,string>}
-     */
-    private function localProof(array $app): array
-    {
-        $name = trim((string) ($app['name'] ?? ''));
-        if ($name === '') {
-            throw new InvalidArgumentException('App tanpa nama — bukti host/daemon tidak bisa dijalankan.');
-        }
-
-        try {
-            $rows = $this->docker()->listContainersForProject($name);
-        } catch (\Throwable $e) {
-            throw new RuntimeException(
-                'Gagal membaca container project "' . $name . '" dari Docker Engine host ini: '
-                . RelocationSupport::errorText($e),
-                0,
-                $e
-            );
-        }
-
-        $localNames = [];
-        foreach ($rows as $row) {
-            $container = RelocationSupport::containerNameOf($row);
-            if ($container !== '') {
-                $localNames[$container] = $container;
-            }
-        }
-        $localNames = array_values($localNames);
-        sort($localNames, SORT_STRING);
-        if ($localNames === []) {
-            throw new InvalidArgumentException(
-                'Tidak ada container project "' . $name . '" di Docker Engine host ini — app tidak sedang berjalan '
-                . 'sebagai app lokal yang bisa dipindahkan.'
-            );
-        }
-
-        $stateNames = [];
-        foreach ((array) ($app['containers'] ?? []) as $container) {
-            if (!is_array($container)) {
-                continue;
-            }
-            $containerName = is_scalar($container['container_name'] ?? null)
-                ? trim((string) $container['container_name'])
-                : '';
-            if ($containerName !== '') {
-                $stateNames[$containerName] = $containerName;
-            }
-        }
-        $stateNames = array_values($stateNames);
-        sort($stateNames, SORT_STRING);
-        if ($stateNames === []) {
-            throw new InvalidArgumentException(
-                'State app "' . $name . '" tidak memuat nama container — bukti host/daemon tidak bisa diambil.'
-            );
-        }
-        if ($localNames !== $stateNames) {
-            throw new InvalidArgumentException(
-                'Nama container project "' . $name . '" tidak cocok antara Docker Engine host ini ('
-                . implode(', ', $localNames) . ') dan state app (' . implode(', ', $stateNames)
-                . ') — bukan app lokal yang state-nya sinkron; jalankan reconcile lebih dulu.'
-            );
-        }
-
-        try {
-            $volumeRows = $this->docker()->listVolumesForProject($name);
-        } catch (\Throwable $e) {
-            throw new RuntimeException(
-                'Gagal membaca volume project "' . $name . '" dari Docker Engine host ini: '
-                . RelocationSupport::errorText($e),
-                0,
-                $e
-            );
-        }
-        $volumes = [];
-        foreach ($volumeRows as $row) {
-            $volume = is_array($row) ? trim((string) ($row['Name'] ?? '')) : '';
-            if ($volume !== '') {
-                $volumes[$volume] = $volume;
-            }
-        }
-        $volumes = array_values($volumes);
-        sort($volumes, SORT_STRING);
-
-        return ['containers' => $localNames, 'volumes' => $volumes];
-    }
-
-    /**
-     * Daftar volume project yang dilaporkan server agent (galat konektivitas
-     * dilempar apa adanya dengan sumbernya, bukan disamarkan mismatch).
-     *
-     * @param array<string,mixed> $server
-     * @return array<int,string>
-     */
-    private function agentVolumes(array $server, string $project): array
-    {
-        try {
-            return $this->agentFor($server)->getProjectVolumes($project);
-        } catch (\Throwable $e) {
-            $serverId = (string) ($server['id'] ?? '');
-            throw new RuntimeException(
-                'Gagal membaca volume project "' . $project . '" dari server agent ' . $serverId . ': '
-                . AgentError::sanitizeForServer(RelocationSupport::errorText($e), $server),
-                0,
-                $e
-            );
-        }
-    }
-
-    /**
-     * @param array<int,string> $local
-     * @param array<int,string> $remote
-     * @throws InvalidArgumentException daftar volume tidak cocok
-     */
-    private function assertVolumeProof(string $name, array $local, array $remote): void
-    {
-        if (self::sameNames($local, $remote)) {
-            return;
-        }
-
-        throw new InvalidArgumentException(
-            'Daftar volume project "' . $name . '" tidak cocok antara Docker host ini ('
-            . ($local === [] ? 'kosong' : implode(', ', $local)) . ') dan server agent ('
-            . ($remote === [] ? 'kosong' : implode(', ', $remote)) . ') — bukan host/daemon yang sama atau '
-            . 'volume/container tidak cocok.'
-        );
-    }
-
-    /**
-     * @param array<int,string> $left
-     * @param array<int,string> $right
-     */
-    private static function sameNames(array $left, array $right): bool
-    {
-        $left = array_values(array_unique(array_map('strval', $left)));
-        $right = array_values(array_unique(array_map('strval', $right)));
-        sort($left, SORT_STRING);
-        sort($right, SORT_STRING);
-
-        return $left === $right;
-    }
-
-    /**
-     * Prasyarat app: legacy local + origin managed (penolakan sama dengan
-     * `migrate`).
-     *
-     * @param array<string,mixed> $app
-     * @throws InvalidArgumentException
-     */
-    private function assertLegacyManaged(array $app): void
-    {
-        if (!PlacementPolicy::isLegacyLocal($app)) {
-            throw new InvalidArgumentException(
-                'App "' . trim((string) ($app['name'] ?? ($app['id'] ?? '?'))) . '" bukan app legacy scope local '
-                . '(server_id=' . AppStore::serverIdOf($app) . ') — `agentify` hanya untuk app di server lokal.'
-            );
-        }
-        if (AppDirectory::isFolder($app)) {
-            throw new InvalidArgumentException(
-                'App mode folder project (origin=folder) memakai folder milik host ini — tidak bisa di-agentify.'
-            );
-        }
-        if (ComposeSource::isImported($app)) {
-            throw new InvalidArgumentException(
-                'App hasil impor project compose eksternal (origin=imported) tidak dikelola Rames — tidak bisa di-agentify.'
-            );
-        }
-    }
-
-    /**
-     * Bind di luar direktori app / source tak dikenal ⇒ tolak sebelum app
-     * dihentikan (jalur yang sama dengan `migrate`).
-     *
-     * @param array<string,mixed> $app
-     * @throws InvalidArgumentException
-     */
-    private function assertBindsMovable(array $app): void
-    {
-        try {
-            (new MigrationFiles($this->appsPath, $this->repo()))->assertMovable($app);
-        } catch (RuntimeException $e) {
-            throw new InvalidArgumentException($e->getMessage(), 0, $e);
-        }
-    }
-
-    /**
-     * Konflik nama/domain/prefix di scope server target (port dialokasikan
-     * ulang dari rentang server itu, jadi tidak diperiksa di sini).
-     *
-     * @param array<string,mixed> $app
-     * @throws InvalidArgumentException bentrok
-     */
-    private function assertServerAvailable(array $app, string $serverId): void
-    {
-        $appId = (string) ($app['id'] ?? '');
-        $name = trim((string) ($app['name'] ?? ''));
-        $apps = $this->apps()->all();
-
-        if ($name !== '' && $this->apps()->nameExistsOnServer($name, $serverId)) {
-            $owner = $this->apps()->findByNameOnServer($name, $serverId);
-            if ((string) ($owner['id'] ?? '') !== $appId) {
-                throw new InvalidArgumentException(
-                    'Nama app "' . $name . '" sudah dipakai app lain di server agent ' . $serverId
-                    . ' — agentify dibatalkan.'
-                );
-            }
-        }
-
-        $resolver = $this->resolver();
-        $probe = $app;
-        $probe['server_id'] = $serverId;
-        $domains = [app_subdomain_of($probe, $resolver)];
-        $custom = trim((string) ($app['custom_domain'] ?? ''));
-        if ($custom !== '') {
-            $domains[] = $custom;
-        }
-        foreach ((array) ($app['custom_domains'] ?? []) as $alias) {
-            if (is_array($alias) && trim((string) ($alias['domain'] ?? '')) !== '') {
-                $domains[] = trim((string) $alias['domain']);
-            }
-        }
-
-        foreach (array_values(array_unique($domains)) as $domain) {
-            $owner = AppDomains::ownerOf($apps, $domain, $appId, $serverId);
-            if ($owner !== null) {
-                throw new InvalidArgumentException(
-                    'Domain ' . $domain . ' sudah dipakai app "' . (string) ($owner['app_name'] ?? '?')
-                    . '" di server agent ' . $serverId . ' — agentify dibatalkan.'
-                );
-            }
-        }
-
-        $prefix = ContainerNames::normalizePrefix($app['container_prefix'] ?? '');
-        if ($prefix !== '') {
-            foreach ($apps as $other) {
-                if (!is_array($other)
-                    || (string) ($other['id'] ?? '') === $appId
-                    || AppStore::serverIdOf($other) !== $serverId) {
-                    continue;
-                }
-                if (ContainerNames::normalizePrefix($other['container_prefix'] ?? '') === $prefix) {
-                    throw new InvalidArgumentException(
-                        'Prefix container "' . $prefix . '" sudah dipakai app "' . (string) ($other['name'] ?? '?')
-                        . '" di server agent ' . $serverId . ' — agentify dibatalkan.'
-                    );
-                }
-            }
-        }
-    }
-
-    /**
-     * Baris server agent yang sah (ada, `kind=agent`, aktif, `base_url` benar).
-     *
-     * @return array<string,mixed>
-     * @throws InvalidArgumentException
-     */
-    private function agentServer(string $serverId): array
-    {
-        try {
-            $server = $this->resolver()->resolve($serverId);
-        } catch (\Throwable $e) {
-            throw new InvalidArgumentException('Server tidak dikenal: ' . RelocationSupport::errorText($e), 0, $e);
-        }
-
-        $kind = strtolower(trim((string) ($server['kind'] ?? '')));
-        if ($kind !== 'agent') {
-            throw new InvalidArgumentException(
-                'Server "' . $serverId . '" bukan server agent (kind=' . ($kind !== '' ? $kind : '-') . ') — '
-                . 'agentify hanya menargetkan server agent.'
-            );
-        }
-        if (!ServerResolver::isEnabled($server)) {
-            throw new InvalidArgumentException('Server "' . $serverId . '" dinonaktifkan — aktifkan dulu.');
-        }
-        try {
-            ServerResolver::baseUrl($server);
-        } catch (RuntimeException $e) {
-            throw new InvalidArgumentException('Konfigurasi server tidak valid: ' . RelocationSupport::errorText($e), 0, $e);
-        }
-
-        return $server;
-    }
-
-    /**
-     * Fail-closed dukungan op migrasi pull oleh agent.
-     *
-     * @param array<string,mixed> $server
-     * @throws InvalidArgumentException|RuntimeException
-     */
-    private function assertCapable(array $server): void
-    {
-        foreach (['migration_push', 'migration_pull'] as $op) {
-            if (!in_array($op, DeployWorkerLauncher::MODES, true)) {
-                throw new RuntimeException(
-                    'Op "' . $op . '" belum ada di worker deploy kode ini — agentify dibatalkan (kesalahan implementasi).'
-                );
-            }
-        }
-
-        $report = AgentVersionGate::check($server, 'migration_pull');
-        if (!$report['ok']) {
-            throw new InvalidArgumentException(implode(' ', $report['errors']));
-        }
-        if (!in_array('migration_pull', $report['capabilities'], true)) {
-            throw new InvalidArgumentException(
-                'Server "' . trim((string) ($server['name'] ?? ($server['id'] ?? ''))) . '": agen belum melaporkan '
-                . 'dukungan op `migration_pull` — perbarui agen di server itu lalu jalankan Test connection sebelum '
-                . 'agentify (capabilities lama/kosong tidak ditebak).'
-            );
         }
     }
 
@@ -1141,112 +493,47 @@ final class AgentifyService
         return $agent;
     }
 
-    /**
-     * Remap seleksi + riwayat backup dari scope local ke scope server agent.
-     * Kegagalan metadata menjadi warning — data app sudah aman.
-     *
-     * @param array<int,string> $volumes
-     * @return array<int,string>
-     */
-    private function remapBackups(string $serverId, string $appId, string $appName, array $volumes): array
+    /** Rekaman/progres run (`recordDir` + logger pemanggil). */
+    private function progressService(): AgentifyProgress
     {
-        if ($volumes === []) {
-            return [];
-        }
-
-        $warnings = [];
-        try {
-            $selection = $this->selection ?? new BackupSelection();
-            $result = $selection->remapToServer($serverId, $volumes);
-            foreach ((array) ($result['skipped'] ?? []) as $row) {
-                if (!is_array($row)) {
-                    continue;
-                }
-                $warnings[] = 'Seleksi backup volume "' . (string) ($row['volume'] ?? '') . '" tidak dipindahkan ('
-                    . (string) ($row['reason'] ?? 'tidak diketahui') . ').';
-            }
-        } catch (\Throwable $e) {
-            $warnings[] = 'Seleksi backup tidak bisa diremap ke scope server agent: ' . RelocationSupport::errorText($e);
-        }
-
-        try {
-            $registry = $this->registry ?? new BackupRegistry();
-            $result = $registry->remapToServer($serverId, $volumes, $appId, $appName);
-            foreach ((array) ($result['skipped'] ?? []) as $row) {
-                if (!is_array($row)) {
-                    continue;
-                }
-                $warnings[] = 'Riwayat backup volume "' . (string) ($row['volume'] ?? '') . '" tidak dipindahkan ('
-                    . (string) ($row['reason'] ?? 'tidak diketahui') . ').';
-            }
-        } catch (\Throwable $e) {
-            $warnings[] = 'Registry backup tidak bisa diremap ke scope server agent: ' . RelocationSupport::errorText($e);
-        }
-
-        return $warnings;
+        return new AgentifyProgress($this->recordDir, $this->logger);
     }
 
-    /**
-     * Tulis rekaman run (JSON atomik). Best-effort: kegagalan menulis rekaman
-     * tidak boleh menggagalkan agentify yang sudah berjalan.
-     *
-     * @param array<string,mixed> $record
-     */
-    private function writeRecord(string $runId, array $record): void
+    /** Preflight bukti host/daemon + pemilihan target agent. */
+    private function proof(): AgentifyProof
     {
-        try {
-            if (!is_dir($this->recordDir) && !@mkdir($this->recordDir, 0775, true) && !is_dir($this->recordDir)) {
-                return;
-            }
-            (new JsonStore($this->recordDir . '/' . $runId . '.json'))->write($record);
-        } catch (\Throwable) {
-            // rekaman bersifat best-effort
-        }
+        return new AgentifyProof(
+            fn (): DockerClient => $this->docker(),
+            $this->resolver(),
+            $this->apps(),
+            $this->repo(),
+            $this->appsPath,
+            fn (array $server): AgentDeployer => $this->agentFor($server),
+        );
     }
 
-    /**
-     * @param array<string,mixed> $record
-     */
-    private function step(string $runId, string $stage, string $message, array &$record): void
+    /** Rencana + penulisan metadata host port agent. */
+    private function ports(): AgentifyPorts
     {
-        $record['steps'][] = ['at' => date('c'), 'stage' => $stage, 'message' => $message];
-        $this->writeRecord($runId, $record);
-        $this->progress($runId, $stage, $message);
+        return new AgentifyPorts($this->apps(), $this->appsPath, $this->progressService());
     }
 
-    /** Callback logger untuk job agent (meneruskan baris log ke log run). */
-    private function progressLogger(string $runId): callable
+    /** Switch `server_id`, pembersihan container agent, dan rollback. */
+    private function rollbacks(AgentifyProgress $progress): AgentifyRollback
     {
-        return function (string $stage, string $message) use ($runId): void {
-            $this->progress($runId, $stage, $message);
-        };
+        return new AgentifyRollback(
+            $this->apps(),
+            fn (): DockerClient => $this->docker(),
+            $this->agentTeardown,
+            fn (array $server): AgentDeployer => $this->agentFor($server),
+            $progress,
+        );
     }
 
-    /** Tulis progres ke log run + teruskan ke logger pemanggil. */
-    private function progress(string $runId, string $stage, string $message): void
+    /** Remap seleksi/riwayat backup ke scope server agent. */
+    private function stateService(): AgentifyState
     {
-        try {
-            if (is_dir($this->recordDir) || @mkdir($this->recordDir, 0775, true) || is_dir($this->recordDir)) {
-                $line = trim(str_replace(["\r\n", "\r"], ' ', $stage . ' ' . $message));
-                @file_put_contents(
-                    $this->recordDir . '/' . $runId . '.log',
-                    '[' . date('c') . '] ' . $line . PHP_EOL,
-                    FILE_APPEND | LOCK_EX
-                );
-            }
-        } catch (\Throwable) {
-            // log bersifat best-effort
-        }
-
-        $this->logLine($stage, $message);
-    }
-
-    /** Logger pemanggil saja (tanpa I/O). */
-    private function logLine(string $stage, string $message): void
-    {
-        if ($this->logger !== null) {
-            ($this->logger)($stage, $message);
-        }
+        return new AgentifyState($this->selection, $this->registry);
     }
 
     private function resolver(): ServerResolver

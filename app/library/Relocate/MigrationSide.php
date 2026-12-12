@@ -39,6 +39,18 @@ interface MigrationSide
     public function teardown(array $app): void;
 
     /**
+     * Hapus vhost Nginx app **di sisi ini** (server sumber pasca-migrasi).
+     *
+     * Dipakai sebelum membuat domain parkir redirect untuk domain lama: dua
+     * `server_name` untuk FQDN yang sama (vhost app lama + vhost parkir) akan
+     * membuat Nginx ambigu. Implementasi sisi lokal menulis lewat deployer
+     * host ini, sisi agent lewat job `nginx_remove`.
+     *
+     * @param array<string,mixed> $app dokumen app **pra-switch** (masih di server ini)
+     */
+    public function removeVhost(array $app): void;
+
+    /**
      * Kirim data app ke repo migrasi.
      *
      * `$includeVolumes` (default **true**) memisahkan snapshot **named volume**

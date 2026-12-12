@@ -4,9 +4,7 @@ declare(strict_types=1);
 namespace app\library\Agent;
 
 use app\library\Deploy\ComposeSource;
-use app\library\Deploy\EnvManager;
 use app\library\Git\GitService;
-use app\library\Git\SshKeyManager;
 use app\library\Support\ProcessRunner;
 use app\library\Template\TemplateCatalog;
 use InvalidArgumentException;
@@ -96,6 +94,17 @@ use RuntimeException;
  * Stateless & instansi (bukan statik murni) karena path di-override saat tes
  * (pola `EnvManager`/`TemplateCatalog`); dipanggil di dalam request `POST /jobs`,
  * bukan dari konstruktor kelas lain.
+ *
+ * ## Pembagian tanggung jawab (perilaku tidak berubah)
+ * Kelas ini tetap **pintu masuk tunggal** (validasi payload + sanitasi galat +
+ * urutan efek samping); pekerjaan berkas dipecah ke kolaborator satu direktori:
+ *  - {@see AgentArtifactRepo} — clone/identitas repo (`git clone`, remote, URL,
+ *    branch);
+ *  - {@see AgentArtifactWriter} — tulis compose/berkas/template/deploy key +
+ *    penanda kepemilikan direktori;
+ *  - {@see AgentArtifactState} — `dropStaleDir()`, `appDirState()`, `forget()`;
+ *  - {@see AgentArtifactPaths} — sumber tunggal path artefak (`apps/`,
+ *    `database/`, `database/keys/`) + utilitas direktori.
  */
 final class AgentArtifactMaterializer
 {
@@ -228,7 +237,7 @@ final class AgentArtifactMaterializer
             $normalized[AgentArtifactPackager::KEY_TEMPLATE] = $slug;
         }
         if ($normalized[AgentArtifactPackager::KEY_COMPOSE_NAME] !== null) {
-            $normalized[AgentArtifactPackager::KEY_COMPOSE_NAME] = self::composeName((string) $normalized[AgentArtifactPackager::KEY_COMPOSE_NAME]);
+            $normalized[AgentArtifactPackager::KEY_COMPOSE_NAME] = AgentArtifactWriter::composeName((string) $normalized[AgentArtifactPackager::KEY_COMPOSE_NAME]);
             if ($normalized[AgentArtifactPackager::KEY_COMPOSE] === null) {
                 throw new InvalidArgumentException('Artefak `compose_name` tanpa `compose` tidak ada gunanya.');
             }
@@ -247,7 +256,7 @@ final class AgentArtifactMaterializer
             if (count($files) >= self::MAX_FILES) {
                 throw new InvalidArgumentException('Artefak `files` memuat terlalu banyak berkas.');
             }
-            $safe = self::safeName($file);
+            $safe = AgentArtifactWriter::safeName($file);
             if (str_starts_with(basename($safe), ComposeSource::GENERATED_PREFIX)
                 && !in_array($safe, AgentArtifactPackager::PORT_OVERRIDE_FILES, true)) {
                 throw new InvalidArgumentException('Berkas `' . $safe . '` dikelola sistem dan tidak boleh dikirim.');
@@ -328,6 +337,11 @@ final class AgentArtifactMaterializer
     {
         $art = self::validate($artifacts);
         $name = self::appDirName($app);
+        // Kolaborator dibangun di sini (bukan properti kelas): path, penulis
+        // artefak, dan peng-clone repo tidak menyimpan state lintas-permintaan.
+        $paths = $this->paths();
+        $writer = $this->writer();
+        $repo = $this->repo();
         // Direktori app dihitung **hanya bila diperlukan**: app non-repo tanpa
         // artefak tidak boleh menyentuh `apps_path`.
         $dir = null;
@@ -341,8 +355,8 @@ final class AgentArtifactMaterializer
         // file compose (dikirim job ini, atau sudah ada dari job sebelumnya),
         // dan template wajib ada di katalog template agent.
         if (ComposeSource::isCompose($app) && $compose === null && $slug === '') {
-            $dir = $this->appDir($name);
-            $main = $this->mainNameOf($app, $dir);
+            $dir = $paths->appDir($name);
+            $main = $writer->mainNameOf($app, $dir);
             if (!is_file($dir . '/' . $main)) {
                 throw new RuntimeException(
                     'App mode compose "' . $name . '" tidak punya file compose "' . $main . '" di server agent ini '
@@ -351,7 +365,7 @@ final class AgentArtifactMaterializer
                 );
             }
         }
-        $template = $slug !== '' ? $this->resolveTemplate($slug) : null;
+        $template = $slug !== '' ? $writer->resolveTemplate($slug) : null;
 
         // Isi compose divalidasi **sebelum** efek samping apa pun (kunci ditulis,
         // clone jalan): payload compose yang tidak sah tidak boleh meninggalkan
@@ -362,8 +376,8 @@ final class AgentArtifactMaterializer
 
         // App **repo**: checkout repo milik server INI (agent). Tanpa langkah ini
         // worker agent menjalankan `LocalDeployer` di direktori yang tidak ada.
-        $repoUrl = self::repoUrlOf($app);
-        $repoDir = $repoUrl !== '' ? $this->appDir($name) : null;
+        $repoUrl = AgentArtifactRepo::repoUrlOf($app);
+        $repoDir = $repoUrl !== '' ? $paths->appDir($name) : null;
 
         // App non-repo tanpa artefak: tidak ada yang ditulis — jangan menyentuh disk.
         if ($repoUrl === '' && $compose === null && $template === null && $files === [] && $sshKey === null) {
@@ -373,29 +387,29 @@ final class AgentArtifactMaterializer
         // Deploy key ditulis LEBIH DULU: clone repo memakai kunci itu lewat
         // `GIT_SSH_COMMAND` (`LocalDeployer::appSshKeyPath()` = pembaca yang sama).
         if ($sshKey !== null) {
-            $this->writeKey($app, $sshKey);
+            $writer->writeKey($app, $sshKey);
         }
 
         if ($repoUrl !== '') {
-            $this->ensureRepoClone($app, $repoUrl, $sshKey);
+            $repo->ensureRepoClone($app, $repoUrl, $sshKey);
         }
 
         if ($compose !== null || $template !== null || $files !== []) {
-            $dir = $repoDir ?? $this->appDir($name);
+            $dir = $repoDir ?? $paths->appDir($name);
             if ($dir !== $repoDir) {
                 // Direktori non-repo: kepemilikan ditegakkan penanda (perilaku lama).
-                $this->ensureOwnedDir($dir, $app);
+                $writer->ensureOwnedDir($dir, $app);
             }
         }
 
         if ($compose !== null) {
-            $this->writeCompose($dir, $art[AgentArtifactPackager::KEY_COMPOSE_NAME], $compose);
+            $writer->writeCompose($dir, $art[AgentArtifactPackager::KEY_COMPOSE_NAME], $compose);
         }
         if ($files !== []) {
-            $this->writeFiles($dir, $files);
+            $writer->writeFiles($dir, $files);
         }
         if ($template !== null) {
-            $this->writeTemplate($dir, $template);
+            $writer->writeTemplate($dir, $template);
         }
     }
 
@@ -426,196 +440,8 @@ final class AgentArtifactMaterializer
         // Nama app wajib sah (segmen direktori/kunci) — diverifikasi sebelum
         // menulis apa pun, pola yang sama dengan `materialize()`.
         self::appDirName($app);
-        $this->writeKey($app, $sshKey);
+        $this->writer()->writeKey($app, $sshKey);
     }
-
-    // ==================================================================
-    // Clone repo (app `source=repo`)
-    // ==================================================================
-
-    /**
-     * Pastikan direktori app berisi **checkout repo yang benar** di server ini.
-     *
-     * Aturan (plan §4.3/§5 F1 — clone adalah pekerjaan host, bukan control plane):
-     *  - direktori belum ada / kosong ⇒ clone (`git clone --depth=1 --single-branch`
-     *    lewat `GitService` agent) memakai `repo_url`, `branch`, dan deploy key
-     *    yang baru ditulis; hasilnya di-`rename()` dari direktori sementara;
-     *  - direktori sudah repo dengan remote **sama** ⇒ tidak clone ulang
-     *    (deploy berikutnya memakai `git pull`/`checkout` `LocalDeployer`);
-     *  - direktori sudah repo dengan remote **berbeda**, atau non-kosong tanpa
-     *    `.git` ⇒ melempar (tidak meng-clone di atas data yang bukan milik app ini).
-     *
-     * Idempoten: clone kedua tidak menghapus/menimpa apa pun (tidak ada clone).
-     *
-     * **Higienitas kredensial**: semua pesan di sini mencetak URL repo lewat
-     * {@see self::redactRepoUrl()} — userinfo (`user:pass@`, termasuk password yang
-     * memuat `@`) tidak pernah tampil di pesan yang dibaca user/log; host & path
-     * tetap ada supaya pesannya bisa didiagnosis.
-     *
-     * @param array<string,mixed> $app
-     * @param string|null $sshKeyContent isi deploy key job ini (hanya untuk sanitasi pesan galat)
-     * @throws RuntimeException clone gagal / direktori bentrok / direktori tak bisa dipasang
-     */
-    private function ensureRepoClone(array $app, string $repoUrl, ?string $sshKeyContent): void
-    {
-        $name = self::appDirName($app);
-        $dir = $this->appDir($name);
-        $remote = is_dir($dir) ? $this->repoRemote($dir) : '';
-
-        if ($remote !== '') {
-            if (!self::sameRepoUrl($remote, $repoUrl)) {
-                // Kedua URL masuk pesan yang bisa dibaca user ⇒ **wajib** lewat
-                // `redactRepoUrl()`: userinfo (`user:pass@`) tidak pernah tampil,
-                // host/path tetap ada supaya pesannya bisa didiagnosis.
-                throw new RuntimeException(
-                    'Direktori artefak app (' . $dir . ') sudah berisi repo lain ('
-                    . self::redactRepoUrl($remote) . '), bukan "' . self::redactRepoUrl($repoUrl)
-                    . '". Dibiarkan utuh — pindahkan/hapus direktori itu lebih dulu (penimpaan '
-                    . 'diam-diam dilarang).'
-                );
-            }
-
-            return;
-        }
-
-        if (is_dir($dir)) {
-            if (!$this->isEmptyDir($dir)) {
-                throw new RuntimeException(
-                    'Direktori artefak app (' . $dir . ') sudah ada dan bukan clone git (tanpa remote `.git`). '
-                    . 'Dibiarkan utuh supaya berkas di dalamnya tidak hilang — pindahkan/hapus manual lalu '
-                    . 'deploy lagi.'
-                );
-            }
-            if (!@rmdir($dir)) {
-                throw new RuntimeException('Gagal menyiapkan direktori artefak app (' . $dir . ') untuk clone.');
-            }
-        }
-
-        $parent = $this->appsPath();
-        if (!is_dir($parent) && !@mkdir($parent, 0755, true) && !is_dir($parent)) {
-            throw new RuntimeException('Gagal membuat direktori artefak app (' . $parent . ').');
-        }
-
-        // Clone ke direktori sementara (satu filesystem ⇒ `rename()` atomik), baru
-        // dipasang ke nama app: direktori app tidak pernah terlihat setengah jadi.
-        $tmp = $parent . '/' . self::CLONE_TMP_PREFIX . $name . '-' . bin2hex(random_bytes(4));
-
-        // Kunci dipakai hanya bila berkasnya benar-benar ada (path dibaca dari
-        // metadata `ssh_key` — jalur yang sama dengan `LocalDeployer`). Metadata
-        // itu sendiri tidak boleh menggagalkan clone: nilai tak sah ⇒ clone tanpa
-        // kunci (git yang akan melaporkan masalah akses repo).
-        try {
-            $keyPath = $this->keyPath($app);
-        } catch (RuntimeException) {
-            $keyPath = '';
-        }
-
-        try {
-            $this->git()->clone($repoUrl, self::branchOf($app), $tmp, $keyPath !== '' && is_file($keyPath) ? $keyPath : null);
-        } catch (\Throwable $e) {
-            $this->removeTree($tmp);
-            throw new RuntimeException(
-                'Clone repo "' . self::redactRepoUrl($repoUrl) . '" gagal di server agent ini: '
-                . self::sanitizeError($e->getMessage(), [AgentArtifactPackager::KEY_SSH_KEY => $sshKeyContent])
-                . ' Direktori sementara dibersihkan; perbaiki akses repo (deploy key di repo / cabang) lalu '
-                . 'deploy ulang.',
-                0,
-                $e
-            );
-        }
-
-        if (!@rename($tmp, $dir)) {
-            $this->removeTree($tmp);
-            throw new RuntimeException('Gagal memasang hasil clone repo ke direktori artefak app (' . $dir . ').');
-        }
-    }
-
-    /**
-     * URL remote `origin` direktori app — `''` bila direktori bukan repo git
-     * (read-only, tanpa jaringan).
-     */
-    private function repoRemote(string $dir): string
-    {
-        $result = $this->runner()->run(
-            ['git', '-C', $dir, 'remote', 'get-url', 'origin'],
-            null,
-            self::REMOTE_TIMEOUT
-        );
-
-        return $result['code'] === 0 ? trim((string) $result['stdout']) : '';
-    }
-
-    /**
-     * Apakah dua URL repo menunjuk repo yang sama. Perbandingan **longgar tapi
-     * aman**: tanpa pengaruh huruf besar/kecil, garis miring di ujung, dan akhiran
-     * `.git` — bentuk yang biasa ditulis user (`…/repo` vs `…/repo.git`).
-     */
-    private static function sameRepoUrl(string $a, string $b): bool
-    {
-        $normalize = static function (string $url): string {
-            $url = strtolower(trim($url));
-            $url = rtrim($url, '/');
-            if (str_ends_with($url, '.git')) {
-                $url = substr($url, 0, -4);
-            }
-
-            return rtrim($url, '/');
-        };
-
-        return $normalize($a) === $normalize($b);
-    }
-
-    /**
-     * URL repo app **bila app memang app repo** (`source=repo`/`git`, punya
-     * `repo_url`, dan bukan app ber-template) — `''` untuk app compose/template.
-     *
-     * @param array<string,mixed> $app
-     */
-    private static function repoUrlOf(array $app): string
-    {
-        if (!ComposeSource::isGit($app) || AgentArtifactPackager::templateSlug($app) !== '') {
-            return '';
-        }
-
-        return is_scalar($app['repo_url'] ?? null) ? trim((string) $app['repo_url']) : '';
-    }
-
-    /**
-     * Branch yang dipakai clone: `branch` app, fallback `main` (sama dengan
-     * default `LocalDeployer::rebuild()`).
-     *
-     * @param array<string,mixed> $app
-     */
-    private static function branchOf(array $app): string
-    {
-        $branch = is_scalar($app['branch'] ?? null) ? trim((string) $app['branch']) : '';
-
-        return $branch !== '' ? $branch : 'main';
-    }
-
-    /**
-     * Hapus direktori hasil clone sementara beserta isinya (hanya dipakai untuk
-     * direktori sementara `apps_path` + hasil clone ke path-nya sendiri).
-     */
-    private function removeTree(string $dir): void
-    {
-        if (!is_dir($dir)) {
-            return;
-        }
-
-        $items = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST
-        );
-        foreach ($items as $item) {
-            $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
-        }
-        @rmdir($dir);
-    }
-
-    // ==================================================================
-    // Direktori app & kepemilikannya
-    // ==================================================================
 
     /**
      * Nama direktori app di `apps_path` — **satu sumber** batas jalurnya (dipakai
@@ -637,540 +463,84 @@ final class AgentArtifactMaterializer
         return ComposeSource::sanitizeName($name);
     }
 
-    /**
-     * Pastikan direktori app ada **dan** milik app ini, lalu segarkan penanda.
-     *
-     * @param array<string,mixed> $app
-     * @throws RuntimeException direktori milik app lain / tak bisa dibuat
-     */
-    private function ensureOwnedDir(string $dir, array $app): void
-    {
-        if (is_dir($dir)) {
-            $marker = $this->readMarker($dir);
-            if ($marker !== null) {
-                $owner = is_scalar($marker['app_id'] ?? null) ? trim((string) $marker['app_id']) : '';
-                if ($owner !== (string) ($app['id'] ?? '')) {
-                    throw new RuntimeException(
-                        'Direktori artefak app (' . $dir . ') sudah dipakai app lain di server ini '
-                        . '(penanda kepemilikan berbeda). Hapus/pindahkan direktori itu lebih dulu — penimpaan '
-                        . 'diam-diam dilarang.'
-                    );
-                }
-            } elseif ($this->isEmptyDir($dir)) {
-                // Direktori kosong (mis. sisa job yang gagal) → boleh dipakai.
-            } else {
-                throw new RuntimeException(
-                    'Direktori artefak app (' . $dir . ') sudah ada dan bukan milik app ini (tanpa penanda '
-                    . 'kepemilikan). Dipakai proses lain? Pindahkan/hapus direktori itu lebih dulu.'
-                );
-            }
-        } elseif (!@mkdir($dir, 0755, true) && !is_dir($dir)) {
-            throw new RuntimeException('Gagal membuat direktori artefak app (' . $dir . ').');
-        }
-
-        $this->writeMarker($dir, $app);
-    }
+    // ==================================================================
+    // Direktori app (delegasi ke `AgentArtifactState`)
+    // ==================================================================
 
     /**
      * Buang direktori artefak app bila penanda kepemilikannya milik **id app
      * lain** — `true` bila ada direktori yang dibuang.
      *
-     * Dipanggil {@see \app\controller\AgentJobController::create()} **sesudah**
-     * {@see \app\library\Agent\AgentAppProjection::upsert()}, yang menjamin tidak
-     * ada app lain yang memegang nama itu di store agent (baris basi bernama sama
-     * dibuang). Nama direktori app ditentukan oleh nama app, sehingga direktori
-     * `apps/<name>` yang penandanya milik id lain **bukan** milik app lain yang
-     * sah di server ini: ia sisa app lama. Tanpa dibuang, materialisasi app ini
-     * ditolak penanda kepemilikan (`ensureOwnedDir()`) dan nama app itu tidak
-     * bisa dipakai lagi di server ini (GOTCHA §8 no. 35).
-     *
-     * Direktori milik app ini dan direktori **tanpa** penanda tidak disentuh:
-     * yang pertama sudah benar, yang kedua adalah data tak dikenal — tetap
-     * ditolak `ensureOwnedDir()`, bukan dihapus.
+     * Dipanggil {@see AgentJobRequestService::start()} sesudah proyeksi
+     * menjamin tidak ada app lain yang memegang nama itu. Aturan lengkap
+     * (penanda, direktori tanpa penanda, gagal buang) ada di
+     * {@see AgentArtifactState::dropStaleDir()}.
      *
      * @param array<string,mixed> $app
      * @return bool true bila direktori sisa dibuang
-     * @throws RuntimeException direktori sisa tidak bisa dibuang (jangan lanjutkan dengan error yang menyesatkan)
+     * @throws RuntimeException direktori sisa tidak bisa dibuang
      */
     public function dropStaleDir(array $app): bool
     {
-        $dir = $this->appDir(self::appDirName($app));
-        if (!is_dir($dir)) {
-            return false;
-        }
-
-        $marker = $this->readMarker($dir);
-        $owner = is_array($marker) && is_scalar($marker['app_id'] ?? null) ? trim((string) $marker['app_id']) : '';
-        if ($owner === '' || $owner === (string) ($app['id'] ?? '')) {
-            return false;
-        }
-
-        $this->removeTree($dir);
-        if (is_dir($dir)) {
-            throw new RuntimeException(
-                'Direktori artefak app (' . $dir . ') berisi artefak app lain dan tidak bisa dibuang otomatis. '
-                . 'Bereskan direktori itu di server agent (izin/isi), lalu deploy ulang.'
-            );
-        }
-
-        return true;
+        return $this->state()->dropStaleDir($app);
     }
 
     /**
      * Keadaan direktori artefak `apps/<name>` **di server ini** — preflight
      * **read-only** untuk create app di control plane (`POST /apps/check`).
-     *
-     * Kenapa perlu: jalur materialisasi memang menolak direktori milik orang lain
-     * (`ensureOwnedDir()` / `ensureRepoClone()`), tetapi penolakan itu baru terjadi
-     * **sesudah** record app dibuat di control plane — user melihatnya sebagai
-     * "deploy gagal", bukan sebagai "nama app tidak bisa dipakai". Preflight ini
-     * memindahkan penolakan itu ke depan, sebelum ada efek samping apa pun.
-     *
-     * Keadaan **aman** bagi app ini (cermin keputusan jalur job):
-     *  - `free`  — path belum ada / direktori kosong (sisa job yang gagal);
-     *  - `owned` — penanda kepemilikannya milik **app ini** (deploy ulang app yang
-     *              sama), **atau** direktori tanpa penanda yang berisi checkout git
-     *              dengan remote origin **sama** dengan `repo_url` app
-     *              (⟷ `ensureRepoClone()` menerimanya: remote sama ⇒ tidak clone
-     *              ulang, deploy lanjut). Yang kedua hanya diperiksa bila payload
-     *              membawa `repo_url`;
-     *  - `stale` — penanda kepemilikannya milik **id app lain**: sisa app yang
-     *              sudah dihapus di control plane ⇒ nanti dibuang
-     *              {@see self::dropStaleDir()} saat job benar-benar datang
-     *              (keputusan pembuangan tetap milik pemanggil jalur job).
-     *
-     * `blocked` = jalur job pasti menolaknya, jadi create harus berhenti lebih
-     * dulu. Tiga sebab, semuanya **tidak pernah** dihapus otomatis Rames:
-     *  1. path ada tetapi **bukan direktori** (berkas/symlink dangling) — `mkdir`
-     *     di jalur job akan gagal;
-     *  2. direktori non-kosong tanpa penanda kepemilikan yang **sah**, dan (bila
-     *     `repo_url` dikirim) bukan checkout git ber-remote sama — cermin pesan
-     *     `ensureRepoClone()` yang menyebut repo lain, atau data tak dikenal;
-     *  3. penanda ada tetapi `app_id`-nya tidak terbaca (data tak dikenal).
-     *
-     * ## Probe remote (read-only, tanpa jaringan)
-     * Perbandingan remote memakai `repoRemote()` yang sama dengan jalur job
-     * (`git -C <dir> remote get-url origin`, `REMOTE_TIMEOUT`), dan **hanya**
-     * dijalankan bila: direktori ada & non-kosong, **tanpa** penanda kepemilikan,
-     * `{dir}/.git` ada (cek murah sebelum menyentuh proses), **dan** payload
-     * membawa `repo_url` non-kosong. Tanpa salah satu syarat itu tidak ada proses
-     * yang dijalankan sama sekali. `.git` yang berupa **berkas** (git worktree /
-     * submodule) sengaja tidak diprobe: hasilnya `blocked` — fail-safe, karena
-     * kepemilikannya tidak bisa dipastikan dengan murah.
-     *
-     * Tanpa mutasi apa pun: tidak ada `mkdir`/`unlink`/`rename`/penulisan penanda,
-     * dan isi direktori (termasuk `mtime`) dibiarkan apa adanya (dibuktikan uji).
+     * Aturan lengkap ada di {@see AgentArtifactState::appDirState()}.
      *
      * @param array<string,mixed> $app minimal `{id,name}`; `repo_url` opsional
-     *                                 (metadata non-rahasia — JANGAN kirim `env`,
-     *                                 deploy key, atau token ke sini)
      * @return array{state:string,available:bool,message:string}
      * @throws RuntimeException nama app tidak sah (pemanggil menerjemahkannya jadi 400)
      */
     public function appDirState(array $app): array
     {
-        $name = self::appDirName($app);
-        $dir = $this->appDir($name);
-
-        // (1) Path ada tetapi bukan direktori: berkas biasa atau symlink dangling.
-        // `mkdir()` di jalur job akan gagal, jadi ini `blocked` — bukan `free`.
-        if (!is_dir($dir) && (file_exists($dir) || is_link($dir))) {
-            return [
-                'state' => 'blocked',
-                'available' => false,
-                'message' => 'Di server ini sudah ada berkas bernama `apps/' . $name . '` (bukan direktori), '
-                    . 'sehingga direktori artefak app tidak bisa dibuat. Rames tidak pernah menghapus data yang '
-                    . 'tidak dikenalinya: pindahkan atau hapus berkas `apps/' . $name . '` secara manual di '
-                    . 'server agent itu, lalu deploy ulang — atau pakai nama app lain.',
-            ];
-        }
-
-        if (!is_dir($dir) || $this->isEmptyDir($dir)) {
-            return ['state' => 'free', 'available' => true, 'message' => ''];
-        }
-
-        $marker = $this->readMarker($dir);
-        $owner = is_array($marker) && is_scalar($marker['app_id'] ?? null)
-            ? trim((string) $marker['app_id'])
-            : '';
-
-        if ($marker !== null && $owner !== '') {
-            return $owner === (string) ($app['id'] ?? '')
-                ? ['state' => 'owned', 'available' => true, 'message' => '']
-                : ['state' => 'stale', 'available' => true, 'message' => ''];
-        }
-
-        // (2) Direktori non-kosong tanpa penanda yang sah. Bila pemanggil mengirim
-        // `repo_url`, keputusannya harus sama dengan `ensureRepoClone()`: checkout
-        // git ber-remote **sama** diterima jalur job ⇒ bukan `blocked`.
-        $repoUrl = is_scalar($app['repo_url'] ?? null) ? trim((string) $app['repo_url']) : '';
-        if ($repoUrl !== '' && is_dir($dir . '/.git')) {
-            $remote = $this->repoRemote($dir);
-            if ($remote !== '' && self::sameRepoUrl($remote, $repoUrl)) {
-                return ['state' => 'owned', 'available' => true, 'message' => ''];
-            }
-            if ($remote !== '') {
-                return [
-                    'state' => 'blocked',
-                    'available' => false,
-                    'message' => 'Direktori `apps/' . $name . '` di server ini sudah berisi repo lain ('
-                        . self::redactRepoUrl($remote) . '), bukan "' . self::redactRepoUrl($repoUrl)
-                        . '". Rames tidak menimpa checkout orang lain '
-                        . 'diam-diam: pindahkan atau hapus direktori `apps/' . $name . '` secara manual di '
-                        . 'server agent itu, lalu deploy ulang — atau pakai nama app lain.',
-                ];
-            }
-        }
-
-        return [
-            'state' => 'blocked',
-            'available' => false,
-            'message' => 'Direktori `apps/' . $name . '` di server ini sudah ada dan berisi data tanpa '
-                . 'penanda kepemilikan Rames. Rames tidak pernah menghapus data yang tidak dikenalinya: '
-                . 'pindahkan atau hapus direktori `apps/' . $name . '` secara manual di server agent itu, '
-                . 'lalu deploy ulang — atau pakai nama app lain.',
-        ];
-    }
-
-    /**
-     * URL repo **tanpa userinfo** (`user:password@`) untuk pesan yang bisa dibaca
-     * user: URL repo private sering ditulis dengan kredensial di dalamnya, dan
-     * pesan ini tampil di wizard/log. Sisanya dibiarkan apa adanya supaya pesannya
-     * tetap bisa didiagnosis.
-     *
-     * Seluruh userinfo dibuang — **termasuk password yang memuat `@`**
-     * (`https://user:p@ss@host/x.git`): pola `[^/]*@` (serakah, berhenti di `/`
-     * pertama) memakan sampai `@` **terakhir** sebelum path. Pola `[^/@]*@` salah:
-     * ia berhenti di `@` pertama sehingga menyisakan ekor password.
-     *
-     * URL scp-like (`git@host:org/repo.git`) tidak punya skema `://`, jadi tidak
-     * punya userinfo berpassword — regex ini sengaja **tidak** menyentuhnya.
-     */
-    private static function redactRepoUrl(string $url): string
-    {
-        return (string) preg_replace('#^([a-z][a-z0-9+.-]*://)[^/]*@#i', '$1', $url);
+        return $this->state()->appDirState($app);
     }
 
     /**
      * Buang **seluruh** artefak app di server ini: direktori app (termasuk
      * penanda), deploy key (`+ .pub`), dan managed env file app.
      *
-     * Dipakai saat app **dihapus di control plane** — worker agent memanggilnya
-     * bersama {@see \app\library\Agent\AgentAppProjection::forget()} (penanda
-     * `forget` di payload job `teardown`). Langkah ini **wajib**: tanpa membuang
-     * direktori, nama app tetap "terpakai" di server ini dan create berikutnya
-     * dengan nama sama ditolak penanda kepemilikan (GOTCHA §8 no. 35).
-     *
-     * Cermin dari pembersihan jalur lokal (`DeploymentController::delete()`:
-     * `cleanupDir()` + `SshKeyManager::remove()` + `EnvManager::remove()`) —
-     * sengaja memakai path yang sama dengan penulisnya ({@see self::keyPath()},
-     * `{database_path}/env`), bukan path yang ditebak.
-     *
-     * Idempoten: apa pun yang tidak ada dilewati. Gagal membuang direktori ⇒
-     * melempar (pemanggil mencatatnya sebagai peringatan, tidak menggagalkan
-     * penghapusan app yang sudah ter-teardown); kegagalan kunci/env bersifat
-     * best-effort seperti jalur lokal.
+     * Dipakai worker agent saat app dihapus di control plane (penanda `forget`
+     * di payload job `teardown`). Rincian ada di
+     * {@see AgentArtifactState::forget()}.
      *
      * @param array<string,mixed> $app
      * @throws RuntimeException direktori app tidak bisa dibuang
      */
     public function forget(array $app): void
     {
-        $name = self::appDirName($app);
-
-        $dir = $this->appDir($name);
-        if (is_dir($dir)) {
-            $this->removeTree($dir);
-            if (is_dir($dir)) {
-                throw new RuntimeException('Gagal menghapus direktori artefak app (' . $dir . ').');
-            }
-        }
-
-        // Deploy key: path yang sama dengan penulisnya. Metadata `ssh_key` tak
-        // sah ⇒ tidak ada yang dibuang (bukan alasan menggagalkan pembersihan).
-        $key = '';
-        try {
-            $key = $this->keyPath($app);
-        } catch (RuntimeException) {
-            $key = '';
-        }
-        foreach ($key !== '' ? [$key, $key . '.pub'] : [] as $file) {
-            if (is_file($file)) {
-                @unlink($file);
-            }
-        }
-
-        // Managed env file app (`{database_path}/env/<name>.env`, mode 0600).
-        try {
-            (new EnvManager($this->databasePath() . '/env'))->remove($name);
-        } catch (\Throwable) {
-            // Direktori env tidak bisa ditentukan: pembersihan ini hygiene,
-            // bukan syarat sahnya penghapusan app.
-        }
-    }
-
-    /**
-     * Isi penanda kepemilikan direktori app (JSON) — `null` bila belum ada/tidak terbaca.
-     *
-     * @return array<string,mixed>|null
-     */
-    private function readMarker(string $dir): ?array
-    {
-        $path = $dir . '/' . self::MARKER_FILE;
-        if (!is_file($path)) {
-            return null;
-        }
-
-        $raw = @file_get_contents($path);
-        if ($raw === false) {
-            return null;
-        }
-        $decoded = json_decode($raw, true);
-
-        return is_array($decoded) ? $decoded : null;
-    }
-
-    /**
-     * @param array<string,mixed> $app
-     */
-    private function writeMarker(string $dir, array $app): void
-    {
-        $payload = json_encode([
-            'app_id' => (string) ($app['id'] ?? ''),
-            'name' => (string) ($app['name'] ?? ''),
-            'updated_at' => date('c'),
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($payload === false || @file_put_contents($dir . '/' . self::MARKER_FILE, $payload, LOCK_EX) === false) {
-            throw new RuntimeException('Gagal menulis penanda artefak app di ' . $dir . '.');
-        }
-    }
-
-    private function isEmptyDir(string $dir): bool
-    {
-        $entries = @scandir($dir);
-
-        return is_array($entries) && array_values(array_diff($entries, ['.', '..'])) === [];
+        $this->state()->forget($app);
     }
 
     // ==================================================================
-    // Penulisan artefak
+    // Kolaborator (dibangun per pemakaian — tanpa state lintas-request)
     // ==================================================================
 
-    /**
-     * Tulis file compose utama lewat jalur penyimpanan mode compose
-     * (`ComposeSource::store()`) supaya validasi identik dengan control plane
-     * (YAML valid, ada `services`, tanpa `build:`).
-     */
-    private function writeCompose(string $dir, ?string $composeName, string $content): void
+    /** Path artefak app di server agent (`apps_path`, `database_path`, `ssh_keys_path`). */
+    private function paths(): AgentArtifactPaths
     {
-        $name = $composeName !== null && $composeName !== ''
-            ? self::composeName($composeName)
-            : self::DEFAULT_COMPOSE_NAME;
-
-        ComposeSource::store($dir, [], $content, self::MAX_COMPOSE_BYTES, self::MAX_TOTAL_BYTES, $name);
+        return new AgentArtifactPaths($this->appsPath, $this->databasePath, $this->keysDir);
     }
 
-    /**
-     * Tulis berkas pendukung (cadangan kontrak; packager belum mengirimnya) —
-     * hanya nama relatif yang aman & bukan berkas sistem yang diterima
-     * ({@see self::validate()}).
-     *
-     * @param array<string,string> $files
-     */
-    private function writeFiles(string $dir, array $files): void
+    /** Penulis artefak (compose/berkas/template/deploy key/penanda kepemilikan). */
+    private function writer(): AgentArtifactWriter
     {
-        foreach ($files as $relative => $content) {
-            $path = $dir . '/' . $relative;
-            $parent = dirname($path);
-            if (!is_dir($parent) && !@mkdir($parent, 0755, true) && !is_dir($parent)) {
-                throw new RuntimeException('Gagal membuat direktori artefak ' . $parent . '.');
-            }
-            if (@file_put_contents($path, $content, LOCK_EX) === false) {
-                throw new RuntimeException('Gagal menulis artefak ' . $relative . '.');
-            }
-        }
+        return new AgentArtifactWriter($this->paths(), $this->catalog());
     }
 
-    /**
-     * Template dari katalog template **agent** (`templates/<slug>/`) — jalur yang
-     * sama dipakai control plane saat create. Dipanggil **sebelum** direktori app
-     * disentuh supaya template yang tidak ada di checkout agent tidak
-     * meninggalkan artefak setengah jadi.
-     *
-     * @return array<string,mixed> dokumen template (hasil `TemplateCatalog::require()`)
-     * @throws RuntimeException template tidak ada / tidak valid
-     */
-    private function resolveTemplate(string $slug): array
+    /** Checkout repo app di server ini (`git clone` + identitas remote). */
+    private function repo(): AgentArtifactRepo
     {
-        try {
-            return $this->catalog()->require($slug);
-        } catch (\Throwable $e) {
-            throw new RuntimeException(
-                'Template "' . $slug . '" tidak bisa dipakai di server agent ini ('
-                . $e->getMessage() . '). Sinkronkan checkout server agent (template pull) lalu deploy lagi — '
-                . 'job dihentikan supaya app tidak setengah jadi.'
-            );
-        }
+        return new AgentArtifactRepo($this->paths(), $this->git(), $this->runner());
     }
 
-    /**
-     * Materialisasi app ber-template lewat jalur kontrol plane
-     * (`TemplateCatalog::materialize()` ⇒ `ComposeSource::store()`), sehingga
-     * hasilnya identik: compose utama + berkas pendukung dari `files/`.
-     *
-     * @param array<string,mixed> $template
-     */
-    private function writeTemplate(string $dir, array $template): void
+    /** Keadaan direktori artefak (drop stale / preflight / forget). */
+    private function state(): AgentArtifactState
     {
-        $this->catalog()->materialize($template, $dir, self::MAX_COMPOSE_BYTES, self::MAX_TOTAL_BYTES);
-    }
-
-    /**
-     * Tulis private key deploy app.
-     *
-     * Lokasi = **path yang dibaca agent saat deploy**
-     * (`LocalDeployer::appSshKeyPath()`): `{deploy.database_path}/{ssh_key}`;
-     * bila app tidak menyimpan `ssh_key`, dipakai lokasi kanonik
-     * `{deploy.ssh_keys_path}/{name}` (API `SshKeyManager`) — mode direktori
-     * `0700` & berkas `0600` sama seperti `SshKeyManager`.
-     *
-     * Ditulis ke berkas sementara `0600` lalu `rename()` (atomik): tidak pernah
-     * ada jendela waktu kunci setengah tertulis dengan mode salah.
-     *
-     * @param array<string,mixed> $app
-     */
-    private function writeKey(array $app, string $content): void
-    {
-        $target = $this->keyPath($app);
-        $dir = dirname($target);
-
-        if (!is_dir($dir)) {
-            if (!@mkdir($dir, self::PRIVATE_KEY_DIR_MODE, true) && !is_dir($dir)) {
-                throw new RuntimeException('Gagal membuat direktori deploy key (' . $dir . ').');
-            }
-        }
-        // Kunci privat = rahasia ⇒ direktori tempatnya wajib 0700. Direktori data
-        // (`deploy.database_path`) sendiri tidak pernah diubah modenya, karena ia
-        // juga memuat `env/` yang dibaca proses lain.
-        if (rtrim($dir, '/') !== rtrim($this->databasePath(), '/')) {
-            @chmod($dir, self::PRIVATE_KEY_DIR_MODE);
-        }
-
-        $tmp = $target . '.tmp' . bin2hex(random_bytes(4));
-        if (@file_put_contents($tmp, $content) === false) {
-            throw new RuntimeException('Gagal menulis deploy key app di server agent.');
-        }
-        @chmod($tmp, self::PRIVATE_KEY_MODE);
-        if (!@rename($tmp, $target)) {
-            @unlink($tmp);
-            throw new RuntimeException('Gagal memasang deploy key app di server agent (' . $target . ').');
-        }
-        @chmod($target, self::PRIVATE_KEY_MODE);
-    }
-
-    /**
-     * Path absolut private key deploy app di agent — cermin
-     * `LocalDeployer::appSshKeyPath()` (pembaca sebenarnya).
-     *
-     * @param array<string,mixed> $app
-     */
-    private function keyPath(array $app): string
-    {
-        $relative = is_scalar($app['ssh_key'] ?? null) ? trim((string) $app['ssh_key']) : '';
-        if ($relative !== '') {
-            return $this->databasePath() . '/' . ComposeSource::sanitizeName($relative);
-        }
-
-        return $this->keysDir() . '/' . self::appDirName($app);
-    }
-
-    // ==================================================================
-    // Helper
-    // ==================================================================
-
-    /**
-     * Nama file compose yang sah: satu segmen aman + salah satu nama utama yang
-     * dikenali `ComposeSource` (`docker-compose.yml`, `compose.yaml`, …).
-     */
-    private static function composeName(string $name): string
-    {
-        $safe = self::safeName($name);
-        if (!ComposeSource::isMainFileName($safe)) {
-            throw new InvalidArgumentException(
-                'Nama file compose tidak dikenali: ' . $safe . ' (harus salah satu dari '
-                . implode(', ', ComposeSource::MAIN_FILES) . ').'
-            );
-        }
-
-        return $safe;
-    }
-
-    /**
-     * Nama file relatif yang aman sebagai artefak — pola
-     * {@see ComposeSource::sanitizeName()} (tolak absolut, `..`, segmen aneh),
-     * tapi galatnya diklasifikasikan sebagai **bentuk payload tidak sah**
-     * (`InvalidArgumentException`) supaya controller bisa menjawab 400 tanpa
-     * menyentuh disk.
-     */
-    private static function safeName(string $name): string
-    {
-        try {
-            return ComposeSource::sanitizeName($name);
-        } catch (RuntimeException $e) {
-            throw new InvalidArgumentException('Nama berkas artefak tidak sah: ' . $name, 0, $e);
-        }
-    }
-
-    /**
-     * Nama file compose utama app: dari `compose_name` artefak, atau
-     * `compose_files` app, atau deteksi di disk, terakhir nama default.
-     *
-     * @param array<string,mixed> $app
-     */
-    private function mainNameOf(array $app, string $dir): string
-    {
-        $declared = ComposeSource::mainFile($app);
-        if ($declared !== '') {
-            return $declared;
-        }
-
-        $detected = ComposeSource::detectMainFile($dir);
-
-        return $detected !== '' ? $detected : self::DEFAULT_COMPOSE_NAME;
-    }
-
-    /** Direktori app agent (`apps_path/<name>`). */
-    private function appDir(string $name): string
-    {
-        return $this->appsPath() . '/' . $name;
-    }
-
-    /** Direktori app agent (config `deploy.apps_path`). */
-    private function appsPath(): string
-    {
-        $path = rtrim($this->appsPath ?? (string) config('deploy.apps_path'), '/');
-        if ($path === '') {
-            throw new RuntimeException('Konfigurasi `deploy.apps_path` kosong — artefak tidak bisa ditulis.');
-        }
-
-        return $path;
-    }
-
-    /** Direktori data agent (`keys/`, `env/`) — config `deploy.database_path`. */
-    private function databasePath(): string
-    {
-        $path = rtrim($this->databasePath ?? (string) config('deploy.database_path'), '/');
-        if ($path === '') {
-            throw new RuntimeException('Konfigurasi `deploy.database_path` kosong — deploy key tidak bisa ditulis.');
-        }
-
-        return $path;
-    }
-
-    /** Direktori deploy key (config `deploy.ssh_keys_path`, lewat `SshKeyManager`). */
-    private function keysDir(): string
-    {
-        return rtrim($this->keysDir ?? (string) (new SshKeyManager())->keysDir(), '/');
+        return new AgentArtifactState($this->paths(), $this->repo(), $this->writer());
     }
 
     /** Katalog template agent (config `deploy.templates_path`). */

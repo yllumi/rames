@@ -3,20 +3,13 @@ declare(strict_types=1);
 
 namespace app\library\Relocate;
 
-use app\library\Agent\AgentAppProjection;
 use app\library\Agent\AgentClient;
 use app\library\Backup\BackupRegistry;
 use app\library\Backup\BackupSelection;
 use app\library\Deploy\AgentDeployer;
-use app\library\Deploy\AppDirectory;
-use app\library\Deploy\ComposeSource;
-use app\library\Deploy\ContainerNames;
 use app\library\Deploy\ServerResolver;
-use app\library\Domain\AppDomains;
-use app\library\Docker\AppPorts;
 use app\library\Storage\AppStore;
 use app\library\Storage\ServerStore;
-use app\library\Update\AgentVersionGate;
 use Closure;
 use InvalidArgumentException;
 use RuntimeException;
@@ -52,7 +45,10 @@ use RuntimeException;
  *
  * Instance: seluruh dependensi dapat disuntikkan (store temp, factory sisi
  * lokal/agent) sehingga teruji tanpa Docker/HTTP. Tanpa state lintas-request
- * dan tanpa secret di ringkasan/log.
+ * dan tanpa secret di ringkasan/log. Helper besar dipisah ke kolaborator:
+ * {@see MigrationPreflight}, {@see MigrationProgress},
+ * {@see MigrationAppState}, {@see MigrationDomainHandover}, dan
+ * {@see MigrationBackupRemap}.
  */
 final class MigrationService
 {
@@ -68,31 +64,6 @@ final class MigrationService
     public const STATUS_PLANNED = 'planned';
     public const STATUS_DONE = 'done';
     public const STATUS_ERROR = 'error';
-
-    /**
-     * Field state yang dipulihkan dari snapshot `stateSnapshot()` saat rollback.
-     * `host_ports` **bukan** bagian daftar ini — snapshot-nya diambil terpisah di
-     * `stateSnapshot()` dan memang ikut dikembalikan saat rollback (lihat
-     * `rollback()` yang meng-unset lalu menulis ulang `host_ports`).
-     */
-    private const STATE_FIELDS = [
-        'status',
-        'stage',
-        'message',
-        'error',
-        'containers',
-        'deploy_history',
-        'ssl_status',
-        'ssl_stage',
-        'ssl_message',
-        'ssl_error',
-        'ssl_expires_at',
-        'custom_ssl_status',
-        'custom_ssl_stage',
-        'custom_ssl_message',
-        'custom_ssl_error',
-        'custom_ssl_expires_at',
-    ];
 
     private readonly ?AppStore $apps;
 
@@ -120,6 +91,15 @@ final class MigrationService
     private readonly ?BackupRegistry $backupRegistry;
 
     /**
+     * Pembuat redirect domain lama (pasca-sukses). Signature:
+     * `fn(string $oldFqdn, string $newFqdn, string $sourceServerId, string $actorId, bool $issueSsl, bool $secure): array{ok:bool,error:string}`
+     * — `$secure` opsional (pemanggil lama 5 argumen tetap kompatibel).
+     *
+     * @var Closure(string,string,string,string,bool,bool):array{ok:bool,error:string}|null
+     */
+    private readonly ?Closure $redirector;
+
+    /**
      * @param AppStore|null     $apps     store app control plane
      * @param ServerStore|null  $servers  registry server
      * @param MigrationLog|null $log      rekaman/log migrasi
@@ -131,6 +111,7 @@ final class MigrationService
      * @param MigrationLock|null $lock     lock per app; null = direktori rekaman migrasi
      * @param BackupSelection|null $backupSelection seleksi backup (seam uji path temp)
      * @param BackupRegistry|null  $backupRegistry  registry riwayat backup (seam uji path temp)
+     * @param callable|null     $redirector pembuat redirect domain lama (seam uji); null = {@see \app\library\Domain\OldDomainRedirector}
      */
     public function __construct(
         ?AppStore $apps = null,
@@ -144,6 +125,7 @@ final class MigrationService
         ?MigrationLock $lock = null,
         ?BackupSelection $backupSelection = null,
         ?BackupRegistry $backupRegistry = null,
+        ?callable $redirector = null,
     ) {
         $this->apps = $apps;
         $this->servers = $servers;
@@ -156,6 +138,7 @@ final class MigrationService
         $this->lock = $lock;
         $this->backupSelection = $backupSelection;
         $this->backupRegistry = $backupRegistry;
+        $this->redirector = $redirector !== null ? Closure::fromCallable($redirector) : null;
     }
 
     /**
@@ -218,21 +201,25 @@ final class MigrationService
         $appName = trim((string) ($app['name'] ?? ''));
         $from = AppStore::serverIdOf($app);
 
-        $this->assertOriginManaged($app);
+        $preflight = $this->preflight();
+        $progress = $this->progressLog();
+        $appState = $this->appState();
+
+        $preflight->assertOriginManaged($app);
         if ($from === $to) {
             throw new InvalidArgumentException(
                 'Server sumber dan tujuan sama (' . $to . ') — migrasi tidak diperlukan.'
             );
         }
 
-        $this->assertNotBusy($app, $appId);
+        $preflight->assertNotBusy($app, $appId);
 
         $resolver = $this->resolver();
-        $sourceServer = $this->resolveServer($resolver, $from, 'sumber');
-        $targetServer = $this->resolveServer($resolver, $to, 'tujuan');
+        $sourceServer = $preflight->resolveServer($resolver, $from, 'sumber');
+        $targetServer = $preflight->resolveServer($resolver, $to, 'tujuan');
 
-        $this->assertCapable($sourceServer, 'migration_push');
-        $this->assertCapable($targetServer, 'migration_pull');
+        $preflight->assertCapable($sourceServer, 'migration_push');
+        $preflight->assertCapable($targetServer, 'migration_pull');
 
         // Repo migrasi di control plane hanya dipakai bila **sumber lokal**
         // (control plane menjalankan restic untuk push). Untuk agent → agent,
@@ -243,7 +230,7 @@ final class MigrationService
             $this->repo()->assertConfigured();
         }
 
-        $this->assertTargetAvailable($app, $to, $resolver);
+        $preflight->assertTargetAvailable($app, $to, $resolver);
 
         if ($includeData) {
             if ($from === ServerStore::LOCAL_ID) {
@@ -257,7 +244,7 @@ final class MigrationService
         $migrationId = $providedId !== '' ? $providedId : bin2hex(random_bytes(8));
 
         if ($dryRun) {
-            $this->logLine($migrationId, 'plan', 'Preflight lolos (dry-run) — tidak ada efek samping.');
+            $progress->logLine($migrationId, 'plan', 'Preflight lolos (dry-run) — tidak ada efek samping.');
 
             return [
                 'migration_id' => $migrationId,
@@ -347,7 +334,12 @@ final class MigrationService
             $sourceSide = $this->side($from, $app);
             $targetSide = $this->side($to, $app);
 
-            $previous = $this->stateSnapshot($app);
+            // Domain efektif SEBELUM switch — dipakai setelah sukses untuk
+            // memutuskan redirect domain lama (FQDN lama bisa berubah karena
+            // rebase subdomain ATAU karena domain server tujuan berbeda).
+            $oldEffective = app_subdomain_of($app, $resolver);
+
+            $previous = $appState->stateSnapshot($app);
             $switched = false;
             $targetTouched = false;
             $sourceStopped = false;
@@ -355,49 +347,50 @@ final class MigrationService
             $transferredVolumes = [];
 
             try {
-                $this->step($migrationId, 'stop', 'Menghentikan app di server sumber (' . $from . ') ...');
+                $progress->step($migrationId, 'stop', 'Menghentikan app di server sumber (' . $from . ') ...');
                 $sourceSide->stop($app);
                 $sourceStopped = true;
 
                 if ($includeData) {
-                    $this->step($migrationId, 'push', 'Mengirim data app ke repo migrasi ...');
-                    $summary['snapshots'] = $sourceSide->pushData($app, $migrationId, true, $this->progressLogger($migrationId));
+                    $progress->step($migrationId, 'push', 'Mengirim data app ke repo migrasi ...');
+                    $summary['snapshots'] = $sourceSide->pushData($app, $migrationId, true, $progress->progressLogger($migrationId));
                     foreach ((array) ($summary['snapshots']['volumes'] ?? []) as $volumeRow) {
                         $volumeName = is_array($volumeRow) ? trim((string) ($volumeRow['volume'] ?? '')) : '';
                         if ($volumeName !== '') {
                             $transferredVolumes[$volumeName] = $volumeName;
                         }
                     }
-                    $this->recordSnapshots($migrationId, $summary['snapshots']);
+                    $progress->recordSnapshots($migrationId, $summary['snapshots']);
                 }
 
-                $this->step($migrationId, 'switch', 'Memindahkan app ke server ' . $to . ' ...');
-                $targetDoc = $this->switchServer($appId, $to, $migrationId);
+                $progress->step($migrationId, 'switch', 'Memindahkan app ke server ' . $to . ' ...');
+                $targetDoc = $appState->switchServer($app, $to, $migrationId, $resolver);
                 $switched = true;
+                $newEffective = app_subdomain_of($targetDoc, $resolver);
 
                 $targetTouched = true;
-                $this->step($migrationId, 'deploy', 'Deploy app di server tujuan (' . $to . ') ...');
-                $deployed = $targetSide->deploy($targetDoc, $this->progressLogger($migrationId));
-                $targetDoc = $this->applyState($appId, $targetDoc, $deployed);
+                $progress->step($migrationId, 'deploy', 'Deploy app di server tujuan (' . $to . ') ...');
+                $deployed = $targetSide->deploy($targetDoc, $progress->progressLogger($migrationId));
+                $targetDoc = $appState->applyState($appId, $targetDoc, $deployed);
 
                 if ($includeData) {
-                    $this->step($migrationId, 'stop-target', 'Menghentikan app di target untuk restore data ...');
+                    $progress->step($migrationId, 'stop-target', 'Menghentikan app di target untuk restore data ...');
                     $targetSide->stop($targetDoc);
 
-                    $this->step($migrationId, 'pull', 'Memulihkan data app di target ...');
-                    $summary['snapshots'] = $targetSide->pullData($targetDoc, $migrationId, true, $this->progressLogger($migrationId));
+                    $progress->step($migrationId, 'pull', 'Memulihkan data app di target ...');
+                    $summary['snapshots'] = $targetSide->pullData($targetDoc, $migrationId, true, $progress->progressLogger($migrationId));
 
-                    $this->step($migrationId, 'start-target', 'Menjalankan kembali app di target ...');
+                    $progress->step($migrationId, 'start-target', 'Menjalankan kembali app di target ...');
                     $targetSide->start($targetDoc);
                 }
 
-                $this->step($migrationId, 'state', 'Menarik state eksekusi target ...');
+                $progress->step($migrationId, 'state', 'Menarik state eksekusi target ...');
                 $state = $targetSide->state($targetDoc);
                 if ($state !== []) {
-                    $targetDoc = $this->applyState($appId, $targetDoc, $state);
+                    $targetDoc = $appState->applyState($appId, $targetDoc, $state);
                 }
 
-                $this->remapBackupsAfterMigration(
+                $this->backupRemap($progress)->remapBackupsAfterMigration(
                     $migrationId,
                     $from,
                     $to,
@@ -408,22 +401,35 @@ final class MigrationService
                     $summary
                 );
 
+                // Handover domain lama: vhost sumber dihapus + redirect parkir.
+                // Hanya pasca-sukses, best-effort (kegagalan ⇒ warnings), tidak
+                // pernah mengubah status migrasi.
+                $this->domainHandover($progress, $resolver)->handoverOldDomain(
+                    $summary,
+                    $migrationId,
+                    $from,
+                    $app,
+                    $sourceSide,
+                    $oldEffective,
+                    $newEffective
+                );
+
                 $this->log()->update($migrationId, function (array &$row) use ($summary): void {
                     $row['status'] = self::STATUS_DONE;
                     $row['snapshots'] = $summary['snapshots'];
                     $row['warnings'] = $summary['warnings'];
                     $row['finished_at'] = date('c');
                 });
-                $this->progress($migrationId, 'done', 'Migrasi selesai.');
+                $progress->progress($migrationId, 'done', 'Migrasi selesai.');
 
                 $summary['status'] = self::STATUS_DONE;
 
                 return $summary;
             } catch (\Throwable $e) {
-                $error = $this->errorText($e);
+                $error = $progress->errorText($e);
                 $summary['status'] = self::STATUS_ERROR;
                 $summary['error'] = $error;
-                $this->progress($migrationId, 'error', $error);
+                $progress->progress($migrationId, 'error', $error);
 
                 if (!$switched) {
                     // Belum ada perubahan record. Kembalikan app sumber agar tidak
@@ -432,7 +438,7 @@ final class MigrationService
                         try {
                             $sourceSide->start($app);
                         } catch (\Throwable $restart) {
-                            $summary['warnings'][] = 'App sumber gagal dijalankan kembali: ' . $this->errorText($restart);
+                            $summary['warnings'][] = 'App sumber gagal dijalankan kembali: ' . $progress->errorText($restart);
                         }
                     }
                 } else {
@@ -489,23 +495,17 @@ final class MigrationService
         bool $targetTouched,
         bool $keepTarget,
     ): void {
-        $this->progress($migrationId, 'rollback', 'Rollback: mengembalikan app ke server ' . $from . ' ...');
+        $progress = $this->progressLog();
+        $appState = $this->appState();
 
-        $reverted = $this->apps()->update($appId, function (array &$row) use ($from, $previous): void {
-            $row['server_id'] = $from;
-            foreach (self::STATE_FIELDS as $field) {
-                unset($row[$field]);
-            }
-            unset($row['host_ports']);
-            foreach ($previous as $field => $value) {
-                $row[$field] = $value;
-            }
-        });
+        $progress->progress($migrationId, 'rollback', 'Rollback: mengembalikan app ke server ' . $from . ' ...');
+
+        $reverted = $appState->revertRecord($appId, $from, $previous);
 
         try {
             $sourceSide->start($reverted);
         } catch (\Throwable $e) {
-            $summary['warnings'][] = 'App sumber gagal dijalankan kembali: ' . $this->errorText($e);
+            $summary['warnings'][] = 'App sumber gagal dijalankan kembali: ' . $progress->errorText($e);
         }
 
         // State sumber terbaru (bila agent) — state lokal sudah dikembalikan dari
@@ -515,10 +515,10 @@ final class MigrationService
             try {
                 $doc = $sourceSide->state($reverted);
                 if ($doc !== []) {
-                    $this->applyState($appId, $reverted, $doc);
+                    $appState->applyState($appId, $reverted, $doc);
                 }
             } catch (\Throwable $e) {
-                $summary['warnings'][] = 'State app sumber belum tersalin setelah rollback: ' . $this->errorText($e);
+                $summary['warnings'][] = 'State app sumber belum tersalin setelah rollback: ' . $progress->errorText($e);
                 $this->apps()->update($appId, static function (array &$row): void {
                     $row['status'] = 'unknown';
                     $row['stage'] = 'migration_rollback';
@@ -527,326 +527,15 @@ final class MigrationService
         }
 
         if ($targetTouched && !$keepTarget) {
-            $this->progress($migrationId, 'rollback', 'Membersihkan target (' . $to . ') yang sempat ter-deploy ...');
+            $progress->progress($migrationId, 'rollback', 'Membersihkan target (' . $to . ') yang sempat ter-deploy ...');
             $cleanupDoc = $targetDoc !== [] ? $targetDoc : ['id' => $appId, 'name' => (string) ($summary['app'] ?? ''), 'server_id' => $to];
             try {
                 $targetSide->teardown($cleanupDoc);
             } catch (\Throwable $e) {
-                $summary['warnings'][] = 'Target tidak bisa dibersihkan otomatis: ' . $this->errorText($e);
+                $summary['warnings'][] = 'Target tidak bisa dibersihkan otomatis: ' . $progress->errorText($e);
             }
         } elseif ($targetTouched) {
             $summary['warnings'][] = 'Target dibiarkan ter-deploy (--keep-target-on-failure).';
-        }
-    }
-
-    /**
-     * Pindahkan `server_id` + reset state turunan (atomik di store).
-     *
-     * @param array<string,mixed> $app
-     * @return array<string,mixed> dokumen app setelah switch
-     */
-    private function switchServer(string $appId, string $to, string $migrationId): array
-    {
-        return $this->apps()->update($appId, static function (array &$row) use ($to, $migrationId): void {
-            $row['server_id'] = $to;
-            $row['status'] = 'unknown';
-            $row['stage'] = 'migration';
-            $row['message'] = 'Migrasi ke server ' . $to . ' berjalan (migrasi ' . $migrationId . ').';
-            $row['error'] = null;
-            $row['containers'] = [];
-            unset($row['host_ports']);
-        });
-    }
-
-    /**
-     * Terapkan sebagian dokumen state (hasil deploy/pull) ke store.
-     *
-     * @param array<string,mixed> $app
-     * @param array<string,mixed> $patch
-     * @return array<string,mixed>
-     */
-    private function applyState(string $appId, array $app, array $patch): array
-    {
-        $fields = array_merge(AgentAppProjection::EXECUTION, ['ssl_stage', 'ssl_message', 'ssl_error', 'ssl_expires_at', 'custom_ssl_status', 'custom_ssl_stage', 'custom_ssl_message', 'custom_ssl_error', 'custom_ssl_expires_at', 'host_ports']);
-        foreach ($fields as $field) {
-            if (array_key_exists($field, $patch)) {
-                $app[$field] = $patch[$field];
-            }
-        }
-
-        $fresh = $this->apps()->find($appId);
-        if ($fresh === null) {
-            return $app;
-        }
-
-        $changes = array_intersect_key($app, array_flip($fields));
-        if ($changes === []) {
-            return $fresh;
-        }
-
-        return $this->apps()->update($appId, static function (array &$row) use ($changes): void {
-            foreach ($changes as $field => $value) {
-                $row[$field] = $value;
-            }
-        });
-    }
-
-    /**
-     * Snapshot field state (untuk rollback).
-     *
-     * @param array<string,mixed> $app
-     * @return array<string,mixed>
-     */
-    private function stateSnapshot(array $app): array
-    {
-        $snapshot = [];
-        foreach (self::STATE_FIELDS as $field) {
-            if (array_key_exists($field, $app)) {
-                $snapshot[$field] = $app[$field];
-            }
-        }
-        if (array_key_exists('host_ports', $app)) {
-            $snapshot['host_ports'] = $app['host_ports'];
-        }
-
-        return $snapshot;
-    }
-
-    /**
-     * Pindahkan riwayat/seleksi backup volume ke scope server tujuan setelah
-     * migrasi sukses sehingga tab Backup app menunjuk server baru.
-     *
-     * Kegagalan remap **tidak** menggagalkan migrasi (data sudah berpindah);
-     * dilaporkan sebagai warning supaya operator bisa memperbaiki store/scope
-     * secara manual. `include_data=false` tidak memindahkan data, jadi riwayat
-     * backup sengaja dibiarkan di server sumber.
-     *
-     * @param array<int,string>   $volumes nama volume yang benar-benar dipindahkan (push sumber)
-     * @param array<string,mixed> $summary ringkasan dimutasi (warnings)
-     */
-    private function remapBackupsAfterMigration(
-        string $migrationId,
-        string $from,
-        string $to,
-        string $appId,
-        string $appName,
-        bool $includeData,
-        array $volumes,
-        array &$summary
-    ): void {
-        if (!$includeData) {
-            $summary['warnings'][] = 'Migrasi tanpa data: riwayat backup volume tetap di server sumber.';
-
-            return;
-        }
-
-        $volumes = array_values(array_unique(array_filter(array_map(
-            static fn (mixed $volume): string => trim((string) $volume),
-            $volumes
-        ), static fn (string $volume): bool => $volume !== '')));
-        if ($volumes === []) {
-            return;
-        }
-
-        $this->step($migrationId, 'backup', 'Memindahkan riwayat backup volume ke server tujuan ...');
-
-        try {
-            $selection = $this->backupSelection ?? new BackupSelection();
-            if ($from === ServerStore::LOCAL_ID) {
-                $selection->remapToServer($to, $volumes);
-            } else {
-                $selection->remapBetweenServers($from, $to, $volumes);
-            }
-        } catch (\Throwable $e) {
-            $summary['warnings'][] = 'Seleksi backup tidak bisa diremap ke server tujuan: ' . $this->errorText($e);
-        }
-
-        try {
-            $registry = $this->backupRegistry ?? new BackupRegistry();
-            if ($from === ServerStore::LOCAL_ID) {
-                $registry->remapToServer($to, $volumes, $appId, $appName);
-            } else {
-                $registry->remapBetweenServers($from, $to, $volumes, $appId, $appName);
-            }
-        } catch (\Throwable $e) {
-            $summary['warnings'][] = 'Registry backup tidak bisa diremap ke server tujuan: ' . $this->errorText($e);
-        }
-    }
-
-    /**
-     * Preflight bentrok nama/domain/port/prefix container di target.
-     *
-     * @param array<string,mixed> $app
-     */
-    private function assertTargetAvailable(array $app, string $to, ServerResolver $resolver): void
-    {
-        $appId = (string) ($app['id'] ?? '');
-        $name = trim((string) ($app['name'] ?? ''));
-        $apps = $this->apps()->all();
-
-        if ($name !== '' && $this->apps()->nameExistsOnServer($name, $to)) {
-            throw new InvalidArgumentException(
-                'Nama app "' . $name . '" sudah dipakai di server tujuan (' . $to . ') — migrasi dibatalkan.'
-            );
-        }
-
-        $probe = $app;
-        $probe['server_id'] = $to;
-        $domains = [app_subdomain_of($probe, $resolver)];
-        $custom = trim((string) ($app['custom_domain'] ?? ''));
-        if ($custom !== '') {
-            $domains[] = $custom;
-        }
-        foreach ((array) ($app['custom_domains'] ?? []) as $alias) {
-            if (is_array($alias) && trim((string) ($alias['domain'] ?? '')) !== '') {
-                $domains[] = trim((string) $alias['domain']);
-            }
-        }
-
-        foreach (array_values(array_unique($domains)) as $domain) {
-            $owner = AppDomains::ownerOf($apps, $domain, $appId, $to);
-            if ($owner !== null) {
-                throw new InvalidArgumentException(
-                    'Domain ' . $domain . ' sudah dipakai app "' . (string) ($owner['app_name'] ?? '?')
-                    . '" di server tujuan (' . $to . ') — migrasi dibatalkan.'
-                );
-            }
-        }
-
-        foreach (AppPorts::all($app) as $port) {
-            $host = (int) ($port['host'] ?? 0);
-            if ($host <= 0) {
-                continue;
-            }
-            $owner = AppPorts::conflictsOn($apps, $host, $to, $appId);
-            if ($owner !== null) {
-                throw new InvalidArgumentException(
-                    'Host port ' . $host . ' sudah dipakai app "' . (string) ($owner['name'] ?? '?')
-                    . '" di server tujuan (' . $to . ') — ubah port app sebelum migrasi.'
-                );
-            }
-        }
-
-        $prefix = ContainerNames::normalizePrefix($app['container_prefix'] ?? '');
-        if ($prefix !== '') {
-            foreach ($apps as $other) {
-                if ((string) ($other['id'] ?? '') === $appId || AppStore::serverIdOf($other) !== $to) {
-                    continue;
-                }
-                if (ContainerNames::normalizePrefix($other['container_prefix'] ?? '') === $prefix) {
-                    throw new InvalidArgumentException(
-                        'Prefix container "' . $prefix . '" sudah dipakai app "' . (string) ($other['name'] ?? '?')
-                        . '" di server tujuan (' . $to . ') — migrasi dibatalkan.'
-                    );
-                }
-            }
-        }
-    }
-
-    /**
-     * Tolak app yang sedang diproses proses lain: deploy berjalan (`status`
-     * `deploying`) atau migrasi berjalan (`stage` `migration`). Lock per app
-     * menutup sisa jendela balapan setelah preflight.
-     *
-     * @param array<string,mixed> $app
-     * @throws MigrationBusyException
-     */
-    private function assertNotBusy(array $app, string $appId): void
-    {
-        $status = strtolower(trim((string) ($app['status'] ?? '')));
-        $stage = strtolower(trim((string) ($app['stage'] ?? '')));
-
-        if ($status === 'deploying') {
-            throw new MigrationBusyException(
-                'App "' . $appId . '" sedang deploying — tunggu sampai deploy selesai sebelum migrasi.'
-            );
-        }
-        if ($stage === 'migration') {
-            throw new MigrationBusyException(
-                'App "' . $appId . '" sedang dimigrasikan (stage=migration) — migrasi lain tidak boleh berjalan bersamaan.'
-            );
-        }
-    }
-
-    /**
-     * `origin` harus managed: app folder/imported tidak punya artefak yang bisa
-     * dikelola server lain.
-     *
-     * @param array<string,mixed> $app
-     * @throws InvalidArgumentException
-     */
-    private function assertOriginManaged(array $app): void
-    {
-        if (AppDirectory::isFolder($app)) {
-            throw new InvalidArgumentException(
-                'App mode folder project (origin=folder) memakai folder milik host ini — tidak bisa dimigrasikan.'
-            );
-        }
-        if (ComposeSource::isImported($app)) {
-            throw new InvalidArgumentException(
-                'App hasil impor project compose eksternal (origin=imported) tidak dikelola Rames — tidak bisa dimigrasikan.'
-            );
-        }
-    }
-
-    /**
-     * Baris server target/sumber yang aktif & sah.
-     *
-     * @return array<string,mixed>
-     */
-    private function resolveServer(ServerResolver $resolver, string $serverId, string $role): array
-    {
-        try {
-            $server = $resolver->resolve($serverId);
-        } catch (RuntimeException $e) {
-            throw new InvalidArgumentException('Server ' . $role . ' tidak dikenal: ' . $e->getMessage());
-        }
-
-        if (!ServerResolver::isEnabled($server)) {
-            throw new InvalidArgumentException('Server ' . $role . ' (' . $serverId . ') dinonaktifkan — aktifkan dulu.');
-        }
-
-        if (!ServerResolver::isLocal($server)) {
-            try {
-                ServerResolver::baseUrl($server);
-            } catch (RuntimeException $e) {
-                throw new InvalidArgumentException('Konfigurasi server ' . $role . ' tidak valid: ' . $e->getMessage());
-            }
-        }
-
-        return $server;
-    }
-
-    /**
-     * Fail-closed dukungan op migrasi oleh server agent. Server lokal selalu
-     * mampu (kode yang sama sudah memuat kelasnya).
-     *
-     * @param array<string,mixed> $server
-     * @throws InvalidArgumentException
-     */
-    private function assertCapable(array $server, string $op): void
-    {
-        if (ServerResolver::isLocal($server)) {
-            return;
-        }
-
-        if (!in_array($op, \app\library\Deploy\DeployWorkerLauncher::MODES, true)) {
-            throw new RuntimeException(
-                'Op "' . $op . '" belum ada di worker deploy kode ini — migrasi dibatalkan (kesalahan implementasi).'
-            );
-        }
-
-        $report = AgentVersionGate::check($server, $op);
-        if (!$report['ok']) {
-            throw new InvalidArgumentException(implode(' ', $report['errors']));
-        }
-
-        if (!in_array($op, $report['capabilities'], true)) {
-            throw new InvalidArgumentException(
-                'Server "' . trim((string) ($server['name'] ?? ($server['id'] ?? ''))) . '": agen belum melaporkan '
-                . 'dukungan op `' . $op . '` — perbarui agen di server itu lalu jalankan Test connection sebelum migrasi '
-                . '(capabilities lama/kosong tidak ditebak).'
-            );
         }
     }
 
@@ -876,53 +565,34 @@ final class MigrationService
         return new AgentMigrationSide($agent);
     }
 
-    /**
-     * @param array<string,mixed> $snapshots
-     */
-    private function recordSnapshots(string $migrationId, array $snapshots): void
+    /** Preflight fail-fast (tanpa efek samping) untuk satu migrasi. */
+    private function preflight(): MigrationPreflight
     {
-        $this->log()->update($migrationId, static function (array &$row) use ($snapshots): void {
-            $row['snapshots'] = $snapshots;
-        });
+        return new MigrationPreflight($this->apps);
     }
 
-    private function step(string $migrationId, string $stage, string $message): void
+    /** Rekaman langkah/log/progres migrasi. */
+    private function progressLog(): MigrationProgress
     {
-        $this->log()->update($migrationId, static function (array &$row) use ($stage, $message): void {
-            $row['steps'][] = ['at' => date('c'), 'stage' => $stage, 'message' => $message];
-        });
-        $this->progress($migrationId, $stage, $message);
+        return new MigrationProgress($this->log, $this->logger);
     }
 
-    /** Callback logger untuk job agent (meneruskan baris log ke log migrasi). */
-    private function progressLogger(string $migrationId): callable
+    /** Mutasi state app selama migrasi (switch/apply/snapshot/rollback record). */
+    private function appState(): MigrationAppState
     {
-        return function (string $stage, string $message) use ($migrationId): void {
-            $this->progress($migrationId, $stage, $message);
-        };
+        return new MigrationAppState($this->apps);
     }
 
-    /** Tulis progres ke berkas log migrasi + teruskan ke logger pemanggil. */
-    private function progress(string $migrationId, string $stage, string $message): void
+    /** Remap riwayat/seleksi backup ke server tujuan. */
+    private function backupRemap(MigrationProgress $progress): MigrationBackupRemap
     {
-        $this->log()->append($migrationId, $stage, $message);
-        $this->logLine($migrationId, $stage, $message);
+        return new MigrationBackupRemap($progress, $this->backupSelection, $this->backupRegistry);
     }
 
-    /** Logger pemanggil saja (dipakai dry-run yang tidak boleh menulis apa pun). */
-    private function logLine(string $migrationId, string $stage, string $message): void
+    /** Handover domain lama (vhost sumber + redirect parkir). */
+    private function domainHandover(MigrationProgress $progress, ServerResolver $resolver): MigrationDomainHandover
     {
-        if ($this->logger !== null) {
-            ($this->logger)($stage, $message);
-        }
-    }
-
-    /** Pesan galat ringkas satu baris (tanpa newline). */
-    private function errorText(\Throwable $e): string
-    {
-        $message = trim((string) preg_replace('/\s+/', ' ', $e->getMessage()));
-
-        return $message !== '' ? $message : 'galat tanpa pesan';
+        return new MigrationDomainHandover($progress, $resolver, $this->apps, $this->redirector);
     }
 
     private function resolver(): ServerResolver

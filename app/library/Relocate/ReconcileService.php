@@ -457,7 +457,7 @@ final class ReconcileService
 
     /**
      * Alasan app **tidak** boleh direkonsiliasi saat ini (`null` = aman). Murni,
-     * tanpa I/O; predikatnya **sama** dengan guard `MigrationService::assertNotBusy()`.
+     * tanpa I/O; predikatnya **sama** dengan guard `MigrationPreflight::assertNotBusy()`.
      *
      * @param array<string,mixed> $app
      */

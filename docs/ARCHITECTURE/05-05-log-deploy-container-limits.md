@@ -96,7 +96,7 @@ Kartu **Port container** di tab Container detail app (SPECS §7.6d) mengubah **p
 
 > **GOTCHA — penulisan vhost tetap dipanggil, tetapi bukan syarat fitur.** `LocalDeployer::applyPorts()` masih memanggil `writeNginxConfigStep()`. Jangan mengklaim config Nginx "tidak pernah ditulis"; yang benar: host port tetap sehingga `proxy_pass` tidak berubah dan penulisan ulang bersifat idempoten. Jangan pula menghapus panggilan itu tanpa mengganti invarian "vhost selalu sinkron dengan container".
 
-> **GOTCHA — `primary_port` hanya berubah bila mapping yang di-proxy ikut berubah.** `primaryPortFromPlan()` mencari baris dengan host target `proxy_pass` (dan `primary_service` bila ada); perubahan pada mapping lain tidak boleh menggeser `primary_port`. Gejala bila salah: domain app menunjuk port container yang salah setelah edit mapping sekunder.
+> **GOTCHA — `primary_port` hanya berubah bila mapping yang di-proxy ikut berubah.** `PortOverridePlanner::primaryPortFromPlan()` mencari baris dengan host target `proxy_pass` (dan `primary_service` bila ada); perubahan pada mapping lain tidak boleh menggeser `primary_port`. Gejala bila salah: domain app menunjuk port container yang salah setelah edit mapping sekunder.
 
 > **WAJIB — satu renderer.** `PortOverrides::render()` dipakai jalur lokal, create app (`AppArtifactControllerBase::writeOverride()`, §5.1) dan `AgentArtifactPackager::renderPortOverrides()` (delegasi). Menambah renderer kedua membuat app lokal & app agent menerima isi override berbeda.
 

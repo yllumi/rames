@@ -52,6 +52,11 @@ final class LocalMigrationSide implements MigrationSide
         $this->deployer($app)->teardown($app);
     }
 
+    public function removeVhost(array $app): void
+    {
+        $this->deployer($app)->removeNginxConfig($app);
+    }
+
     public function pushData(array $app, string $migrationId, bool $includeFiles, callable $logger, bool $includeVolumes = true, bool $includeAppDir = false): array
     {
         return [
