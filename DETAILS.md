@@ -781,6 +781,26 @@ Exit code: **0** sukses/`--dry-run`/`skipped`; **1** ada app `failed` (termasuk 
 
 > **WAJIB** memakai `agentify` (bukan `migrate`) untuk app legacy `local` di host/daemon yang sama: `migrate` menyalin volume lewat repo migrasi (lambat, butuh ruang dua kali) dan `--to=local` memang ditolak; sedangkan `localize` sudah dinonaktifkan.
 
+### Memindahkan direktori app hasil `claim`/`adopt` ke root agent (host yang sama)
+
+App yang **sudah ter-claim** ke agent tidak bisa memakai `agentify` (itu hanya untuk app `server_id=local`). Bila direktorinya masih tertinggal di root control plane lama (mis. `/opt/rames/apps/<app>`) sementara agent memakai root-nya sendiri (mis. `/opt/rames-agent/apps/<app>`), agent akan menolak `start`/`deploy`/`rebuild`:
+
+- `app repo Git`: *"Direktori artefak app (…) sudah ada dan bukan clone git (tanpa remote `.git`)"* — pemeriksaan `git -C <dir> remote get-url origin` berjalan **di dalam container agent**, jadi kepemilikan direktori wajib sama dengan user container.
+- `app compose`: *"…tidak punya file compose … di server agent ini"* atau *"…bukan milik app ini (tanpa penanda kepemilikan)"* — agent menolak direktori non-kosong **tanpa** penanda `.rames-artifact.json`.
+
+Skrip host (jalankan **sebagai root di host agent**, default dry-run):
+
+```bash
+sudo ./host/migrate-claimed-apps.sh --from /opt/rames/apps --apps "cpjunior bitoko"   # rencana
+sudo ./host/migrate-claimed-apps.sh --from /opt/rames/apps --apps "cpjunior bitoko" --apply
+```
+
+Perilaku: cadangan `.tgz` per app → direktori tujuan yang sudah ada diarsipkan (`.bak-<timestamp>`, tidak dihapus) → **repo**: `rsync -aHAX` termasuk `.git` + `chown` ke user container + verifikasi `git remote get-url origin` di dalam container; **compose**: tanpa rsync (biarkan agent membuat direktori + penanda saat **Deploy Ulang**), salinan data bind dilakukan setelah deploy sukses. `--all` memproses semua isi `--from`; `--owner UID:GID` menimpa deteksi otomatis.
+
+> **DILARANG** menyamakan kepemilikan direktori app dengan owner direktori `apps` (user host) — patokannya user **container agent** (`docker exec rames-agent id -u`). `git config --global --add safe.directory` hanya tambalan sementara dan hilang saat container dibuat ulang.
+
+Setelah semua app terbukti Running di agent, baru arsipkan root lama (`mv /opt/rames/apps /opt/rames/apps.bak-<tanggal>`) — jangan hapus, dan jangan menyentuh named volume.
+
 ### Menyatukan repo restic ke satu zone/prefix
 
 Tujuan: seluruh snapshot (volume app per server, state dashboard, migrasi) berada di **satu bucket/zone** dengan **prefix terpisah**, sehingga kredensial & kebijakan retensi mudah dikelola setelah beberapa agent dikonsolidasikan.
