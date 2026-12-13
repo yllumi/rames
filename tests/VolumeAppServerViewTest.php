@@ -289,10 +289,10 @@ class VolumeAppServerViewTest extends TestCase
         ]);
 
         self::assertStringContainsString('<th>Server</th>', $html);
-        // Nama server (bukan id mentah) untuk baris agent; "lokal" untuk sisanya.
-        self::assertMatchesRegularExpression('/app-jakarta[\s\S]{0,600}badge-deploying[\s\S]{0,200}vps-jakarta/', $html);
+        // Nama server agent (bukan id mentah) tanpa badge `agent`; "lokal" untuk sisanya.
+        self::assertMatchesRegularExpression('/app-jakarta[\s\S]{0,600}<span class="mono d-block text-nowrap">vps-jakarta<\/span>/', $html);
         self::assertMatchesRegularExpression('/app-lokal[\s\S]{0,600}>lokal \(legacy\)</', $html);
-        self::assertStringNotContainsString('badge-deploying</span> <span class="mono d-block">srv-jakarta<', $html);
+        self::assertStringNotContainsString('>agent</span>', $html, 'badge agent di kolom Server tidak dirender lagi');
 
         // Pemilih filter (admin) + nilai terpilih + tab mempertahankan filter.
         self::assertStringContainsString('id="server-filter"', $html);

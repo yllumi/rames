@@ -272,7 +272,6 @@ $__tab = static function (string $key, string $label, int $count) use ($__scope,
               </td>
               <td class="small">
                 <?php if ($__card['serverKind'] === 'agent'): ?>
-                  <span class="badge badge-deploying" title="App berjalan di server agent, bukan di host dashboard">agent</span>
                   <span class="mono d-block text-nowrap"><?= e($__card['serverName']) ?></span>
                 <?php else: ?>
                   <span class="badge text-bg-warning" title="App berjalan di host dashboard (server lokal) — scope legacy: dashboard tidak lagi men-deploy app di sini; pindahkan app ke server agent">lokal (legacy)</span>
@@ -347,7 +346,6 @@ $__tab = static function (string $key, string $label, int $count) use ($__scope,
               <span class="badge badge-<?= e($__card['status']) ?>"
                 title="<?= $__card['message'] !== '' ? e($__card['message']) : '' ?>"><?= e($__card['status']) ?></span>
               <?php if ($__card['serverKind'] === 'agent'): ?>
-                <span class="badge badge-deploying" title="App berjalan di server agent, bukan di host dashboard">agent</span>
                 <?php if ($__card['serverName'] !== ''): ?>
                   <span class="mono small text-nowrap"><?= e($__card['serverName']) ?></span>
                 <?php endif; ?>
