@@ -440,7 +440,7 @@ Fase 1–2 relokasi memindahkan **state dashboard**; fase 3 menyelaraskan **reco
 - `start($app,$to,$includeData)` — tolak app legacy `local` (arahkan `agentify`) dan rekaman `queued|running` (`MigrationBusyException`); preflight sinkron `migrate(['dry_run'=>true])`; tulis rekaman `queued`; spawn **detached** `[PHP_BINARY, cli/relocate.php, migrate, --app=…, --to=…, --migration-id=…, (--no-data)]` lewat `SigchldGuard::withDefault` + `DetachedWorker::spawn`; spawn gagal ⇒ rekaman `error` + galat **500**.
 - `status($appId)` — `MigrationLog::latestForApp()` + derivasi langkah terakhir, `to_name`/`to_address`, dan sanitasi `AgentError::sanitizeForServer()` untuk **server sumber & tujuan**.
 - Pemetaan galat controller: **422** preflight/konfigurasi, **409** busy (`{busy:true}`), **500** spawn. Penolakan hak akses tetap **404** (`findApp()`).
-- UI: kartu **Server & Migrasi** di tab Info (`detail-migration-card.php` + modal `detail-modal-migrate.php`), polling 3 detik (`detail-migration-scripts.php`) yang berhenti saat `document.hidden`, dibersihkan pada `pagehide`, dan berhenti setelah ±600 tick. Setelah `done`, panduan DNS/SSL/teardown sumber/catatan backup ditampilkan.
+- UI: kartu **Server & Migrasi** di tab **Sumber Daya** (`detail-migration-card.php` + modal `detail-modal-migrate.php`), polling 3 detik (`detail-migration-scripts.php`) yang berhenti saat `document.hidden`, dibersihkan pada `pagehide`, dan berhenti setelah ±600 tick. Setelah `done`, panduan DNS/SSL/teardown sumber/catatan backup ditampilkan.
 
 | Artefak / data | Sumber | Target | Catatan |
 |---|---|---|---|

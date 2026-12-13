@@ -78,7 +78,7 @@
 
 > Terkait: SPECS §8.2b. Field `apps.json` `nginx_upload_limit_mb` (int MB 0..10240; `0`/absen = tanpa direktif = default host). Tanpa direktif ini Nginx host memakai default **1 MB** sehingga unggahan dari UI app dibalas **413 sebelum** request mencapai container (log app bersih).
 
-1. Tab **Domain & SSL** detail app → kartu **Batas Unggah Nginx** (`app/view/app/partials/detail-tab-domain.php`), form hanya dirender bila `$canDomain && $hasHostPort`; nilai 0/absen tampil "mengikuti default host".
+1. Tab **Sumber Daya** detail app → kartu **Batas Unggah Nginx** (`app/view/app/partials/detail-upload-limit-card.php`), form hanya dirender bila `$canDomain && $hasHostPort`; nilai 0/absen tampil "mengikuti default host".
 2. `POST /apps/{id}/upload-limit` (body `upload_limit_mb`, CSRF) → `DomainSettingsController::saveUploadLimit` (controller mediator, tidak menyentuh config langsung):
    - `findApp($id, 'domain')` — ability `domain` = operator+; app tak berhak/tak dikenal ⇒ **404**;
    - prasyarat `AppPorts::hasHostPort($app)` diperiksa **sebelum** efek samping — app tanpa host port tidak punya vhost, jadi batas unggah tidak berlaku (ditolak dengan pesan "tambahkan `ports:` lalu Deploy Ulang");

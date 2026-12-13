@@ -3,29 +3,29 @@
 // Partial indeks (urutan render — tiap partial berbagi scope dengan berkas ini):
 //  01. detail-setup.php           derivasi variabel: $pageTitle/$status/$isBusy/$role/$abilities/canX, $isCompose, custom domain+SSL, rute proxy, overlay container live, $appPorts, $hasHostPort, $logContainer, $breadcrumbs
 //  02. detail-tabs-nav.php        bar tab navigasi section app (<ul id="appTabs">)
-//  03. detail-tab-info.php        Tab Info: dl app-info + kartu Server & Migrasi + kartu SSH Deploy Key
+//  03. detail-tab-info.php        Tab Info: dl app-info + kartu SSH Deploy Key
 //  04. detail-tab-domain.php      Tab Domain & SSL: subdomain + custom domain + SSL + domain tambahan (alias) + Rute Proxy Tambahan
 //  05. detail-tab-env.php         Tab Environment: tabel env + <script> tambah baris & reveal nilai
-//  06. detail-tab-limits.php      Tab Sumber Daya: batas CPU/memori per service (konteks $resourceLimits)
-//  07. detail-tab-network.php     Tab Network: external network lintas-app
-//  08. detail-tab-db.php          Tab Database (hanya bila $dbContainers tidak kosong)
-//  09. detail-tab-containers.php  Tab Container: tabel container + kartu Nama container
-//  10. detail-tab-deploy.php      Tab Deployment: riwayat + rollback + tombol lihat semua versi
-//  11. detail-tab-compose.php     Tab Compose (app mode compose, hanya bila $isCompose && $canCompose)
-//  12. detail-tab-access.php      Tab Akses: kepemilikan & sharing (hanya bila $canShare atau ada members)
-//  13. detail-tab-delete.php      Tab Hapus App (Danger Zone; pane hanya bila $canDelete)
-//  14. detail-modal-delete.php    Modal konfirmasi delete + pilihan volume yang dipertahankan
-//  15. detail-modal-branch.php   Modal ganti branch app Git
-//  16. detail-modal-guide.php     Modal panduan (HTML hasil sanitasi Markdown)
-//  17. detail-scripts-inline.php  Script inline halaman: copyDetailKey() + tombol Rebuild & monitor progres deploy
-//  18. detail-modal-terminal.php  Modal terminal interaktif (xterm.js + SSE)
-//  19. detail-modal-run.php       Modal one-shot run command (non-interaktif)
-//  20. detail-modal-files.php     Modal file manager container (bila $canFiles & ada container)
-//  21. detail-modal-log.php       Modal log container + script pemuatnya (bila $canLogs & ada container)
-//  22. detail-modal-deploy-log.php Modal log deploy on-demand (tahap worker + output build live)
-//  23. detail-modal-migrate.php   Modal pindahkan app ke server agent lain (owner/admin)
-//  24. detail-migration-scripts.php Script polling status migrasi + submit modal migrasi
-//  25. detail-scripts.php         Penutup: xterm.css, script aktifkan tab dari hash, script xterm/app-terminal/app-files
+//  06. detail-tab-db.php          Tab Database (hanya bila $dbContainers tidak kosong)
+//  07. detail-tab-containers.php  Tab Container: tabel container + kartu Nama container + kartu External Networks
+//  08. detail-tab-deploy.php      Tab Deployment: riwayat + rollback + tombol lihat semua versi
+//  09. detail-tab-compose.php     Tab Compose (app mode compose, hanya bila $isCompose && $canCompose)
+//  10. detail-tab-access.php      Tab Akses: kepemilikan & sharing (hanya bila $canShare atau ada members)
+//  11. detail-tab-limits.php      Tab Sumber Daya (paling kanan): batas CPU/memori per service ($resourceLimits),
+//                                 Batas Unggah Nginx (detail-upload-limit-card.php), kartu Server & Migrasi
+//                                 (detail-migration-card.php), dan kartu Hapus App (detail-delete-card.php)
+//  12. detail-modal-delete.php    Modal konfirmasi delete + pilihan volume yang dipertahankan
+//  13. detail-modal-branch.php   Modal ganti branch app Git
+//  14. detail-modal-guide.php     Modal panduan (HTML hasil sanitasi Markdown)
+//  15. detail-scripts-inline.php  Script inline halaman: copyDetailKey() + tombol Rebuild & monitor progres deploy
+//  16. detail-modal-terminal.php  Modal terminal interaktif (xterm.js + SSE)
+//  17. detail-modal-run.php       Modal one-shot run command (non-interaktif)
+//  18. detail-modal-files.php     Modal file manager container (bila $canFiles & ada container)
+//  19. detail-modal-log.php       Modal log container + script pemuatnya (bila $canLogs & ada container)
+//  20. detail-modal-deploy-log.php Modal log deploy on-demand (tahap worker + output build live)
+//  21. detail-modal-migrate.php   Modal pindahkan app ke server agent lain (owner/admin)
+//  22. detail-migration-scripts.php Script polling status migrasi + submit modal migrasi
+//  23. detail-scripts.php         Penutup: xterm.css, script aktifkan tab dari hash, script xterm/app-terminal/app-files
 // ---------------------------------------------------------------------------
 // PERINGATAN PEMELIHARAAN — keluaran view ini byte-exact; jangan diubah tanpa verifikasi render:
 //  * Partial di app/view/app/partials/ adalah hasil potong-tempel byte-exact dari berkas ini.
@@ -208,17 +208,10 @@ include app_path() . '/view/app/partials/detail-tab-domain.php'; ?>
 include app_path() . '/view/app/partials/detail-tab-env.php'; ?>
 
 <?php
-// Partial: Tab Sumber Daya: batas CPU/memori per service (konteks $resourceLimits)
-include app_path() . '/view/app/partials/detail-tab-limits.php'; ?>
-
-<?php
-// Partial: Tab Network: external network lintas-app
-include app_path() . '/view/app/partials/detail-tab-network.php'; ?>
-<?php
 // Partial: Tab Database (hanya bila $dbContainers tidak kosong)
 include app_path() . '/view/app/partials/detail-tab-db.php'; ?>
 <?php
-// Partial: Tab Container: tabel container + kartu Nama container
+// Partial: Tab Container: tabel container + kartu Nama container + kartu External Networks
 include app_path() . '/view/app/partials/detail-tab-containers.php'; ?>
 
 <?php
@@ -234,8 +227,8 @@ include app_path() . '/view/app/partials/detail-tab-compose.php'; ?>
 include app_path() . '/view/app/partials/detail-tab-access.php'; ?>
 
 <?php
-// Partial: Tab Hapus App (Danger Zone; pane hanya bila $canDelete)
-include app_path() . '/view/app/partials/detail-tab-delete.php'; ?>
+// Partial: Tab Sumber Daya (paling kanan): batas CPU/memori + Batas Unggah Nginx + Server & Migrasi + Hapus App
+include app_path() . '/view/app/partials/detail-tab-limits.php'; ?>
 </div>
 
 <?php

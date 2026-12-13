@@ -1,4 +1,4 @@
-  <!-- ============ Tab: Sumber Daya (batas maksimum CPU/memori per service) ============ -->
+  <!-- ============ Tab: Sumber Daya (batas CPU/memori, migrasi server, hapus app) ============ -->
   <?php
   // Kontrak AppArtifactControllerBase::limitsContext() — `$resourceLimits` bisa null/kosong
   // (mis. base compose belum terbaca); view wajib tetap render normal.
@@ -25,8 +25,13 @@
   // App legacy lokal: ubah limit = apply ulang container → form dinonaktifkan.
   // `$isLegacyLocal` dari detail-setup.php; fallback false untuk render mandiri.
   $isLegacyLocal = (bool) ($isLegacyLocal ?? false);
+  // App impor tidak mengelola batas resource dari dashboard (dikelola di
+  // terminal proyek) — kartu limit tidak dirender, tab tetap ada untuk
+  // migrasi/hapus.
+  $isImported = (bool) ($isImported ?? false);
   ?>
   <div class="tab-pane fade" id="tab-limits" role="tabpanel" aria-labelledby="tab-limits-btn">
+    <?php if (!$isImported): ?>
     <section class="card mb-4">
       <div class="card-header d-flex justify-content-between align-items-center gap-2 flex-wrap">
         <h2 class="h6 mb-0">Batas Sumber Daya</h2>
@@ -173,4 +178,17 @@
         <?php endif; ?>
       </div>
     </section>
+    <?php endif; ?>
+
+<?php
+// Partial: kartu Batas Unggah Nginx (client_max_body_size; ability `domain`)
+include app_path() . '/view/app/partials/detail-upload-limit-card.php'; ?>
+
+<?php
+// Partial: kartu Server & Migrasi (pindah app antar-server agent)
+include app_path() . '/view/app/partials/detail-migration-card.php'; ?>
+
+<?php
+// Partial: kartu Hapus App (Danger Zone; kartu hanya bila $canDelete)
+include app_path() . '/view/app/partials/detail-delete-card.php'; ?>
   </div>

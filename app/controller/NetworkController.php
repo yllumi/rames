@@ -392,7 +392,7 @@ class NetworkController
         $back = $this->redirectToNetworks($server, $id);
 
         if (!$this->isAdmin()) {
-            $this->flash('error', 'Menghubungkan container ke network bersifat global — hanya admin yang boleh melakukannya. Gunakan tab Network di detail app untuk koneksi persisten.');
+            $this->flash('error', 'Menghubungkan container ke network bersifat global — hanya admin yang boleh melakukannya. Gunakan tab Container di detail app untuk koneksi persisten.');
             return $back;
         }
 
@@ -453,7 +453,7 @@ class NetworkController
         $back = $this->redirectToNetworks($server, $id);
 
         if (!$this->isAdmin()) {
-            $this->flash('error', 'Memutus container dari network bersifat global — hanya admin yang boleh melakukannya. Gunakan tab Network di detail app untuk koneksi persisten.');
+            $this->flash('error', 'Memutus container dari network bersifat global — hanya admin yang boleh melakukannya. Gunakan tab Container di detail app untuk koneksi persisten.');
             return $back;
         }
 

@@ -8,8 +8,6 @@
   <?php endif; ?>
 <?php if (!(bool) ($isImported ?? false)): ?>
   <li class="nav-item" role="presentation"><button class="nav-link" id="tab-env-btn" data-bs-toggle="tab" data-bs-target="#tab-env" type="button" role="tab" aria-controls="tab-env" aria-selected="false">Environment</button></li>
-  <li class="nav-item" role="presentation"><button class="nav-link" id="tab-limits-btn" data-bs-toggle="tab" data-bs-target="#tab-limits" type="button" role="tab" aria-controls="tab-limits" aria-selected="false">Sumber Daya</button></li>
-  <li class="nav-item" role="presentation"><button class="nav-link" id="tab-network-btn" data-bs-toggle="tab" data-bs-target="#tab-network" type="button" role="tab" aria-controls="tab-network" aria-selected="false">Network</button></li>
 <?php endif; ?>
   <?php if (!empty($dbContainers)): ?>
   <li class="nav-item" role="presentation"><button class="nav-link" id="tab-db-btn" data-bs-toggle="tab" data-bs-target="#tab-db" type="button" role="tab" aria-controls="tab-db" aria-selected="false">Database</button></li>
@@ -18,7 +16,7 @@
   <?php if ($canShare || !empty($access['members'])): ?>
   <li class="nav-item" role="presentation"><button class="nav-link" id="tab-access-btn" data-bs-toggle="tab" data-bs-target="#tab-access" type="button" role="tab" aria-controls="tab-access" aria-selected="false">Akses</button></li>
   <?php endif; ?>
-  <?php if ($canDelete): ?>
-  <li class="nav-item" role="presentation"><button class="nav-link" id="tab-delete-btn" data-bs-toggle="tab" data-bs-target="#tab-delete" type="button" role="tab" aria-controls="tab-delete" aria-selected="false">Hapus App</button></li>
+  <?php if (!(bool) ($isImported ?? false) || (bool) ($canDelete ?? false) || ($migration ?? null) !== null || (bool) ($hasHostPort ?? false)): ?>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="tab-limits-btn" data-bs-toggle="tab" data-bs-target="#tab-limits" type="button" role="tab" aria-controls="tab-limits" aria-selected="false">Sumber Daya</button></li>
   <?php endif; ?>
 </ul>

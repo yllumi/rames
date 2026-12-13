@@ -113,7 +113,7 @@ $labels = is_array($network['Labels'] ?? null) ? $network['Labels'] : [];
         <?php if (!($canManage ?? false)): ?>
           <p class="text-muted small mb-0">
             Menghubungkan/memutus container bersifat global — hanya admin.
-            Untuk koneksi lintas-app yang persisten, gunakan tab <strong>Network</strong> di detail app.
+            Untuk koneksi lintas-app yang persisten, gunakan kartu <strong>External Networks</strong> di tab <strong>Container</strong> detail app.
           </p>
         <?php elseif (empty($candidates)): ?>
           <p class="text-muted small mb-0">Tidak ada container yang bisa dihubungkan (semua container sudah berada di network ini, atau Docker Engine tidak dapat diakses).</p>
@@ -138,7 +138,7 @@ $labels = is_array($network['Labels'] ?? null) ? $network['Labels'] : [];
           <p class="text-muted small mb-0">
             Catatan: koneksi manual ini <strong>hilang</strong> bila container diciptakan ulang
             compose (Rebuild/Rollback/Stop-Start). Untuk koneksi lintas-app yang persisten,
-            gunakan tab <strong>Network</strong> di detail app (external network via compose).
+            gunakan kartu <strong>External Networks</strong> di tab <strong>Container</strong> detail app (external network via compose).
           </p>
         </form>
         <?php endif; ?>

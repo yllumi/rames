@@ -8,8 +8,8 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Smoke render UI "Batas Unggah Nginx" di tab Domain & SSL app
- * (`app/view/app/partials/detail-tab-domain.php`).
+ * Smoke render UI "Batas Unggah Nginx" di tab Sumber Daya app
+ * (`app/view/app/partials/detail-upload-limit-card.php`).
  *
  * Kontrak backend yang dipakai view (sudah ada, tidak diuji ulang di sini):
  *  - `apps.json.nginx_upload_limit_mb` (int 0..10240; 0/absen = tanpa direktif),
@@ -28,8 +28,8 @@ class AppDomainUploadLimitViewTest extends TestCase
     /** Akar view (`app/view`) tanpa bergantung pada helper framework. */
     private const VIEW_DIR = __DIR__ . '/../app/view';
 
-    /** Partial yang dirender (tab Domain & SSL). */
-    private const PARTIAL = 'app/partials/detail-tab-domain.php';
+    /** Partial yang dirender (kartu Batas Unggah Nginx di tab Sumber Daya). */
+    private const PARTIAL = 'app/partials/detail-upload-limit-card.php';
 
     /** Id app contoh — dipakai pada `action` form. */
     private const APP_ID = 'app-uji';
@@ -123,6 +123,18 @@ class AppDomainUploadLimitViewTest extends TestCase
         self::assertStringContainsString('10240 MB', $html);
         self::assertStringContainsString('mengujinya dengan', $html);
         self::assertStringContainsString('nginx -t', $html);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testUploadLimitCardNoLongerRendersInDomainTab(): void
+    {
+        $html = $this->renderFile('app/partials/detail-tab-domain.php', $this->vars([
+            'app' => $this->app(['nginx_upload_limit_mb' => 512]),
+        ]));
+
+        self::assertStringContainsString('id="tab-domain"', $html);
+        self::assertStringNotContainsString('id="upload-limit-card"', $html, 'Kartu dipindah ke tab Sumber Daya');
     }
 
     // ==================================================================
@@ -251,10 +263,20 @@ class AppDomainUploadLimitViewTest extends TestCase
      */
     private function renderPartial(array $vars): string
     {
+        return $this->renderFile(self::PARTIAL, $vars);
+    }
+
+    /**
+     * Render partial apa pun di bawah `app/view` dengan stub yang sama.
+     *
+     * @param array<string,mixed> $vars
+     */
+    private function renderFile(string $partial, array $vars): string
+    {
         $this->installStubs();
 
-        $file = self::VIEW_DIR . '/' . self::PARTIAL;
-        self::assertFileExists($file, 'Partial tidak ditemukan: ' . self::PARTIAL);
+        $file = self::VIEW_DIR . '/' . $partial;
+        self::assertFileExists($file, 'Partial tidak ditemukan: ' . $partial);
 
         extract($vars, EXTR_SKIP);
 
@@ -282,7 +304,7 @@ class AppDomainUploadLimitViewTest extends TestCase
             unlink($file);
         }
 
-        // Partial memakai `svg_icon()` produksi (kartu SSL/domain tambahan).
+        // Partial memakai `svg_icon()` produksi (bila kartu lain ditambahkan).
         if (!function_exists('svg_icon')) {
             require_once dirname(__DIR__) . '/app/functions.php';
         }

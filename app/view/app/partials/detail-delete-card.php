@@ -1,10 +1,11 @@
 <?php
-// Derivasi lokal agar partial aman dirender mandiri (tanpa detail-setup.php).
+// Kartu "Hapus App" (tab Sumber Daya). Derivasi lokal agar partial aman
+// dirender mandiri (tanpa detail-setup.php).
 $isImported = (bool) ($isImported ?? false);
+$isBusy = (bool) ($isBusy ?? false);
 ?>
-  <!-- ============ Tab: Hapus App ============ -->
-  <?php if ($canDelete): ?>
-  <div class="tab-pane fade" id="tab-delete" role="tabpanel" aria-labelledby="tab-delete-btn">
+  <!-- ============ Kartu: Hapus App (Danger Zone) ============ -->
+  <?php if ((bool) ($canDelete ?? false)): ?>
     <section class="card mb-4 border-danger">
       <div class="card-header">
         <h2 class="h6 mb-0 text-danger"><?= $isImported ? 'Lepas dari dashboard' : 'Danger Zone' ?></h2>
@@ -30,5 +31,4 @@ $isImported = (bool) ($isImported ?? false);
         <?php endif; ?>
       </div>
     </section>
-  </div>
   <?php endif; ?>

@@ -197,7 +197,7 @@ foreach ($rows as $r) {
       <div class="card-body">
         <p class="text-muted small mb-2">
           Butuh network bersama antar app? Minta <strong>admin</strong> membuatnya di halaman ini,
-          lalu pasang di tab <strong>Network</strong> pada detail app Anda (koneksi persisten).
+          lalu pasang di kartu <strong>External Networks</strong> pada tab <strong>Container</strong> detail app Anda (koneksi persisten).
         </p>
       </div>
     </div>
