@@ -463,11 +463,15 @@ class AdminerProxyTest extends TestCase
         // Percobaan ulang gagal otorisasi (token form dari sesi lama) → pesan.
         $this->assertTrue(AdminerProxy::needsSessionExpiredNotice('POST', $result(403), false, true));
         $this->assertTrue(AdminerProxy::needsSessionExpiredNotice('PUT', $result(401), false, true));
+        // Sesi dibangun otomatis pada request ini (jar hilang/dibuang) juga
+        // membuat token form lama tidak sah → pesan, bukan HTML Adminer.
+        $this->assertTrue(AdminerProxy::needsSessionExpiredNotice('POST', $result(403), false, false, true));
+        $this->assertTrue(AdminerProxy::needsSessionExpiredNotice('PATCH', $result(401), false, false, true));
 
         // Bukan permintaan yang mengubah data → tidak pernah diganti pesan.
         $this->assertFalse(AdminerProxy::needsSessionExpiredNotice('GET', $result(403), false, true));
         $this->assertFalse(AdminerProxy::needsSessionExpiredNotice('HEAD', $result(200), true, false));
-        // 403 tanpa percobaan ulang bukan urusan kita.
+        // 403 tanpa percobaan ulang/auto-login bukan urusan kita.
         $this->assertFalse(AdminerProxy::needsSessionExpiredNotice('POST', $result(403), false, false));
         // Batas ukuran & galat lain diteruskan apa adanya.
         $this->assertFalse(AdminerProxy::needsSessionExpiredNotice('POST', $result(413), false, true));

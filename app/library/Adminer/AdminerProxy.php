@@ -176,7 +176,7 @@ class AdminerProxy
 
         // 4) Hasil akhir.
         $result['session_expired'] = false;
-        if (self::needsSessionExpiredNotice($method, $result, $loginPage, $retried)) {
+        if (self::needsSessionExpiredNotice($method, $result, $loginPage, $retried, $autoLoggedIn)) {
             // Permintaan yang mengubah data + halaman login/gagal otorisasi ⇒
             // input pengguna hilang. Percobaan pertama TIDAK berefek samping
             // (halaman login berarti Adminer tidak memproses form), percobaan
@@ -437,9 +437,14 @@ class AdminerProxy
     }
 
     /** @see AdminerRequestRules::needsSessionExpiredNotice() */
-    public static function needsSessionExpiredNotice(string $method, array $result, bool $loginPage, bool $retried): bool
-    {
-        return AdminerRequestRules::needsSessionExpiredNotice($method, $result, $loginPage, $retried);
+    public static function needsSessionExpiredNotice(
+        string $method,
+        array $result,
+        bool $loginPage,
+        bool $retried,
+        bool $autoLoggedIn = false
+    ): bool {
+        return AdminerRequestRules::needsSessionExpiredNotice($method, $result, $loginPage, $retried, $autoLoggedIn);
     }
 
     /** @see AdminerSession::sessionPlan() */

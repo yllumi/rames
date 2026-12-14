@@ -327,6 +327,11 @@ final class AdminerHeaders
 
         $out['X-Forwarded-Prefix'] = $prefix;
         $out['X-Forwarded-Proto'] = $proto;
+        // Adminer memverifikasi `Sec-Fetch-Site` untuk token form
+        // (`verify_token()`). Browser→dashboard tidak diteruskan apa adanya;
+        // proxy ini sendiri adalah klien same-origin tepercaya bagi helper,
+        // jadi nilainya ditetapkan eksplisit (bukan dari klien).
+        $out['Sec-Fetch-Site'] = 'same-origin';
 
         if ($for !== '') {
             $out['X-Forwarded-For'] = $for;

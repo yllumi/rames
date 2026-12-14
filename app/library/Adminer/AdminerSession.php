@@ -157,7 +157,10 @@ final class AdminerSession
             );
         }
 
-        $get = ($this->sender)('GET', $this->baseUrl . '/', null, ['Accept' => 'text/html'], $jar);
+        $get = ($this->sender)('GET', $this->baseUrl . '/', null, [
+            'Accept' => 'text/html',
+            'Sec-Fetch-Site' => 'same-origin',
+        ], $jar);
         try {
             $html = AdminerTempStore::readBody($get['body_file'], self::LOGIN_SCAN_BYTES);
         } finally {
@@ -188,7 +191,7 @@ final class AdminerSession
             'POST',
             $this->baseUrl . '/',
             $fields,
-            ['Content-Type' => 'application/x-www-form-urlencoded', 'Accept' => 'text/html'],
+            ['Content-Type' => 'application/x-www-form-urlencoded', 'Accept' => 'text/html', 'Sec-Fetch-Site' => 'same-origin'],
             $jar
         );
         $location = AdminerHeaders::headerFirst($post['headers'], 'location');

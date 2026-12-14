@@ -191,6 +191,27 @@ class AdminerProxyForwardTest extends TestCase
         $this->assertSame('key1', $jar['adminer_key']);
     }
 
+    public function testPostWithStaleFormTokenAfterAutoLoginAsksUserToRepeat(): void
+    {
+        // Kasus nyata: helper di-recreate (id berubah) sehingga jar dibuang,
+        // tetapi halaman dump masih terbuka dengan token dari sesi lama. Proxy
+        // menjalankan auto-login pada request ini lalu POST ditolak Adminer
+        // ("Invalid CSRF token", 403 — bukan halaman login). Input user hilang
+        // ⇒ wajib halaman pesan Rames, bukan HTML galat Adminer.
+        $this->handler
+            ->reply(200, self::TOKEN_HTML, self::LOGIN_PAGE_HEADERS)                      // auto-login: GET token
+            ->reply(302, '', ['Location' => self::LANDING, 'Set-Cookie' => 'adminer_sid=fresh; path=/'])
+            ->reply(403, '<title>Invalid CSRF token - db:3306 - Adminer</title>');
+
+        $jar = [];
+        $result = $this->proxy()->forward('POST', '', self::LANDING_QUERY . '&dump=', 'output=gz&format=sql', [], $jar);
+
+        $this->assertSame(409, $result['status']);
+        $this->assertTrue($result['session_expired']);
+        $this->assertSame('', $result['body_file']);
+        $this->assertSame(3, count($this->handler->calls()), 'auto-login + satu percobaan POST, tanpa retry buta');
+    }
+
     public function testStaleSessionGetIsRetriedAndLoginPageNormalisedTo200(): void
     {
         $this->handler
@@ -357,6 +378,7 @@ class AdminerProxyForwardTest extends TestCase
 
         $this->assertSame(200, $result['status']);
         $this->assertSame(3, count($this->handler->calls()));
+        $this->assertSame('same-origin', $this->handler->header(1, 'Sec-Fetch-Site'), 'login otomatis juga lolos verify_token()');
         $this->assertStringContainsString('?server=app-db:3306&username=appuser&db=appdb', $this->handler->calls()[2]['uri']);
         $this->assertSame(self::LANDING_QUERY, $jar[AdminerProxy::JAR_LANDING]);
     }
@@ -399,10 +421,14 @@ class AdminerProxyForwardTest extends TestCase
                 'x-forwarded-port' => '8443',
                 'x-real-ip' => '9.9.9.9',
                 'forwarded' => 'for=9.9.9.9;proto=https',
+                'sec-fetch-site' => 'cross-site',
             ], $jar);
 
         $this->assertSame(200, $result['status']);
         $this->assertSame('text/html', $this->handler->header(0, 'Content-Type'), 'header aman tetap diteruskan');
+
+        // Sec-Fetch-Site ditetapkan proxy (same-origin), bukan diteruskan dari klien.
+        $this->assertSame('same-origin', $this->handler->header(0, 'Sec-Fetch-Site'));
 
         // Proto dibentuk dari konteks dashboard (default http), bukan dari klien.
         $this->assertSame('http', $this->handler->header(0, 'X-Forwarded-Proto'));

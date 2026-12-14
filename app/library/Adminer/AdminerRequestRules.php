@@ -108,20 +108,28 @@ final class AdminerRequestRules
      * Hanya untuk permintaan yang mengubah data, dan hanya bila:
      *  - Adminer menjawab halaman login (form tidak diproses sama sekali ⇒ input
      *    pengguna hilang), atau
-     *  - percobaan ulang setelah login ulang tetap gagal secara otorisasi
-     *    (401/403) — kasus nyata: token CSRF form berasal dari sesi lama sehingga
-     *    Adminer menolaknya walaupun sesinya sudah diperbarui. Token TIDAK
-     *    dipalsukan (lihat {@see AdminerProxy::recoverLoginPage()}).
+     *  - Adminer menolak otorisasinya (401/403) setelah sesi dibangun ulang pada
+     *    request ini — baik lewat percobaan ulang setelah login ulang maupun
+     *    login otomatis karena jar sesi hilang/dibuang (mis. helper di-recreate).
+     *    Kasus nyata: token CSRF form terikat ke sesi lama sehingga Adminer
+     *    menolaknya walaupun sesinya sudah diperbarui. Token TIDAK dipalsukan
+     *    (lihat {@see AdminerProxy::recoverLoginPage()}).
      *
      * Status lain **tidak pernah** diganti: 413 (batas ukuran) diteruskan apa
      * adanya, begitu juga 5xx/4xx lain dan respons sukses (200/302).
      *
      * @param array{status:int,headers:array<string,array<int,string>>,body_file:string,size:int} $result
-     * @param bool $loginPage hasil {@see self::isLoginPageResponse()}
-     * @param bool $retried   apakah permintaan sudah diulang sekali
+     * @param bool $loginPage    hasil {@see self::isLoginPageResponse()}
+     * @param bool $retried      apakah permintaan sudah diulang sekali
+     * @param bool $autoLoggedIn apakah sesi baru dibangun otomatis pada request ini
      */
-    public static function needsSessionExpiredNotice(string $method, array $result, bool $loginPage, bool $retried): bool
-    {
+    public static function needsSessionExpiredNotice(
+        string $method,
+        array $result,
+        bool $loginPage,
+        bool $retried,
+        bool $autoLoggedIn = false
+    ): bool {
         if (!self::isMutating($method)) {
             return false;
         }
@@ -129,7 +137,9 @@ final class AdminerRequestRules
             return true;
         }
 
-        return $retried && in_array((int) $result['status'], [401, 403], true);
+        // Token form milik sesi lama ⇒ setelah sesi dibangun ulang (retry maupun
+        // auto-login) Adminer menolak dengan 401/403. Input pengguna hilang.
+        return ($retried || $autoLoggedIn) && in_array((int) $result['status'], [401, 403], true);
     }
 
     /**
