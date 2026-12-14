@@ -17,12 +17,12 @@
 // Kontrak yang dikonsumsi (JANGAN diubah dari sisi UI):
 //   GET  /api/backups/status                 → {code:0,data:{running,cached_at,status,volumes:[…]}}
 //   POST /backups/refresh                    (form: _token) → bentuk sama seperti status
-//   POST /backups/schedule                   (form: _token, volume, scheduled, server_id?) — hak `backup` (owner/operator)
-//   POST /backups/mode                       (form: _token, volume, mode, server_id?)
+//   POST /backups/schedule                   (form: _token, volume, scheduled, server_id) — hak `backup` (owner/operator)
+//   POST /backups/mode                       (form: _token, volume, mode, server_id)
 //        → {code:0,data:{volume,server_id,mode}} — hak `backup`, TANPA gerbang kredit
-//   GET  /api/backups/snapshots?volume=<n>   → {code:0,data:{volume,snapshots:[…]}}
-//   POST /backups/run                        (form: _token, volume)
-//   POST /backups/restore                    (form: _token, volume, snapshot, confirm)
+//   GET  /api/backups/snapshots?volume=<n>&server_id=<id> → {code:0,data:{volume,snapshots:[…]}}
+//   POST /backups/run                        (form: _token, volume, server_id)
+//   POST /backups/restore                    (form: _token, volume, snapshot, confirm, server_id)
 //   GET  /backups/dump/sql?volume=<n>&server_id=<id>  → unduhan berkas `.sql`
 //        (hanya volume server agent berstrategi `dump`; unduhan = navigasi biasa,
 //        tanpa CSRF karena GET read-only)
@@ -57,6 +57,7 @@
 
   var runForm = document.getElementById('backup-run-form');
   var runVolumeInput = document.getElementById('backup-run-volume');
+  var runServerInput = document.getElementById('backup-run-server');
 
   var snapshotsEls = {
     modal: document.getElementById('snapshots-modal'),
@@ -72,6 +73,7 @@
     modal: document.getElementById('restore-modal'),
     form: document.getElementById('restore-form'),
     volume: document.getElementById('restore-volume'),
+    serverId: document.getElementById('restore-server'),
     volumeLabel: document.getElementById('restore-volume-label'),
     snapshot: document.getElementById('restore-snapshot'),
     snapshotNote: document.getElementById('restore-snapshot-note'),
@@ -101,6 +103,7 @@
     modal: document.getElementById('archive-restore-modal'),
     form: document.getElementById('archive-restore-form'),
     volume: document.getElementById('archive-restore-volume'),
+    serverId: document.getElementById('archive-restore-server'),
     volumeLabel: document.getElementById('archive-restore-volume-label'),
     snapshot: document.getElementById('archive-restore-snapshot'),
     target: document.getElementById('archive-target-name'),
@@ -148,15 +151,30 @@
   // Server tetap sumber kebenaran: tautan ini hanya lapisan kedua.
   var LOCAL_SERVER_ID = 'local';
 
+  // Normalisasi id server: baris lokal yang tidak membawa `server_id` (atau
+  // kosong) diperlakukan/dikirim sebagai `local`, BUKAN string kosong — backend
+  // menolak `server_id` kosong sebagai ambigu saat nama volume ada di beberapa
+  // server. `isAgentVolume` tetap hanya true untuk id selain `local`.
+  function normalizeServerId(value) {
+    if (value === null || value === undefined) return LOCAL_SERVER_ID;
+    var id = String(value).trim();
+    return id === '' ? LOCAL_SERVER_ID : id;
+  }
+
   function volumeServerId(row) {
-    if (!row || typeof row !== 'object') return '';
-    var id = row.server_id;
-    return (id === null || id === undefined) ? '' : String(id).trim();
+    if (!row || typeof row !== 'object') return LOCAL_SERVER_ID;
+    return normalizeServerId(row.server_id);
   }
 
   function isAgentVolume(row) {
-    var id = volumeServerId(row);
-    return id !== '' && id !== LOCAL_SERVER_ID;
+    return volumeServerId(row) !== LOCAL_SERVER_ID;
+  }
+
+  // Kunci komposit server + volume untuk cache/peta di UI: volume bernama sama
+  // di server lokal & server agent tidak boleh saling menimpa.
+  function volumeKey(serverId, volume) {
+    var name = (volume === null || volume === undefined) ? '' : String(volume);
+    return normalizeServerId(serverId) + '\u0000' + name;
   }
 
   function dumpSqlItem(row) {
@@ -182,12 +200,20 @@
       escapeFn(item.label) + '</a></li>';
   }
 
-  // Penanda server pada kolom Volume: badge `agent` + id server untuk volume
-  // server agent (`''` untuk volume lokal — tampilan lama tidak berubah).
+  // Penanda server pada kolom Volume: badge `local` untuk volume server lokal,
+  // badge `agent` + nama server (fallback id server) untuk volume server agent.
+  // Semua nilai dinamis di-escape lewat `escapeFn` yang disuntikkan.
   function serverBadgeHtml(row, escapeFn) {
-    if (!isAgentVolume(row)) return '';
+    if (!isAgentVolume(row)) {
+      return ' <span class="badge text-bg-secondary" title="Volume hidup di server lokal (host dashboard ini)">local</span>';
+    }
+    var serverId = volumeServerId(row);
+    var serverName = (row && row.server_name !== null && row.server_name !== undefined)
+      ? String(row.server_name).trim()
+      : '';
+    var label = serverName === '' ? serverId : serverName;
     return ' <span class="badge badge-deploying" title="Volume hidup di server agent, bukan di host dashboard ini">agent</span>' +
-      ' <span class="mono small text-muted">' + escapeFn(volumeServerId(row)) + '</span>';
+      ' <span class="mono small text-muted">' + escapeFn(label) + '</span>';
   }
 
   // Item arsip "Unduh SQL" (tab Arsip, admin-only). Volume server **lokal**
@@ -346,21 +372,24 @@
     if (!row.last_ok && row.last_message) {
       // Pesan lengkap TIDAK dirender inline — cukup tautan "Detail" ke modal.
       html += ' <button type="button" class="btn btn-link btn-sm p-0 backup-error-detail"' +
-        ' data-volume="' + esc(row.name) + '" title="Lihat detail error">Detail</button>';
+        ' data-volume="' + esc(row.name) + '"' +
+        ' data-server-id="' + esc(volumeServerId(row)) + '"' +
+        ' title="Lihat detail error">Detail</button>';
     }
     return html;
   }
 
   // Buka modal detail error untuk sebuah volume. Semua teks diisi via
   // `textContent` (bukan innerHTML) — pesan bisa berasal dari restic/Docker.
-  function openErrorDetail(volume) {
+  function openErrorDetail(volume, serverId) {
     if (!errorModalEls.modal) return;
-    var info = lastErrorByVolume[volume];
+    var info = lastErrorByVolume[volumeKey(serverId, volume)];
     if (!info) return;
 
     if (errorModalEls.volume) errorModalEls.volume.textContent = volume;
     if (errorModalEls.meta) {
       var parts = [];
+      if (info.server_id) parts.push('server: ' + info.server_id);
       if (info.time) parts.push('waktu: ' + fmtTime(info.time));
       if (info.strategy) parts.push('strategi: ' + info.strategy);
       if (info.project) parts.push('project: ' + info.project);
@@ -379,26 +408,31 @@
 
   function actionsCell(row) {
     var name = esc(row.name);
+    var serverId = esc(volumeServerId(row));
     // Dropdown "Aksi" menampung ketiga aksi agar kolom tidak melebar. Kelas
-    // `.backup-*-btn` + `data-volume` WAJIB tetap ada (delegasi klik bergantung
-    // padanya). Biarkan default Popper Bootstrap (`boundary: "clippingParents"`)
-    // agar menu tidak terpotong oleh scroll container `.table-responsive`: di BS
-    // 5.3 `strategy` BUKAN opsi Dropdown (diabaikan) dan `boundary=viewport`
-    // justru membiarkan menu keluar dari ancestor overflow.
+    // `.backup-*-btn` + `data-volume` + `data-server-id` WAJIB tetap ada
+    // (delegasi klik bergantung padanya). Biarkan default Popper Bootstrap
+    // (`boundary: "clippingParents"`) agar menu tidak terpotong oleh scroll
+    // container `.table-responsive`: di BS 5.3 `strategy` BUKAN opsi Dropdown
+    // (diabaikan) dan `boundary=viewport` justru membiarkan menu keluar dari
+    // ancestor overflow.
     var html = '<div class="dropdown d-inline-block">' +
       '<button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle"' +
       ' data-bs-toggle="dropdown"' +
       ' aria-expanded="false" aria-label="Aksi untuk ' + name + '">Aksi</button>' +
       '<ul class="dropdown-menu dropdown-menu-end">';
     if (ENABLED) {
-      html += '<li><button type="button" class="dropdown-item backup-run-btn" data-volume="' + name + '">Backup sekarang</button></li>';
+      html += '<li><button type="button" class="dropdown-item backup-run-btn" data-volume="' + name + '"' +
+        ' data-server-id="' + serverId + '">Backup sekarang</button></li>';
       // Unduh hasil `db_dump` volume server agent (fitur backup hidup). Volume
       // lokal tidak mendapat item ini — unduhan lokal dibaca di host ini.
       html += dumpSqlItemHtml(row, esc);
     }
-    html += '<li><button type="button" class="dropdown-item backup-snapshots-btn" data-volume="' + name + '">Snapshot</button></li>' +
+    html += '<li><button type="button" class="dropdown-item backup-snapshots-btn" data-volume="' + name + '"' +
+      ' data-server-id="' + serverId + '">Snapshot</button></li>' +
       '<li><hr class="dropdown-divider"></li>' +
-      '<li><button type="button" class="dropdown-item text-danger backup-restore-btn" data-volume="' + name + '">Restore</button></li>' +
+      '<li><button type="button" class="dropdown-item text-danger backup-restore-btn" data-volume="' + name + '"' +
+      ' data-server-id="' + serverId + '">Restore</button></li>' +
       '</ul></div>';
     return html;
   }
@@ -520,12 +554,15 @@
 
   function archiveActionsCell(row) {
     var name = esc(row.name);
+    var serverId = esc(volumeServerId(row));
     var items = '';
     if (Number(row.snapshots) > 0) {
-      items += '<li><button type="button" class="dropdown-item archive-snapshots-btn" data-volume="' + name + '">Lihat snapshot</button></li>';
+      items += '<li><button type="button" class="dropdown-item archive-snapshots-btn" data-volume="' + name + '"' +
+        ' data-server-id="' + serverId + '">Lihat snapshot</button></li>';
     }
     if (row.restorable) {
-      items += '<li><button type="button" class="dropdown-item archive-restore-btn" data-volume="' + name + '">Restore ke volume baru…</button></li>';
+      items += '<li><button type="button" class="dropdown-item archive-restore-btn" data-volume="' + name + '"' +
+        ' data-server-id="' + serverId + '">Restore ke volume baru…</button></li>';
     }
     if (row.strategy === 'dump' && row.last_snapshot) {
       // Tautan (arsip server lokal) atau keterangan (arsip server agent) — lihat
@@ -550,7 +587,7 @@
     var appId = row.app_id ? ' <span class="text-muted small mono">' + esc(row.app_id) + '</span>' : '';
 
     return '<tr>' +
-      '<td><span class="mono">' + esc(row.name) + '</span></td>' +
+      '<td><span class="mono">' + esc(row.name) + '</span>' + serverBadgeHtml(row, esc) + '</td>' +
       '<td><span class="mono small">' + esc(row.project) + '</span></td>' +
       '<td class="small">' + appLabel + appId + '</td>' +
       '<td>' + strategyCell(row) + '</td>' +
@@ -564,7 +601,7 @@
   function renderArchive(archived) {
     archiveByVolume = {};
     archived.forEach(function (r) {
-      if (r && r.name) archiveByVolume[r.name] = r;
+      if (r && r.name) archiveByVolume[volumeKey(volumeServerId(r), r.name)] = r;
     });
 
     if (archiveCountEl) {
@@ -620,8 +657,10 @@
       '</tr>';
   }
 
-  function loadArchiveSnapshots(volume) {
-    return fetch('/api/backups/archive/snapshots?volume=' + encodeURIComponent(volume), {
+  function loadArchiveSnapshots(volume, serverId) {
+    var url = '/api/backups/archive/snapshots?volume=' + encodeURIComponent(volume) +
+      '&server_id=' + encodeURIComponent(normalizeServerId(serverId));
+    return fetch(url, {
       headers: { 'Accept': 'application/json' }
     }).then(function (r) {
       return r.json().catch(function () {
@@ -638,16 +677,17 @@
     });
   }
 
-  function openArchiveSnapshots(volume) {
+  function openArchiveSnapshots(volume, serverId) {
     if (!archiveSnapshotsEls.modal) return;
-    var row = archiveByVolume[volume] || {};
+    var sid = normalizeServerId(serverId);
+    var row = archiveByVolume[volumeKey(sid, volume)] || {};
     var strategy = row.strategy || '';
 
     archiveSnapshotsEls.volume.textContent = volume;
     archiveSnapshotsLoading();
     showModal(archiveSnapshotsEls.modal);
 
-    loadArchiveSnapshots(volume).then(function (list) {
+    loadArchiveSnapshots(volume, sid).then(function (list) {
       if (!list.length) {
         archiveSnapshotsEls.loading.classList.add('d-none');
         archiveSnapshotsEls.empty.classList.remove('d-none');
@@ -681,11 +721,13 @@
     archiveRestoreEls.error.classList.add('d-none');
   }
 
-  function openArchiveRestore(volume) {
+  function openArchiveRestore(volume, serverId) {
     if (!archiveRestoreEls.modal) return;
-    var row = archiveByVolume[volume] || {};
+    var sid = normalizeServerId(serverId);
+    var row = archiveByVolume[volumeKey(sid, volume)] || {};
 
     archiveRestoreEls.volume.value = volume;
+    if (archiveRestoreEls.serverId) archiveRestoreEls.serverId.value = sid;
     archiveRestoreEls.volumeLabel.textContent = volume;
     archiveRestoreEls.target.value = volume; // prefill nama asli
     archiveRestoreEls.snapshot.disabled = true;
@@ -694,7 +736,7 @@
     clearArchiveRestoreError();
     showModal(archiveRestoreEls.modal);
 
-    loadArchiveSnapshots(volume).then(function (list) {
+    loadArchiveSnapshots(volume, sid).then(function (list) {
       if (!list.length) {
         archiveRestoreEls.snapshot.innerHTML = '<option value="">Tidak ada snapshot</option>';
         archiveRestoreEls.snapshot.disabled = true;
@@ -751,8 +793,9 @@
     lastErrorByVolume = {};
     rows.forEach(function (r) {
       if (!r.last_ok && r.last_message) {
-        lastErrorByVolume[r.name] = {
+        lastErrorByVolume[volumeKey(volumeServerId(r), r.name)] = {
           message: r.last_message,
+          server_id: volumeServerId(r),
           time: r.last_run_at,
           strategy: r.strategy,
           project: r.project,
@@ -839,11 +882,15 @@
 
   // ---------------------------------------------------------------- snapshots
 
-  function loadSnapshots(volume) {
-    if (snapshotCache[volume]) {
-      return Promise.resolve(snapshotCache[volume]);
+  function loadSnapshots(volume, serverId) {
+    var sid = normalizeServerId(serverId);
+    var cacheKey = volumeKey(sid, volume);
+    if (snapshotCache[cacheKey]) {
+      return Promise.resolve(snapshotCache[cacheKey]);
     }
-    return fetch('/api/backups/snapshots?volume=' + encodeURIComponent(volume), {
+    var url = '/api/backups/snapshots?volume=' + encodeURIComponent(volume) +
+      '&server_id=' + encodeURIComponent(sid);
+    return fetch(url, {
       headers: { 'Accept': 'application/json' }
     })
       .then(function (r) { return r.json(); })
@@ -852,7 +899,7 @@
           throw new Error((d && d.msg) ? d.msg : 'Gagal memuat snapshot.');
         }
         var list = d.data.snapshots || [];
-        snapshotCache[volume] = list;
+        snapshotCache[cacheKey] = list;
         return list;
       });
   }
@@ -887,15 +934,17 @@
     }).join('');
   }
 
-  function openSnapshots(volume) {
+  function openSnapshots(volume, serverId) {
+    var sid = normalizeServerId(serverId);
     snapshotsEls.volume.textContent = volume;
-    openCachedSnapshots(volume);
+    openCachedSnapshots(volume, sid);
     showModal(snapshotsEls.modal);
   }
 
-  function openCachedSnapshots(volume) {
+  function openCachedSnapshots(volume, serverId) {
+    var sid = normalizeServerId(serverId);
     snapshotsLoading();
-    loadSnapshots(volume).then(function (list) {
+    loadSnapshots(volume, sid).then(function (list) {
       if (!list.length) {
         snapshotsEls.loading.classList.add('d-none');
         snapshotsEls.empty.classList.remove('d-none');
@@ -928,8 +977,10 @@
     restoreEls.error.classList.add('d-none');
   }
 
-  function openRestore(volume) {
+  function openRestore(volume, serverId) {
+    var sid = normalizeServerId(serverId);
     restoreEls.volume.value = volume;
+    if (restoreEls.serverId) restoreEls.serverId.value = sid;
     restoreEls.volumeLabel.textContent = volume;
     restoreEls.confirmHint.textContent = volume;
     restoreEls.confirm.value = '';
@@ -941,7 +992,7 @@
     clearRestoreError();
     showModal(restoreEls.modal);
 
-    loadSnapshots(volume).then(function (list) {
+    loadSnapshots(volume, sid).then(function (list) {
       restoreEls.confirm.disabled = false;
       if (!list.length) {
         restoreEls.snapshot.innerHTML = '<option value="">Tidak ada snapshot</option>';
@@ -1012,7 +1063,7 @@
     if (!modeSelect) return;
 
     var volume = modeSelect.getAttribute('data-volume') || '';
-    var serverId = modeSelect.getAttribute('data-server-id') || '';
+    var serverId = normalizeServerId(modeSelect.getAttribute('data-server-id'));
     var mode = normalizeMode(modeSelect.value);
     var previous = normalizeMode(modeSelect.getAttribute('data-prev-mode'));
     modeSelect.disabled = true;
@@ -1065,7 +1116,7 @@
     if (!toggle) return;
 
     var volume = toggle.getAttribute('data-volume') || '';
-    var serverId = toggle.getAttribute('data-server-id') || '';
+    var serverId = normalizeServerId(toggle.getAttribute('data-server-id'));
     var scheduled = !!toggle.checked;
     var previous = !scheduled;
     toggle.disabled = true;
@@ -1127,7 +1178,9 @@
     var runBtn = target.closest('.backup-run-btn');
     if (runBtn) {
       if (!ENABLED || !runForm) return;
+      var runServerId = normalizeServerId(runBtn.getAttribute('data-server-id'));
       runVolumeInput.value = runBtn.getAttribute('data-volume') || '';
+      if (runServerInput) runServerInput.value = runServerId;
       runBtn.disabled = true;
       clearError();
       postForm(runForm).then(function (d) {
@@ -1137,7 +1190,7 @@
           return;
         }
         toast('Backup dijalankan — ' + runVolumeInput.value + '. Status diperbarui otomatis.', 'success');
-        delete snapshotCache[runVolumeInput.value];
+        delete snapshotCache[volumeKey(runServerId, runVolumeInput.value)];
         load();
       }).catch(function () {
         runBtn.disabled = false;
@@ -1148,20 +1201,29 @@
 
     var snapBtn = target.closest('.backup-snapshots-btn');
     if (snapBtn) {
-      openSnapshots(snapBtn.getAttribute('data-volume') || '');
+      openSnapshots(
+        snapBtn.getAttribute('data-volume') || '',
+        snapBtn.getAttribute('data-server-id')
+      );
       return;
     }
 
     var detailBtn = target.closest('.backup-error-detail');
     if (detailBtn) {
       ev.preventDefault();
-      openErrorDetail(detailBtn.getAttribute('data-volume') || '');
+      openErrorDetail(
+        detailBtn.getAttribute('data-volume') || '',
+        detailBtn.getAttribute('data-server-id')
+      );
       return;
     }
 
     var restoreBtn = target.closest('.backup-restore-btn');
     if (restoreBtn) {
-      openRestore(restoreBtn.getAttribute('data-volume') || '');
+      openRestore(
+        restoreBtn.getAttribute('data-volume') || '',
+        restoreBtn.getAttribute('data-server-id')
+      );
     }
   });
 
@@ -1170,6 +1232,7 @@
     ev.preventDefault();
     if (restoreEls.submit.disabled) return;
     var volume = restoreEls.volume.value;
+    var restoreServerId = normalizeServerId(restoreEls.serverId ? restoreEls.serverId.value : '');
     restoreEls.submit.disabled = true;
     clearRestoreError();
     postForm(restoreEls.form).then(function (d) {
@@ -1178,7 +1241,7 @@
         updateRestoreSubmit();
         return;
       }
-      delete snapshotCache[volume];
+      delete snapshotCache[volumeKey(restoreServerId, volume)];
       hideModal(restoreEls.modal);
       toast('Restore dijalankan untuk ' + volume + ' — container dinyalakan kembali setelah selesai.', 'success');
       load();
@@ -1199,12 +1262,18 @@
 
       var snapBtn = target.closest('.archive-snapshots-btn');
       if (snapBtn) {
-        openArchiveSnapshots(snapBtn.getAttribute('data-volume') || '');
+        openArchiveSnapshots(
+          snapBtn.getAttribute('data-volume') || '',
+          snapBtn.getAttribute('data-server-id')
+        );
         return;
       }
       var restoreBtn = target.closest('.archive-restore-btn');
       if (restoreBtn) {
-        openArchiveRestore(restoreBtn.getAttribute('data-volume') || '');
+        openArchiveRestore(
+          restoreBtn.getAttribute('data-volume') || '',
+          restoreBtn.getAttribute('data-server-id')
+        );
       }
     });
   }
@@ -1251,6 +1320,7 @@
   if (archiveRestoreEls.modal) {
     archiveRestoreEls.modal.addEventListener('hidden.bs.modal', function () {
       if (archiveRestoreEls.target) archiveRestoreEls.target.value = '';
+      if (archiveRestoreEls.serverId) archiveRestoreEls.serverId.value = 'local';
       if (archiveRestoreEls.submit) archiveRestoreEls.submit.disabled = true;
       clearArchiveRestoreError();
     });
@@ -1290,6 +1360,7 @@
   if (restoreEls.modal) {
     restoreEls.modal.addEventListener('hidden.bs.modal', function () {
       restoreEls.confirm.value = '';
+      if (restoreEls.serverId) restoreEls.serverId.value = 'local';
       restoreEls.submit.disabled = true;
     });
   }

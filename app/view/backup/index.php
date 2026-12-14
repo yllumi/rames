@@ -165,8 +165,9 @@ $breadcrumbs = [
     <div class="card-body border-top py-2 text-muted small">
       Volume ber-badge <span class="badge badge-deploying">agent</span> hidup di <strong>server agent</strong>
       (bukan host dashboard ini) dan ditandai dengan <strong>id server</strong>-nya<?php if ($isAdmin): ?> —
-      nama server dikelola di halaman Servers<?php endif; ?>. Volume tanpa badge tetap hidup di server lokal,
-      seperti sebelumnya. Untuk volume berstrategi <strong>dump</strong> di server agent, menu
+      nama server dikelola di halaman Servers<?php endif; ?>. Volume ber-badge
+      <span class="badge text-bg-secondary">local</span> hidup di server lokal (host dashboard ini).
+      Untuk volume berstrategi <strong>dump</strong> di server agent, menu
       <strong>Aksi</strong> menyediakan <strong>Unduh .sql</strong>: berkas dibaca dari staging
       <em>server tersebut</em> (jalur agent, batas waktu ±30 detik per permintaan), jadi unduhan besar
       sebaiknya dijalankan langsung di server itu.
@@ -189,6 +190,7 @@ $breadcrumbs = [
   <form id="backup-run-form" method="post" action="/backups/run" class="d-none" aria-hidden="true">
     <?= csrf_field() ?>
     <input type="hidden" name="volume" id="backup-run-volume" value="">
+    <input type="hidden" name="server_id" id="backup-run-server" value="local">
   </form>
 
     </div><!-- /#pane-active -->
@@ -442,6 +444,7 @@ $breadcrumbs = [
     <form class="modal-content" id="restore-form" method="post" action="/backups/restore">
       <?= csrf_field() ?>
       <input type="hidden" name="volume" id="restore-volume" value="">
+      <input type="hidden" name="server_id" id="restore-server" value="local">
       <div class="modal-header">
         <h5 class="modal-title" id="restore-modal-label">Restore volume</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
@@ -541,6 +544,7 @@ $breadcrumbs = [
     <form class="modal-content" id="archive-restore-form" method="post" action="/backups/archive/restore">
       <?= csrf_field() ?>
       <input type="hidden" name="volume" id="archive-restore-volume" value="">
+      <input type="hidden" name="server_id" id="archive-restore-server" value="local">
       <div class="modal-header">
         <h5 class="modal-title" id="archive-restore-modal-label">Restore volume arsip</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
@@ -576,5 +580,5 @@ $breadcrumbs = [
   </div>
 </div>
 
-<script src="/js/backup.js?v=16"></script>
+<script src="/js/backup.js?v=17"></script>
 <?php include app_path() . '/view/partials/footer.php'; ?>

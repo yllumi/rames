@@ -288,13 +288,18 @@ class BackupAgentScopeTest extends TestCase
     {
         $service = new BackupAgentScopeFakeService([
             ['name' => 'demo-b_data', 'project' => 'demo-b', 'app_id' => self::APP_B, 'orphaned' => false],
+            ['name' => 'demo-b_cache', 'project' => 'demo-b', 'app_id' => self::APP_B, 'orphaned' => false, 'server_id' => ''],
+            ['name' => 'demo-b_logs', 'project' => 'demo-b', 'app_id' => self::APP_B, 'orphaned' => false, 'server_id' => 'local'],
         ]);
 
         $controller = $this->statusController(self::ADMIN, [], $service);
         $response = $controller->status(new Request("GET /api/backups/status HTTP/1.1\r\nHost: localhost\r\n\r\n"));
         $payload = json_decode($response->rawBody(), true, 512, JSON_THROW_ON_ERROR);
 
-        $this->assertSame('local', $payload['data']['volumes'][0]['server_name']);
+        foreach ($payload['data']['volumes'] as $row) {
+            $this->assertSame('local', $row['server_id'], 'baris lokal selalu membawa server_id ternormalisasi `local`');
+            $this->assertSame('local', $row['server_name']);
+        }
         $this->assertSame(1, $controller->serverNamesReads);
     }
 

@@ -329,7 +329,8 @@ class BackupStatusController extends BackupControllerBase
     }
 
     /**
-     * Sisipkan `server_name` (nama server, bukan id mentah) ke baris volume.
+     * Sisipkan `server_name` (nama server, bukan id mentah) dan normalkan
+     * `server_id` ke baris volume.
      *
      * UI `/backups` menampilkan kolom Server; tanpa field ini ia hanya punya
      * `server_id` (dua volume bernama sama di dua server jadi tidak dapat
@@ -337,8 +338,12 @@ class BackupStatusController extends BackupControllerBase
      * ({@see self::serverNames()}) dan **hanya bila ada baris** — bukan kueri per
      * baris (endpoint ini dipolling dashboard).
      *
-     * Baris tanpa `server_id` = volume server lokal. Server tak ada di registry ⇒
-     * id dipakai apa adanya (jangan kosongkan: UI tetap bisa membedakan baris).
+     * `server_id` baris juga **dinormalkan** lewat `self::serverIdOf()` agar
+     * tiap baris selalu membawa id string: baris lokal (tanpa `server_id` /
+     * kosong) ⇒ `local`, baris agent ⇒ id server aslinya. UI dapat meneruskan
+     * `server_id` eksplisit ke endpoint aksi saat nama volume ambigu lintas
+     * server. Server tak ada di registry ⇒ id dipakai apa adanya (jangan
+     * kosongkan: UI tetap bisa membedakan baris).
      *
      * @param array<int,array<string,mixed>> $rows
      * @return array<int,array<string,mixed>>
@@ -356,6 +361,7 @@ class BackupStatusController extends BackupControllerBase
                 continue;
             }
             $serverId = self::serverIdOf($row);
+            $row['server_id'] = $serverId;
             $row['server_name'] = $names[$serverId] ?? $serverId;
             $rows[$index] = $row;
         }

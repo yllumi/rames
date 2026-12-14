@@ -219,7 +219,11 @@ class BackupAgentUiViewTest extends TestCase
 
         self::assertStringContainsString('Unduh .sql', $admin, 'catatan aksi unduh .sql server agent');
         self::assertStringContainsString('server agent', $admin);
-        self::assertStringContainsString('/js/backup.js?v=16', $admin, 'cache-bust backup.js naik');
+        self::assertStringContainsString('/js/backup.js?v=17', $admin, 'cache-bust backup.js naik');
+        self::assertStringContainsString('id="backup-run-server"', $admin, 'form run membawa hidden server_id');
+        self::assertStringContainsString('id="restore-server"', $admin, 'form restore membawa hidden server_id');
+        self::assertStringContainsString('id="archive-restore-server"', $admin, 'form restore arsip membawa hidden server_id');
+        self::assertStringContainsString('badge text-bg-secondary">local</span>', $admin, 'penjelasan badge local');
         self::assertMatchesRegularExpression(
             '/<th title="snapshot = versioning harian \+ pekanan[^"]*">Mode<\/th>/',
             $admin,
@@ -235,6 +239,8 @@ class BackupAgentUiViewTest extends TestCase
         $member = $this->renderView('backup/index.php', $this->backupVars(false));
 
         self::assertStringContainsString('Unduh .sql', $member, 'non-admin juga melihat catatan (volume miliknya)');
+        self::assertStringContainsString('id="backup-run-server"', $member, 'form run non-admin membawa server_id');
+        self::assertStringContainsString('id="restore-server"', $member, 'form restore non-admin membawa server_id');
         self::assertStringNotContainsString('backup-tab-archive', $member, 'arsip tetap admin-only');
         self::assertStringNotContainsString('Undefined', $member);
         $this->assertNoSecretLeak($member);
@@ -308,6 +314,12 @@ class BackupAgentUiViewTest extends TestCase
         check(isAgentVolume({ server_id: 'local' }) === false, 'server_id local bukan agent');
         check(isAgentVolume({}) === false, 'server_id kosong bukan agent');
         check(isAgentVolume({ server_id: ' srv-a ' }) === true, 'id server dinormalkan (trim)');
+        check(volumeServerId({}) === 'local', 'baris tanpa server_id dinormalkan ke local');
+        check(volumeServerId({ server_id: '   ' }) === 'local', 'server_id whitespace dinormalkan ke local');
+        check(volumeKey('local', 'db_data') !== volumeKey('srv-a', 'db_data'),
+          'kunci komposit membedakan server untuk volume bernama sama');
+        check(volumeKey(null, 'db_data') === volumeKey('local', 'db_data'),
+          'kunci komposit menormalkan server kosong ke local');
         var encoded = dumpSqlItem({ name: 'a b/c', strategy: 'dump', server_id: 'srv-1', can_schedule: true });
         check(encoded !== null && encoded.url.indexOf('volume=a%20b%2Fc') !== -1, 'nama volume di-encode');
 
@@ -325,7 +337,17 @@ class BackupAgentUiViewTest extends TestCase
         var badge = serverBadgeHtml(agentDump, escHtml);
         check(badge.indexOf('badge-deploying') !== -1 && badge.indexOf('srv-jakarta') !== -1,
           'badge agent + id server pada kolom volume');
-        check(serverBadgeHtml(localDump, escHtml) === '', 'volume lokal tanpa badge server');
+        var localBadge = serverBadgeHtml(localDump, escHtml);
+        check(localBadge.indexOf('text-bg-secondary') !== -1 && localBadge.indexOf('>local<') !== -1 &&
+          localBadge.indexOf('badge-deploying') === -1, 'volume lokal memakai badge local');
+        check(serverBadgeHtml({}, escHtml).indexOf('>local<') !== -1,
+          'baris tanpa server_id tetap ber-badge local');
+        var namedBadge = serverBadgeHtml({ server_id: 'srv-jakarta', server_name: 'VPS Jakarta' }, escHtml);
+        check(namedBadge.indexOf('VPS Jakarta') !== -1 && namedBadge.indexOf('srv-jakarta') === -1,
+          'badge agent memakai server_name bila ada');
+        var escapedBadge = serverBadgeHtml({ server_id: 'srv-jakarta', server_name: '<b>x</b>' }, escHtml);
+        check(escapedBadge.indexOf('<b>') === -1 && escapedBadge.indexOf('&lt;b>') !== -1,
+          'server_name di-escape lewat escapeFn');
 
         // Tab arsip: tautan lama dipertahankan untuk arsip server lokal, arsip
         // server agent hanya keterangan (tidak ada jalur unduh dari dashboard).
@@ -344,7 +366,7 @@ class BackupAgentUiViewTest extends TestCase
 
         self::assertSame(0, $result['code'], "driver node gagal:\n" . $result['stdout'] . $result['stderr']);
         self::assertStringNotContainsString('FAIL', $result['stdout']);
-        self::assertSame(22, substr_count($result['stdout'], 'OK '), $result['stdout']);
+        self::assertSame(29, substr_count($result['stdout'], 'OK '), $result['stdout']);
     }
 
     public function testRunErrorMessageIsClearForAgentFailures(): void
@@ -413,6 +435,104 @@ class BackupAgentUiViewTest extends TestCase
             $js,
             'empty-state tabel volume memakai 10 kolom'
         );
+    }
+
+    // ==================================================================
+    // Server per aksi baris (multi-server): server_id selalu diteruskan
+    // ==================================================================
+
+    /**
+     * Volume bernama sama bisa ada di server lokal dan server agent. Setiap
+     * aksi baris wajib membawa `server_id` baris yang diklik, kunci cache/peta
+     * di UI memakai kunci komposit server+volume, dan baris lokal tanpa
+     * `server_id` dinormalkan ke `local` (bukan string kosong).
+     */
+    public function testRowActionsSendServerIdAndUseCompositeKeys(): void
+    {
+        $js = (string) file_get_contents(self::JS_DIR . '/backup.js');
+        $view = (string) file_get_contents(self::VIEW_DIR . '/backup/index.php');
+
+        self::assertStringContainsString('/js/backup.js?v=17', $view, 'cache-bust backup.js v17');
+
+        // Hidden input `server_id` di form run, restore, dan restore arsip.
+        self::assertMatchesRegularExpression(
+            '/id="backup-run-volume"[^>]*>\s*<input type="hidden" name="server_id" id="backup-run-server" value="local">/',
+            $view,
+            'form run membawa hidden server_id'
+        );
+        self::assertMatchesRegularExpression(
+            '/id="restore-volume"[^>]*>\s*<input type="hidden" name="server_id" id="restore-server" value="local">/',
+            $view,
+            'form restore membawa hidden server_id'
+        );
+        self::assertMatchesRegularExpression(
+            '/id="archive-restore-volume"[^>]*>\s*<input type="hidden" name="server_id" id="archive-restore-server" value="local">/',
+            $view,
+            'form restore arsip membawa hidden server_id'
+        );
+
+        self::assertStringContainsString(
+            "var runServerInput = document.getElementById('backup-run-server');",
+            $js,
+            'JS menemukan input server_id form run'
+        );
+        self::assertStringContainsString(
+            'if (runServerInput) runServerInput.value = runServerId;',
+            $js,
+            'klik Backup sekarang mengisi server_id'
+        );
+
+        // Tombol aksi baris membawa data-server-id.
+        self::assertStringContainsString('var serverId = esc(volumeServerId(row));', $js);
+        foreach ([
+            'backup-run-btn',
+            'backup-snapshots-btn',
+            'backup-restore-btn',
+            'archive-snapshots-btn',
+            'archive-restore-btn',
+        ] as $class) {
+            self::assertMatchesRegularExpression(
+                '/' . preg_quote($class, '/') . '[^\n]*\n[^\n]*data-server-id/',
+                $js,
+                'tombol .' . $class . ' membawa data-server-id'
+            );
+        }
+        self::assertMatchesRegularExpression(
+            '/backup-error-detail[\s\S]{0,240}data-server-id/',
+            $js,
+            'tombol detail error membawa data-server-id'
+        );
+
+        // Handler klik meneruskan server_id ke modal/aksi.
+        self::assertMatchesRegularExpression('/openSnapshots\([\s\S]{0,180}?data-server-id/', $js);
+        self::assertMatchesRegularExpression('/openErrorDetail\([\s\S]{0,180}?data-server-id/', $js);
+        self::assertMatchesRegularExpression('/openRestore\([\s\S]{0,180}?data-server-id/', $js);
+        self::assertMatchesRegularExpression('/openArchiveSnapshots\([\s\S]{0,180}?data-server-id/', $js);
+        self::assertMatchesRegularExpression('/openArchiveRestore\([\s\S]{0,180}?data-server-id/', $js);
+
+        // Query snapshot aktif + arsip menyertakan server_id.
+        self::assertMatchesRegularExpression(
+            "~/api/backups/snapshots\\?volume=' \\+ encodeURIComponent\\(volume\\) \\+\\s*'&server_id=' \\+ encodeURIComponent\\(sid\\)~",
+            $js,
+            'query /api/backups/snapshots membawa server_id'
+        );
+        self::assertMatchesRegularExpression(
+            "~/api/backups/archive/snapshots\\?volume=' \\+ encodeURIComponent\\(volume\\) \\+\\s*'&server_id=' \\+ encodeURIComponent\\(normalizeServerId\\(serverId\\)\\)~",
+            $js,
+            'query /api/backups/archive/snapshots membawa server_id'
+        );
+
+        // Kunci komposit server+volume untuk cache/peta UI.
+        self::assertStringContainsString('function normalizeServerId(value)', $js);
+        self::assertStringContainsString('function volumeKey(serverId, volume)', $js);
+        self::assertStringContainsString('var cacheKey = volumeKey(sid, volume);', $js);
+        self::assertStringContainsString('snapshotCache[cacheKey] = list;', $js);
+        self::assertStringContainsString('lastErrorByVolume[volumeKey(volumeServerId(r), r.name)] = {', $js);
+        self::assertStringContainsString('archiveByVolume[volumeKey(volumeServerId(r), r.name)] = r;', $js);
+        self::assertStringContainsString('delete snapshotCache[volumeKey(runServerId, runVolumeInput.value)];', $js);
+        self::assertStringContainsString('delete snapshotCache[volumeKey(restoreServerId, volume)];', $js);
+        self::assertStringContainsString('if (restoreEls.serverId) restoreEls.serverId.value = sid;', $js);
+        self::assertStringContainsString('if (archiveRestoreEls.serverId) archiveRestoreEls.serverId.value = sid;', $js);
     }
 
     // ==================================================================
