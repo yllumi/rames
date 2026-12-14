@@ -141,6 +141,23 @@ $breadcrumbs = [
          aria-labelledby="backup-tab-active" tabindex="0">
 
   <div class="card">
+    <div class="card-body border-bottom py-2">
+      <div class="row g-2 align-items-end">
+        <div class="col-sm-6 col-lg-4">
+          <label class="form-label small mb-1" for="backup-filter-volume">Filter nama volume</label>
+          <input type="search" class="form-control form-control-sm" id="backup-filter-volume"
+                 placeholder="Cari nama volume…" autocomplete="off">
+        </div>
+        <div class="col-sm-6 col-lg-4">
+          <label class="form-label small mb-1" for="backup-filter-server">Filter nama server</label>
+          <input type="search" class="form-control form-control-sm" id="backup-filter-server"
+                 placeholder="Nama server atau local…" autocomplete="off">
+        </div>
+        <div class="col-auto">
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="backup-filter-clear">Bersihkan filter</button>
+        </div>
+      </div>
+    </div>
     <div class="table-responsive">
       <table class="table table-hover align-middle mb-0">
         <thead>
@@ -163,10 +180,10 @@ $breadcrumbs = [
       </table>
     </div>
     <div class="card-body border-top py-2 text-muted small">
-      Volume ber-badge <span class="badge badge-deploying">agent</span> hidup di <strong>server agent</strong>
-      (bukan host dashboard ini) dan ditandai dengan <strong>id server</strong>-nya<?php if ($isAdmin): ?> —
-      nama server dikelola di halaman Servers<?php endif; ?>. Volume ber-badge
-      <span class="badge text-bg-secondary">local</span> hidup di server lokal (host dashboard ini).
+      Nama server ditampilkan di baris baru di bawah nama volume:
+      <span class="mono">local</span> untuk server lokal (host dashboard ini), dan
+      <strong>nama server</strong> untuk volume di <strong>server agent</strong> (bukan host dashboard ini)
+      <?php if ($isAdmin): ?>— nama server dikelola di halaman Servers<?php endif; ?>.
       Untuk volume berstrategi <strong>dump</strong> di server agent, menu
       <strong>Aksi</strong> menyediakan <strong>Unduh .sql</strong>: berkas dibaca dari staging
       <em>server tersebut</em> (jalur agent, batas waktu ±30 detik per permintaan), jadi unduhan besar
@@ -580,5 +597,5 @@ $breadcrumbs = [
   </div>
 </div>
 
-<script src="/js/backup.js?v=17"></script>
+<script src="/js/backup.js?v=18"></script>
 <?php include app_path() . '/view/partials/footer.php'; ?>

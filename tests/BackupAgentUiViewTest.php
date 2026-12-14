@@ -219,11 +219,16 @@ class BackupAgentUiViewTest extends TestCase
 
         self::assertStringContainsString('Unduh .sql', $admin, 'catatan aksi unduh .sql server agent');
         self::assertStringContainsString('server agent', $admin);
-        self::assertStringContainsString('/js/backup.js?v=17', $admin, 'cache-bust backup.js naik');
+        self::assertStringContainsString('/js/backup.js?v=18', $admin, 'cache-bust backup.js naik');
         self::assertStringContainsString('id="backup-run-server"', $admin, 'form run membawa hidden server_id');
         self::assertStringContainsString('id="restore-server"', $admin, 'form restore membawa hidden server_id');
         self::assertStringContainsString('id="archive-restore-server"', $admin, 'form restore arsip membawa hidden server_id');
-        self::assertStringContainsString('badge text-bg-secondary">local</span>', $admin, 'penjelasan badge local');
+        self::assertStringContainsString('id="backup-filter-volume"', $admin, 'input filter nama volume ada');
+        self::assertStringContainsString('id="backup-filter-server"', $admin, 'input filter nama server ada');
+        self::assertStringContainsString('id="backup-filter-clear"', $admin, 'tombol bersihkan filter ada');
+        self::assertStringContainsString('Nama server ditampilkan di baris baru di bawah nama volume', $admin, 'catatan label server baru');
+        self::assertStringContainsString('<span class="mono">local</span>', $admin, 'catatan local non-badge');
+        self::assertStringNotContainsString('badge badge-deploying">agent', $admin, 'badge agent dihapus dari halaman');
         self::assertMatchesRegularExpression(
             '/<th title="snapshot = versioning harian \+ pekanan[^"]*">Mode<\/th>/',
             $admin,
@@ -334,20 +339,40 @@ class BackupAgentUiViewTest extends TestCase
           'snapshot / tanpa hak -> item unduh kosong');
         var injected = dumpSqlItemHtml(agentDump, function (v) { return '<' + v + '>'; });
         check(injected.indexOf('href="<') !== -1, 'escaper benar-benar disuntikkan');
-        var badge = serverBadgeHtml(agentDump, escHtml);
-        check(badge.indexOf('badge-deploying') !== -1 && badge.indexOf('srv-jakarta') !== -1,
-          'badge agent + id server pada kolom volume');
-        var localBadge = serverBadgeHtml(localDump, escHtml);
-        check(localBadge.indexOf('text-bg-secondary') !== -1 && localBadge.indexOf('>local<') !== -1 &&
-          localBadge.indexOf('badge-deploying') === -1, 'volume lokal memakai badge local');
-        check(serverBadgeHtml({}, escHtml).indexOf('>local<') !== -1,
-          'baris tanpa server_id tetap ber-badge local');
-        var namedBadge = serverBadgeHtml({ server_id: 'srv-jakarta', server_name: 'VPS Jakarta' }, escHtml);
-        check(namedBadge.indexOf('VPS Jakarta') !== -1 && namedBadge.indexOf('srv-jakarta') === -1,
-          'badge agent memakai server_name bila ada');
-        var escapedBadge = serverBadgeHtml({ server_id: 'srv-jakarta', server_name: '<b>x</b>' }, escHtml);
-        check(escapedBadge.indexOf('<b>') === -1 && escapedBadge.indexOf('&lt;b>') !== -1,
+        var agentLabel = serverLabelHtml(agentDump, escHtml);
+        check(agentLabel.indexOf('badge-deploying') === -1 && agentLabel.toLowerCase().indexOf('agent') === -1 &&
+          agentLabel.indexOf('d-block') !== -1 && agentLabel.indexOf('>srv-jakarta<') !== -1,
+          'label server agent: nama server di baris baru tanpa badge/teks agent');
+        var localLabel = serverLabelHtml(localDump, escHtml);
+        check(localLabel.indexOf('>local<') !== -1 && localLabel.indexOf('d-block') !== -1 &&
+          localLabel.indexOf('badge') === -1, 'volume lokal: teks local di baris baru non-badge');
+        check(serverLabelHtml({}, escHtml).indexOf('>local<') !== -1,
+          'baris tanpa server_id tetap menampilkan local');
+        var namedLabel = serverLabelHtml({ server_id: 'srv-jakarta', server_name: 'VPS Jakarta' }, escHtml);
+        check(namedLabel.indexOf('VPS Jakarta') !== -1 && namedLabel.indexOf('srv-jakarta') === -1 &&
+          namedLabel.toLowerCase().indexOf('agent') === -1, 'label server memakai server_name bila ada');
+        var escapedLabel = serverLabelHtml({ server_id: 'srv-jakarta', server_name: '<b>x</b>' }, escHtml);
+        check(escapedLabel.indexOf('<b>') === -1 && escapedLabel.indexOf('&lt;b>') !== -1,
           'server_name di-escape lewat escapeFn');
+        check(serverDisplayName({}) === 'local' &&
+          serverDisplayName({ server_id: ' srv-a ', server_name: '  ' }) === 'srv-a' &&
+          serverDisplayName({ server_id: 'srv-a', server_name: ' VPS A ' }) === 'VPS A',
+          'serverDisplayName: local / fallback id / server_name trim');
+
+        // Filter tampilan: substring case-insensitive pada nama volume + label/id server.
+        var fLocal = { name: 'Toko_Data', server_id: 'local' };
+        var fAgent = { name: 'billing_data', server_id: 'srv-jakarta', server_name: 'VPS Jakarta' };
+        check(volumeMatchesFilter(fLocal, 'toko', '') === true, 'filter volume substring case-insensitive');
+        check(volumeMatchesFilter(fAgent, 'TOKO', '') === false, 'filter volume tidak cocok -> false');
+        check(volumeMatchesFilter(fAgent, '', 'jakarta') === true, 'filter server cocok nama tampil/id');
+        check(volumeMatchesFilter(fAgent, '', 'vps') === true, 'filter server cocok server_name');
+        check(volumeMatchesFilter(fAgent, '', 'srv-jak') === true, 'filter server cocok server_id');
+        check(volumeMatchesFilter(fLocal, '', 'LOCAL') === true, 'filter server local');
+        check(volumeMatchesFilter(fLocal, '', 'agent') === false, 'filter server tidak cocok local dengan agent');
+        check(volumeMatchesFilter(fAgent, 'billing', 'jakarta') === true, 'filter gabungan keduanya cocok');
+        check(volumeMatchesFilter(fAgent, 'billing', 'bandung') === false, 'filter gabungan salah satu gagal -> false');
+        check(volumeMatchesFilter(fLocal, '', '') === true && volumeMatchesFilter(fLocal, '  ', '  ') === true,
+          'filter kosong/whitespace mencocokkan semua');
 
         // Tab arsip: tautan lama dipertahankan untuk arsip server lokal, arsip
         // server agent hanya keterangan (tidak ada jalur unduh dari dashboard).
@@ -366,7 +391,7 @@ class BackupAgentUiViewTest extends TestCase
 
         self::assertSame(0, $result['code'], "driver node gagal:\n" . $result['stdout'] . $result['stderr']);
         self::assertStringNotContainsString('FAIL', $result['stdout']);
-        self::assertSame(29, substr_count($result['stdout'], 'OK '), $result['stdout']);
+        self::assertSame(40, substr_count($result['stdout'], 'OK '), $result['stdout']);
     }
 
     public function testRunErrorMessageIsClearForAgentFailures(): void
@@ -452,7 +477,7 @@ class BackupAgentUiViewTest extends TestCase
         $js = (string) file_get_contents(self::JS_DIR . '/backup.js');
         $view = (string) file_get_contents(self::VIEW_DIR . '/backup/index.php');
 
-        self::assertStringContainsString('/js/backup.js?v=17', $view, 'cache-bust backup.js v17');
+        self::assertStringContainsString('/js/backup.js?v=18', $view, 'cache-bust backup.js v18');
 
         // Hidden input `server_id` di form run, restore, dan restore arsip.
         self::assertMatchesRegularExpression(
@@ -533,6 +558,49 @@ class BackupAgentUiViewTest extends TestCase
         self::assertStringContainsString('delete snapshotCache[volumeKey(restoreServerId, volume)];', $js);
         self::assertStringContainsString('if (restoreEls.serverId) restoreEls.serverId.value = sid;', $js);
         self::assertStringContainsString('if (archiveRestoreEls.serverId) archiveRestoreEls.serverId.value = sid;', $js);
+    }
+
+    /**
+     * Filter nama volume + nama server di tabel volume aktif: input ada di view,
+     * JS membaca nilainya dari DOM, filter bertahan saat polling (data terakhir
+     * disimpan di `latestData`), dan empty-state filter memakai 10 kolom.
+     */
+    public function testBackupFilterUiIsWiredAndPollingPreservesFilters(): void
+    {
+        $js = (string) file_get_contents(self::JS_DIR . '/backup.js');
+        $view = (string) file_get_contents(self::VIEW_DIR . '/backup/index.php');
+
+        self::assertMatchesRegularExpression(
+            '/<input[^>]*id="backup-filter-volume"/',
+            $view,
+            'input filter volume ada di view'
+        );
+        self::assertMatchesRegularExpression(
+            '/<input[^>]*id="backup-filter-server"/',
+            $view,
+            'input filter server ada di view'
+        );
+        self::assertStringContainsString('id="backup-filter-clear"', $view, 'tombol bersihkan filter ada');
+
+        self::assertStringContainsString("document.getElementById('backup-filter-volume')", $js);
+        self::assertStringContainsString("document.getElementById('backup-filter-server')", $js);
+        self::assertStringContainsString("document.getElementById('backup-filter-clear')", $js);
+        self::assertStringContainsString('function serverLabelHtml(row, escapeFn)', $js);
+        self::assertStringContainsString('function serverDisplayName(row)', $js);
+        self::assertStringContainsString('function volumeMatchesFilter(row, volumeQuery, serverQuery)', $js);
+        self::assertStringContainsString('var latestData = null;', $js);
+        self::assertStringContainsString('latestData = data;', $js);
+        self::assertStringContainsString("var shown = filteredVolumes(rows);", $js);
+        self::assertStringContainsString('Tidak ada volume yang cocok dengan filter.', $js);
+        self::assertStringContainsString('<td colspan="10" class="text-muted small">', $js);
+        self::assertStringContainsString("filterVolumeEl.addEventListener('input', onFilterInput);", $js);
+        self::assertStringContainsString("filterServerEl.addEventListener('input', onFilterInput);", $js);
+        self::assertStringContainsString("filterClearBtn.addEventListener('click'", $js);
+        self::assertStringContainsString('renderTable(true);', $js, 'interaksi filter me-render ulang tabel');
+        self::assertStringContainsString('renderTable(false);', $js, 'polling tetap menghormati dropdown terbuka');
+        self::assertStringContainsString('if (filterVolumeEl) filterVolumeEl.value = \'\';', $js, 'clear mereset input volume');
+        self::assertStringContainsString('if (filterServerEl) filterServerEl.value = \'\';', $js, 'clear mereset input server');
+        self::assertStringNotContainsString('serverBadgeHtml', $js, 'helper badge lama sudah diganti label server');
     }
 
     // ==================================================================

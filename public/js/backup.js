@@ -54,6 +54,9 @@
   var lastRunEl = document.getElementById('backup-last-run');
   var refreshBtn = document.getElementById('backup-refresh');
   var refreshStatusBtn = document.getElementById('backup-refresh-status');
+  var filterVolumeEl = document.getElementById('backup-filter-volume');
+  var filterServerEl = document.getElementById('backup-filter-server');
+  var filterClearBtn = document.getElementById('backup-filter-clear');
 
   var runForm = document.getElementById('backup-run-form');
   var runVolumeInput = document.getElementById('backup-run-volume');
@@ -127,6 +130,9 @@
   var lastErrorByVolume = {};
   // Peta baris arsip terakhir per nama volume (dipakai modal snapshot/restore).
   var archiveByVolume = {};
+  // Data terakhir dari polling — dipakai untuk render ulang tabel saat filter
+  // berubah tanpa fetch baru.
+  var latestData = null;
   var busy = false;
   var timer = null;
 
@@ -200,20 +206,44 @@
       escapeFn(item.label) + '</a></li>';
   }
 
-  // Penanda server pada kolom Volume: badge `local` untuk volume server lokal,
-  // badge `agent` + nama server (fallback id server) untuk volume server agent.
-  // Semua nilai dinamis di-escape lewat `escapeFn` yang disuntikkan.
-  function serverBadgeHtml(row, escapeFn) {
-    if (!isAgentVolume(row)) {
-      return ' <span class="badge text-bg-secondary" title="Volume hidup di server lokal (host dashboard ini)">local</span>';
-    }
-    var serverId = volumeServerId(row);
+  // Nama server yang ditampilkan di bawah nama volume: `local` untuk volume
+  // server lokal, atau `server_name` (fallback `server_id`) untuk volume server
+  // agent. Sengaja tanpa kata/badge `agent` — cukup nama servernya.
+  function serverDisplayName(row) {
+    if (!isAgentVolume(row)) return LOCAL_SERVER_ID;
     var serverName = (row && row.server_name !== null && row.server_name !== undefined)
       ? String(row.server_name).trim()
       : '';
-    var label = serverName === '' ? serverId : serverName;
-    return ' <span class="badge badge-deploying" title="Volume hidup di server agent, bukan di host dashboard ini">agent</span>' +
-      ' <span class="mono small text-muted">' + escapeFn(label) + '</span>';
+    return serverName === '' ? volumeServerId(row) : serverName;
+  }
+
+  // Label server non-badge di baris baru di bawah nama volume (kolom Volume).
+  // Nilai dinamis di-escape lewat `escapeFn` yang disuntikkan.
+  function serverLabelHtml(row, escapeFn) {
+    return ' <span class="d-block small text-muted mono">' + escapeFn(serverDisplayName(row)) + '</span>';
+  }
+
+  function normalizeFilterQuery(value) {
+    return String(value === null || value === undefined ? '' : value).trim().toLowerCase();
+  }
+
+  // Filter tampilan tabel volume: cocokkan nama volume dan nama server
+  // (label tampil: nama server / fallback id server / `local`) dengan substring
+  // case-insensitive. Hanya memengaruhi tampilan — data baris untuk aksi tetap utuh.
+  function volumeMatchesFilter(row, volumeQuery, serverQuery) {
+    if (!row || typeof row !== 'object') return false;
+    var vq = normalizeFilterQuery(volumeQuery);
+    if (vq !== '') {
+      var name = String(row.name === null || row.name === undefined ? '' : row.name).toLowerCase();
+      if (name.indexOf(vq) === -1) return false;
+    }
+    var sq = normalizeFilterQuery(serverQuery);
+    if (sq !== '') {
+      var label = serverDisplayName(row).toLowerCase();
+      var serverId = volumeServerId(row).toLowerCase();
+      if (label.indexOf(sq) === -1 && serverId.indexOf(sq) === -1) return false;
+    }
+    return true;
   }
 
   // Item arsip "Unduh SQL" (tab Arsip, admin-only). Volume server **lokal**
@@ -516,10 +546,9 @@
       : '<span class="badge text-bg-secondary" title="' + title + '">Snapshot</span>';
   }
 
-  // Penanda server pada baris volume (multi-server F4): volume server agent
-  // ditandai badge `agent` + id server (payload status hanya memuat `server_id`;
-  // nama server tampil di halaman Servers yang admin-only). Baris volume lokal
-  // dirender persis seperti sebelumnya — lihat `serverBadgeHtml()` di blok murni.
+  // Penanda server pada baris volume (multi-server F4): nama server tampil di
+  // baris baru di bawah nama volume (`server_name` fallback `server_id`; `local`
+  // untuk server lokal) — lihat `serverLabelHtml()` di blok murni.
   function rowHtml(row) {
     var appLabel;
     if (row.app_name) {
@@ -532,7 +561,7 @@
     var appId = row.app_id ? ' <span class="text-muted small mono">' + esc(row.app_id) + '</span>' : '';
 
     return '<tr>' +
-      '<td><span class="mono">' + esc(row.name) + '</span>' + serverBadgeHtml(row, esc) + '</td>' +
+      '<td><span class="mono">' + esc(row.name) + '</span>' + serverLabelHtml(row, esc) + '</td>' +
       '<td><span class="mono small">' + esc(row.project) + '</span></td>' +
       '<td class="small">' + appLabel + appId + '</td>' +
       '<td>' + strategyCell(row) + '</td>' +
@@ -587,7 +616,7 @@
     var appId = row.app_id ? ' <span class="text-muted small mono">' + esc(row.app_id) + '</span>' : '';
 
     return '<tr>' +
-      '<td><span class="mono">' + esc(row.name) + '</span>' + serverBadgeHtml(row, esc) + '</td>' +
+      '<td><span class="mono">' + esc(row.name) + '</span>' + serverLabelHtml(row, esc) + '</td>' +
       '<td><span class="mono small">' + esc(row.project) + '</span></td>' +
       '<td class="small">' + appLabel + appId + '</td>' +
       '<td>' + strategyCell(row) + '</td>' +
@@ -780,13 +809,97 @@
     lastRunEl.classList.add('d-none');
   }
 
+  // Filter aktif dari input DOM (nilai tidak pernah di-reset saat polling).
+  function activeFilters() {
+    return {
+      volume: filterVolumeEl ? filterVolumeEl.value : '',
+      server: filterServerEl ? filterServerEl.value : ''
+    };
+  }
+
+  function filteredVolumes(rows, filters) {
+    var f = filters || activeFilters();
+    return rows.filter(function (r) {
+      return volumeMatchesFilter(r, f.volume, f.server);
+    });
+  }
+
+  // Render isi tabel volume aktif. `force` = render ulang walau dropdown "Aksi"
+  // sedang terbuka (dipakai interaksi filter, bukan polling).
+  function renderTable(force) {
+    if (!rowsEl || !latestData) return;
+    var data = latestData;
+    var rows = Array.isArray(data.volumes) ? data.volumes : [];
+
+    // Jangan render ulang tabel saat ada dropdown "Aksi" terbuka: polling yang
+    // menimpa innerHTML akan menghancurkan menu tepat saat user berinteraksi.
+    // Status/footer tetap diperbarui; tabel menyusul pada poll berikutnya.
+    if (!force && rowsEl.querySelector('.dropdown-menu.show') !== null) return;
+
+    if (!rows.length) {
+      var emptyMsg;
+      if (!data.cached_at) {
+        // Tombol "Segarkan status" admin-only — jangan arahkan non-admin ke tombol tersembunyi.
+        emptyMsg = IS_ADMIN
+          ? 'Belum ada data — klik <strong>Segarkan status</strong>.'
+          : 'Belum ada data — status dimuat otomatis.';
+      } else {
+        emptyMsg = 'Tidak ada volume backup yang bisa Anda lihat.' +
+          (IS_ADMIN ? '' : ' Anda hanya melihat volume app yang boleh Anda akses.');
+      }
+      rowsEl.innerHTML = '<tr><td colspan="10" class="text-muted small">' + emptyMsg + '</td></tr>';
+      return;
+    }
+
+    var shown = filteredVolumes(rows);
+    if (!shown.length) {
+      rowsEl.innerHTML = '<tr><td colspan="10" class="text-muted small">Tidak ada volume yang cocok dengan filter.</td></tr>';
+      return;
+    }
+    rowsEl.innerHTML = shown.map(rowHtml).join('');
+  }
+
+  function updateFooter(data) {
+    if (!footerEl) return;
+    var rows = Array.isArray(data.volumes) ? data.volumes : [];
+    var f = activeFilters();
+    var filterActive = normalizeFilterQuery(f.volume) !== '' || normalizeFilterQuery(f.server) !== '';
+    var shownCount = filteredVolumes(rows, f).length;
+
+    var okCount = 0;
+    var failCount = 0;
+    rows.forEach(function (r) {
+      if (r.last_run_at) { if (r.last_ok) { okCount++; } else { failCount++; } }
+    });
+
+    var note = rows.length + ' volume';
+    if (filterActive) {
+      note += ' · ' + shownCount + ' cocok filter';
+    }
+    if (okCount || failCount) {
+      note += ' · ' + okCount + ' ok' + (failCount ? ', ' + failCount + ' gagal' : '');
+    }
+    // Kolom "Status container" dibaca live tiap polling, sedangkan Snapshot &
+    // Backup terakhir dari cache ringkasan — pisahkan kedua penandanya.
+    note += ' · status container live';
+    if (data.cached_at) {
+      note += ' · cache ringkasan per ' + fmtTime(data.cached_at);
+    } else {
+      note += IS_ADMIN
+        ? ' · Belum ada cache ringkasan — klik "Segarkan status".'
+        : ' · Belum ada cache ringkasan.';
+    }
+    note += ' · otomatis tiap ' + Math.round(INTERVAL / 1000) + ' detik.';
+    footerEl.textContent = note;
+  }
+
   function render(data) {
     if (runningEl) {
       runningEl.classList.toggle('d-none', !data.running);
     }
     renderLastRun(data);
 
-    var rows = data.volumes || [];
+    var rows = Array.isArray(data.volumes) ? data.volumes : [];
 
     // Bangun peta pesan error (hanya baris gagal yang punya pesan) sebelum HTML
     // tabel dibuat, agar tautan "Detail" punya data saat diklik.
@@ -805,53 +918,31 @@
       }
     });
 
-    // Jangan render ulang tabel saat ada dropdown "Aksi" terbuka: polling yang
-    // menimpa innerHTML akan menghancurkan menu tepat saat user berinteraksi.
-    // Status/footer tetap diperbarui; tabel menyusul pada poll berikutnya.
-    var dropdownOpen = rowsEl.querySelector('.dropdown-menu.show') !== null;
-
-    if (!dropdownOpen) {
-      if (!rows.length) {
-        var emptyMsg;
-        if (!data.cached_at) {
-          // Tombol "Segarkan status" admin-only — jangan arahkan non-admin ke tombol tersembunyi.
-          emptyMsg = IS_ADMIN
-            ? 'Belum ada data — klik <strong>Segarkan status</strong>.'
-            : 'Belum ada data — status dimuat otomatis.';
-        } else {
-          emptyMsg = 'Tidak ada volume backup yang bisa Anda lihat.' +
-            (IS_ADMIN ? '' : ' Anda hanya melihat volume app yang boleh Anda akses.');
-        }
-        rowsEl.innerHTML = '<tr><td colspan="10" class="text-muted small">' + emptyMsg + '</td></tr>';
-      } else {
-        rowsEl.innerHTML = rows.map(rowHtml).join('');
-      }
-    }
-
-    var okCount = 0;
-    var failCount = 0;
-    rows.forEach(function (r) {
-      if (r.last_run_at) { if (r.last_ok) { okCount++; } else { failCount++; } }
-    });
-
-    var note = rows.length + ' volume';
-    if (okCount || failCount) {
-      note += ' · ' + okCount + ' ok' + (failCount ? ', ' + failCount + ' gagal' : '');
-    }
-    // Kolom "Status container" dibaca live tiap polling, sedangkan Snapshot &
-    // Backup terakhir dari cache ringkasan — pisahkan kedua penandanya.
-    note += ' · status container live';
-    if (data.cached_at) {
-      note += ' · cache ringkasan per ' + fmtTime(data.cached_at);
-    } else {
-      note += IS_ADMIN
-        ? ' · Belum ada cache ringkasan — klik "Segarkan status".'
-        : ' · Belum ada cache ringkasan.';
-    }
-    note += ' · otomatis tiap ' + Math.round(INTERVAL / 1000) + ' detik.';
-    footerEl.textContent = note;
+    latestData = data;
+    renderTable(false);
+    updateFooter(data);
 
     renderArchive(Array.isArray(data.archived) ? data.archived : []);
+  }
+
+  // Re-render tabel + footer dari data terakhir saat filter diubah user.
+  function rerenderFromFilter() {
+    renderTable(true);
+    if (latestData) updateFooter(latestData);
+  }
+
+  function onFilterInput() {
+    rerenderFromFilter();
+  }
+
+  if (filterVolumeEl) filterVolumeEl.addEventListener('input', onFilterInput);
+  if (filterServerEl) filterServerEl.addEventListener('input', onFilterInput);
+  if (filterClearBtn) {
+    filterClearBtn.addEventListener('click', function () {
+      if (filterVolumeEl) filterVolumeEl.value = '';
+      if (filterServerEl) filterServerEl.value = '';
+      rerenderFromFilter();
+    });
   }
 
   // ---------------------------------------------------------------- status
