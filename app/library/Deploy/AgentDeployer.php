@@ -605,6 +605,11 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         return $this->backup->downloadDump($volume, $logger);
     }
 
+    public function downloadDumpStream(string $volume): array
+    {
+        return $this->backup->downloadDumpStream($volume);
+    }
+
     public function dbDump(array $app, string $volume, ?callable $logger = null): array
     {
         $volume = AgentBackupOps::assertVolumeName($volume);

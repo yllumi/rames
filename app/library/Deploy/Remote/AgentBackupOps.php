@@ -247,6 +247,69 @@ final class AgentBackupOps extends AgentService
     }
 
     /**
+     * Buka aliran unduhan **streaming** berkas `.sql` hasil `db_dump` terakhir
+     * sebuah volume dari server agent (`GET /backups/dump?volume=…&stream=1`) —
+     * byte dialirkan apa adanya tanpa di-buffer di memori worker control plane.
+     *
+     * Agen lama yang belum mengenal `stream=1` akan menjawab dengan potongan
+     * chunk lama (2xx tanpa `X-Rames-Stream: file` dan/atau `X-Rames-Eof: true`);
+     * respons seperti itu **ditolak** (`AgentError::unsupported`) setelah stream
+     * ditutup, supaya data chunk tidak pernah disajikan sebagai berkas utuh yang
+     * terpotong. Galat domain agent (404/409/dll.) dikembalikan di kunci `error`
+     * tanpa mengalirkan byte galat sebagai isi berkas.
+     *
+     * @return array{status:int,name:string,size:int,read:callable():?string,close:callable():void,error:?array<string,mixed>}
+     * @throws AgentError transport/konfigurasi (termasuk agen lama tanpa header streaming)
+     */
+    public function downloadDumpStream(string $volume): array
+    {
+        $volume = self::assertVolumeName($volume);
+
+        $stream = $this->short(
+            'mengunduh hasil dump',
+            fn (): array => $this->ctx->client->openStreamEnvelope('/backups/dump', [
+                'volume' => $volume,
+                'stream' => 1,
+            ])
+        );
+
+        $error = $stream['error'] ?? null;
+        if (is_array($error)) {
+            return [
+                'status' => (int) ($stream['status'] ?? 0),
+                'name' => '',
+                'size' => -1,
+                'read' => $stream['read'],
+                'close' => $stream['close'],
+                'error' => $error,
+            ];
+        }
+
+        $headers = is_array($stream['headers'] ?? null) ? $stream['headers'] : [];
+        $isStream = strtolower(self::headerString($headers, 'X-Rames-Stream')) === 'file';
+        $eof = strtolower(self::headerString($headers, 'X-Rames-Eof')) === 'true';
+        if (!$isStream || !$eof) {
+            ($stream['close'])();
+            throw AgentError::unsupported(
+                $this->label() . ': server agent belum mendukung unduhan dump streaming — '
+                . 'perbarui server agent lalu coba lagi.'
+            );
+        }
+
+        $name = self::headerString($headers, 'X-Rames-File');
+        $size = self::headerInt($headers, 'X-Rames-Size', -1);
+
+        return [
+            'status' => (int) ($stream['status'] ?? 200),
+            'name' => $name,
+            'size' => $size,
+            'read' => $stream['read'],
+            'close' => $stream['close'],
+            'error' => null,
+        ];
+    }
+
+    /**
      * Unduh **seluruh** berkas `.sql` hasil `db_dump` terakhir sebuah volume di
      * server agent — hasil agregasi potongan ({@see self::downloadDumpChunk()}),
      * dibatasi {@see self::MAX_DUMP_BYTES} supaya satu permintaan tidak menahan

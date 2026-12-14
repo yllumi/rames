@@ -419,6 +419,38 @@ class AgentDumpDownloadTest extends TestCase
         $missing = $controller->backupDump($this->request('GET', '/backups/dump?volume=demo_data'));
         $this->assertSame(404, $missing->getStatusCode(), 'belum ada dump ⇒ 404 (bukan 500/sukses palsu)');
         $this->assertSame('backup_dump_failed', json_decode($missing->rawBody(), true)['reason']);
+
+        $missingStream = $controller->backupDump($this->request('GET', '/backups/dump?volume=demo_data&stream=1'));
+        $this->assertSame(404, $missingStream->getStatusCode());
+        $this->assertSame('backup_dump_failed', json_decode($missingStream->rawBody(), true)['reason']);
+    }
+
+    public function testAgentDumpStreamEndpointReturnsFileResponseWithStreamHeaders(): void
+    {
+        $dir = $this->tmp . '/staging/demo/20260101-000000';
+        mkdir($dir, 0777, true);
+        $path = $dir . '/demo.sql';
+        file_put_contents($path, 'ABCDEFGHIJ');
+
+        $controller = $this->controller();
+
+        foreach (['1', 'true'] as $flag) {
+            $response = $controller->backupDump(
+                $this->request('GET', '/backups/dump?volume=demo_data&stream=' . $flag)
+            );
+
+            $this->assertSame(200, $response->getStatusCode());
+            $this->assertNotNull($response->file, 'mode stream=1 wajib memakai Response::withFile() (streaming disk)');
+            $this->assertSame(realpath($path), $response->file['file']);
+            $this->assertSame('', $response->rawBody(), 'isi dump tidak boleh diagregasi ke body string');
+            $this->assertSame('demo.sql', $response->getHeader('X-Rames-File'));
+            $this->assertSame('10', $response->getHeader('X-Rames-Size'));
+            $this->assertSame('file', $response->getHeader('X-Rames-Stream'));
+            $this->assertSame('true', $response->getHeader('X-Rames-Eof'));
+            $this->assertSame('application/sql; charset=utf-8', $response->getHeader('Content-Type'));
+            $this->assertSame('nosniff', $response->getHeader('X-Content-Type-Options'));
+            $this->assertStringContainsString('attachment', (string) $response->getHeader('Content-Disposition'));
+        }
     }
 
     // ==================================================================
@@ -479,6 +511,79 @@ class AgentDumpDownloadTest extends TestCase
         } catch (AgentError $e) {
             $this->assertSame(AgentError::NOT_FOUND, $e->reason);
         }
+    }
+
+    public function testDeployerStreamsDumpFromAgentAndReadsMetadataHeaders(): void
+    {
+        $handler = new AgentDumpDownloadFakeHandler();
+        $handler->reply(200, 'ABCD', [
+            'X-Rames-File' => 'demo.sql',
+            'X-Rames-Size' => '4',
+            'X-Rames-Stream' => 'file',
+            'X-Rames-Eof' => 'true',
+        ]);
+
+        $stream = $this->deployer($handler)->downloadDumpStream('demo_data');
+
+        $this->assertNull($stream['error']);
+        $this->assertSame('demo.sql', $stream['name']);
+        $this->assertSame(4, $stream['size']);
+        $this->assertSame(['GET'], array_map(
+            static fn (array $c): string => $c['method'],
+            $handler->calls
+        ));
+        $this->assertStringContainsString('volume=demo_data', $handler->calls[0]['query']);
+        $this->assertStringContainsString('stream=1', $handler->calls[0]['query']);
+
+        $out = '';
+        for ($i = 0; $i < 10; $i++) {
+            $chunk = ($stream['read'])();
+            if ($chunk === null) {
+                break;
+            }
+            $out .= $chunk;
+        }
+        ($stream['close'])();
+        $this->assertSame('ABCD', $out);
+    }
+
+    public function testDeployerStreamRejectsLegacyAgentResponsesWithoutStreamHeaders(): void
+    {
+        $cases = [
+            ['X-Rames-File' => 'demo.sql', 'X-Rames-Size' => '4', 'X-Rames-Eof' => 'true'],
+            ['X-Rames-File' => 'demo.sql', 'X-Rames-Size' => '4', 'X-Rames-Stream' => 'file'],
+        ];
+
+        foreach ($cases as $headers) {
+            $handler = new AgentDumpDownloadFakeHandler();
+            $handler->reply(200, 'ABCD', $headers);
+
+            try {
+                $this->deployer($handler)->downloadDumpStream('demo_data');
+                $this->fail('agen lama tanpa header stream wajib ditolak (bukan berkas terpotong)');
+            } catch (AgentError $e) {
+                $this->assertSame(AgentError::UNSUPPORTED, $e->reason);
+                $this->assertStringContainsString('perbarui', $e->getMessage());
+            }
+        }
+    }
+
+    public function testDeployerStreamReturnsDomainErrorEnvelopeWithoutThrowing(): void
+    {
+        $handler = new AgentDumpDownloadFakeHandler();
+        $handler->reply(404, (string) json_encode([
+            'code' => 1,
+            'error' => 'Belum ada berkas dump.',
+            'reason' => 'backup_dump_failed',
+        ]));
+
+        $stream = $this->deployer($handler)->downloadDumpStream('demo_data');
+
+        $this->assertSame(404, $stream['status']);
+        $this->assertSame('', $stream['name']);
+        $this->assertSame(-1, $stream['size']);
+        $this->assertIsArray($stream['error']);
+        $this->assertStringContainsString('Belum ada berkas dump.', (string) ($stream['error']['msg'] ?? ''));
     }
 
     // ==================================================================

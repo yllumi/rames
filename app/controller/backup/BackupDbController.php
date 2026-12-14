@@ -7,12 +7,14 @@ use app\library\Agent\AgentError;
 use app\library\Backup\BackupAccess;
 use app\library\Backup\BackupDispatcher;
 use app\library\Backup\BackupJobRunner;
-use app\library\Backup\DumpStaging;
 use app\library\Deploy\AgentDeployer;
 use app\library\Storage\AppStore;
 use app\library\Storage\DbBackup;
 use support\Request;
 use Webman\Http\Response;
+use Workerman\Connection\TcpConnection;
+use Workerman\Protocols\Http\Chunk;
+use Workerman\Timer;
 
 /**
  * Aksi database dashboard (SQLite) & dump `.sql` per volume:
@@ -26,6 +28,9 @@ class BackupDbController extends BackupControllerBase
 {
     /** Teks konfirmasi restore DB SQLite (kartu "Database dashboard"). */
     private const DB_RESTORE_CONFIRM = 'RESTORE';
+
+    /** Interval tick pemompa aliran dump agent → browser (detik). */
+    private const STREAM_TICK = 0.05;
 
     /**
      * Dump logis DB satu volume (worker detached, ability `backup`).
@@ -83,11 +88,12 @@ class BackupDbController extends BackupControllerBase
      * Unduh berkas `.sql` hasil `db_dump` (staging) sebuah volume — ability
      * `backup` (operator+).
      *
-     * Multi-server F4 lanjutan: volume server **agent** diunduh **dari server
-     * itu** lewat `AgentDeployer::downloadDump()` (potongan bertahap, setiap
-     * panggilan HTTP ≤30 s, total dibatasi plafon); volume lokal dibaca dari
-     * staging host ini lewat `BackupJobRunner::dumpChunk()` — kontrol plane tidak
-     * pernah membaca staging server agent secara langsung.
+     * Multi-server F4 lanjutan: volume server **agent** dialirkan **streaming**
+     * dari server itu lewat `AgentDeployer::downloadDumpStream()` (byte diteruskan
+     * ke browser bertahap lewat `Timer` + `Chunk`, tanpa menahan dump di memori
+     * worker); volume lokal memakai `response()->download()` dari staging host
+     * ini (`BackupJobRunner::dumpFile()`) — kontrol plane tidak pernah membaca
+     * staging server agent secara langsung.
      *
      * Respons = `Webman\Http\Response` (unduhan), bukan helper `json()`.
      */
@@ -126,7 +132,7 @@ class BackupDbController extends BackupControllerBase
         if (!BackupDispatcher::isLocalServer($serverId)) {
             try {
                 $this->assertAgentSupports($serverId, 'db_dump');
-                $dump = $this->agentDeployerForTarget($target)->downloadDump($volume);
+                $stream = $this->agentDeployerForTarget($target)->downloadDumpStream($volume);
             } catch (AgentError $e) {
                 // `AgentError` juga `RuntimeException`, jadi ia wajib ditangkap
                 // **lebih dulu**: pesannya memuat `base_url`/host agent pada galat
@@ -148,73 +154,164 @@ class BackupDbController extends BackupControllerBase
                     'msg' => AgentError::sanitizeForServer($e->getMessage(), $this->agentServerOf($target)),
                 ])->withStatus($code);
             }
-        } else {
-            try {
-                $dump = $this->readLocalDump($volume, $maxBytes);
-            } catch (\RuntimeException $e) {
-                return json(['code' => 422, 'msg' => $e->getMessage()])->withStatus(422);
-            } catch (\Throwable $e) {
-                return json(['code' => 500, 'msg' => 'Gagal menyiapkan dump: ' . $e->getMessage()])->withStatus(500);
+
+            $error = $stream['error'] ?? null;
+            if (is_array($error)) {
+                $code = (int) ($error['code'] ?? 0);
+                $httpStatus = (int) ($stream['status'] ?? 0);
+                if ($code < 400 || $code > 599) {
+                    $code = ($httpStatus >= 400 && $httpStatus <= 599) ? $httpStatus : 502;
+                }
+                $msg = trim((string) ($error['msg'] ?? $error['error'] ?? ''));
+                if ($msg === '') {
+                    $msg = 'Gagal mengunduh berkas dump dari server agent.';
+                }
+
+                return json([
+                    'code' => $code,
+                    'msg' => AgentError::sanitizeForServer($msg, $this->agentServerOf($target)),
+                ])->withStatus($code);
             }
+
+            $size = (int) ($stream['size'] ?? -1);
+            if ($size > $maxBytes) {
+                ($stream['close'])();
+
+                return json(['code' => 422, 'msg' => 'Berkas dump melebihi batas unduh.'])->withStatus(422);
+            }
+
+            return $this->streamAgentDump(
+                $request,
+                $stream,
+                $volume,
+                (string) ($stream['name'] ?? ''),
+                $maxBytes
+            );
         }
 
-        $content = (string) ($dump['content'] ?? '');
-        $name = (string) ($dump['name'] ?? '');
-        if (strlen($content) > $maxBytes) {
+        try {
+            $file = $this->localDumpFile($volume);
+        } catch (\RuntimeException $e) {
+            return json(['code' => 422, 'msg' => $e->getMessage()])->withStatus(422);
+        } catch (\Throwable $e) {
+            return json(['code' => 500, 'msg' => 'Gagal menyiapkan dump: ' . $e->getMessage()])->withStatus(500);
+        }
+
+        $path = (string) ($file['path'] ?? '');
+        $name = (string) ($file['name'] ?? '');
+        $bytes = (int) ($file['bytes'] ?? 0);
+        if ($bytes > $maxBytes) {
             return json(['code' => 422, 'msg' => 'Berkas dump melebihi batas unduh.'])->withStatus(422);
         }
+        if ($path === '' || !is_file($path)) {
+            return json(['code' => 500, 'msg' => 'Gagal menyiapkan dump: berkas dump tidak ditemukan.'])->withStatus(500);
+        }
 
-        return new Response(200, [
-            'Content-Type' => 'application/sql; charset=utf-8',
-            'Content-Disposition' => 'attachment; filename="' . self::safeDownloadName($volume, $name !== '' ? $name : 'dump') . '"',
-            'Content-Length' => (string) strlen($content),
-            'X-Content-Type-Options' => 'nosniff',
-        ], $content);
+        $downloadName = self::safeDownloadName($volume, $name !== '' ? $name : 'dump');
+        $response = response()->download($path, $downloadName);
+        $response->header('Content-Type', 'application/sql; charset=utf-8');
+        $response->header('Cache-Control', 'no-store');
+        $response->header('X-Content-Type-Options', 'nosniff');
+        $response->header('X-Accel-Buffering', 'no');
+
+        return $response;
     }
 
     /**
-     * Baca berkas dump staging **host ini** (jalur lokal) secara bertahap —
-     * memakai `BackupJobRunner::dumpChunk()` (satu sumber dengan endpoint agent),
-     * dibatasi `$maxBytes` supaya satu permintaan tidak menahan data tanpa batas.
+     * Lokasi berkas dump staging **host ini** (jalur lokal) — `path`/`name`/
+     * `bytes`, **bukan** isi berkas: unduhan dialirkan `response()->download()`
+     * dari disk sehingga dump besar tidak pernah diagregasi ke string PHP.
      *
-     * `protected` (bukan `private`) semata agar unit test dapat menyuntikkan isi
+     * `protected` (bukan `private`) semata agar unit test dapat menyuntikkan path
      * dump tanpa menyentuh staging `runtime/` nyata — perilaku produksi tidak
      * berubah (pola yang sama dengan `BackupControllerBase::volumeTargets()`).
      *
-     * @return array{name:string,bytes:int,content:string}
-     * @throws \RuntimeException belum ada dump / melebihi batas / berkas tak terbaca
+     * @return array{path:string,name:string,bytes:int}
+     * @throws \RuntimeException belum ada dump / berkas tidak sah
      */
-    protected function readLocalDump(string $volume, int $maxBytes): array
+    protected function localDumpFile(string $volume): array
     {
-        $runner = new BackupJobRunner();
-        $content = '';
-        $name = '';
-        $offset = 0;
+        return (new BackupJobRunner())->dumpFile($volume);
+    }
 
-        while (true) {
-            $chunk = $runner->dumpChunk($volume, $offset, DumpStaging::MAX_READ_BYTES);
-            if ($name === '') {
-                $name = (string) $chunk['name'];
-            }
-            $content .= (string) $chunk['data'];
-            $offset += strlen((string) $chunk['data']);
+    /**
+     * Alirkan dump dari agent ke browser sebagai chunked tanpa menahan isi di
+     * memori worker (pola yang sama dengan `FileController::streamDownload()`).
+     *
+     * @param array{read:callable():?string,close:callable():void} $stream
+     */
+    private function streamAgentDump(Request $request, array $stream, string $volume, string $name, int $maxBytes)
+    {
+        $connection = $request->connection;
+        if (!$connection instanceof TcpConnection) {
+            ($stream['close'])();
 
-            if (strlen($content) > $maxBytes) {
-                throw new \RuntimeException('Berkas dump melebihi batas unduh — unduh langsung di server tersebut.');
-            }
-            if ($chunk['eof'] === true) {
-                break;
-            }
-            if ((string) $chunk['data'] === '') {
-                throw new \RuntimeException('Berkas dump tidak dapat dibaca sepenuhnya.');
-            }
+            return json(['code' => 500, 'msg' => 'Koneksi streaming tidak tersedia.']);
         }
 
-        if ($content === '') {
-            throw new \RuntimeException('Berkas dump kosong — tidak ada yang bisa diunduh.');
-        }
+        $response = new Response(200, [
+            'Content-Type' => 'application/sql; charset=utf-8',
+            'Content-Disposition' => 'attachment; filename="' . self::safeDownloadName($volume, $name !== '' ? $name : 'dump') . '"',
+            'Cache-Control' => 'no-store',
+            'Transfer-Encoding' => 'chunked',
+            'X-Accel-Buffering' => 'no',
+            'X-Content-Type-Options' => 'nosniff',
+        ], '');
 
-        return ['name' => $name, 'bytes' => strlen($content), 'content' => $content];
+        $timerId = null;
+        $read = $stream['read'];
+        $closeUpstream = $stream['close'];
+        $sent = 0;
+        $cleanup = function () use (&$timerId, $closeUpstream): void {
+            if ($timerId !== null) {
+                Timer::del($timerId);
+                $timerId = null;
+            }
+            // Idempoten: boleh dipanggil dari EOF, drop klien, atau galat.
+            $closeUpstream();
+        };
+
+        $timerId = Timer::add(self::STREAM_TICK, function () use ($connection, $read, $cleanup, $maxBytes, &$sent): void {
+            if ($connection->getStatus() !== TcpConnection::STATUS_ESTABLISHED) {
+                $cleanup();
+
+                return;
+            }
+            try {
+                $chunk = $read();
+            } catch (\Throwable) {
+                $cleanup();
+                $connection->close();
+
+                return;
+            }
+            if ($chunk === null) {
+                $connection->send(new Chunk(''));
+                $cleanup();
+                $connection->close();
+
+                return;
+            }
+            if ($chunk === '') {
+                return;
+            }
+            $sent += strlen($chunk);
+            if ($sent > $maxBytes) {
+                // Jaring pengaman kedua (agent sudah menolak lewat X-Rames-Size):
+                // potong agar satu respons tidak mengalirkan data tanpa batas.
+                $connection->send(new Chunk(''));
+                $cleanup();
+                $connection->close();
+
+                return;
+            }
+
+            $connection->send(new Chunk($chunk));
+        });
+
+        $connection->onClose = $cleanup;
+
+        return $response;
     }
 
     /**

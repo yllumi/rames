@@ -264,6 +264,57 @@ final class BackupJobRunner
      */
     public function dumpChunk(string $volume, int $offset, int $limit): array
     {
+        $file = $this->resolveDumpFile($volume);
+        $staging = new DumpStaging($this->dumper->stagingRoot());
+
+        $offset = max(0, $offset);
+        $limit = max(1, min($limit, DumpStaging::MAX_READ_BYTES));
+
+        $data = $staging->read($file['path'], $offset, $limit);
+        $size = $file['bytes'];
+        $next = $offset + strlen($data);
+
+        return [
+            'project' => $file['project'],
+            'name' => $file['name'],
+            'offset' => $offset,
+            'size' => $size,
+            'eof' => $next >= $size,
+            'data' => $data,
+        ];
+    }
+
+    /**
+     * Berkas `.sql` hasil dump **terakhir** sebuah volume di server ini — path
+     * nyata (sudah tervalidasi berada di dalam root staging & berekstensi
+     * `.sql`), nama berkas, dan ukurannya.
+     *
+     * Dipakai unduhan **streaming** (`AgentJobOpsService::backupDump()` mode
+     * `stream=1`, `BackupDbController` jalur lokal) supaya isi dump tidak pernah
+     * diagregasi ke string PHP di memori worker.
+     *
+     * @return array{path:string,name:string,bytes:int}
+     * @throws RuntimeException volume tak dikenal / belum ada dump / path tidak sah
+     */
+    public function dumpFile(string $volume): array
+    {
+        $file = $this->resolveDumpFile($volume);
+
+        return [
+            'path' => $file['path'],
+            'name' => $file['name'],
+            'bytes' => $file['bytes'],
+        ];
+    }
+
+    /**
+     * Resolusi internal berkas dump terbaru (termasuk nama project).
+     *
+     * @return array{project:string,path:string,name:string,bytes:int}
+     * @throws RuntimeException volume tak dikenal / belum ada dump / path tidak sah
+     */
+    private function resolveDumpFile(string $volume): array
+    {
         VolumeStateGuard::assertVolumeName($volume);
 
         $target = $this->targetFor($volume);
@@ -278,20 +329,13 @@ final class BackupJobRunner
             );
         }
 
-        $offset = max(0, $offset);
-        $limit = max(1, min($limit, DumpStaging::MAX_READ_BYTES));
-
-        $data = $staging->read($latest['file'], $offset, $limit);
-        $size = $latest['bytes'];
-        $next = $offset + strlen($data);
+        $path = $staging->resolve((string) ($latest['file'] ?? ''));
 
         return [
             'project' => $project,
-            'name' => $latest['name'],
-            'offset' => $offset,
-            'size' => $size,
-            'eof' => $next >= $size,
-            'data' => $data,
+            'path' => $path,
+            'name' => (string) ($latest['name'] ?? basename($path)),
+            'bytes' => (int) ($latest['bytes'] ?? 0),
         ];
     }
 

@@ -116,6 +116,19 @@ final class DumpStaging
     }
 
     /**
+     * Path nyata berkas dump yang **sah** — wajib di dalam root staging dan
+     * berekstensi `.sql`. Dipakai pemanggil yang hanya butuh path berkas
+     * (mis. streaming unduhan) tanpa membaca isinya ke memori.
+     *
+     * @param string $file path berkas dari `latest()`
+     * @throws RuntimeException berkas di luar root staging / bukan `.sql`
+     */
+    public function resolve(string $file): string
+    {
+        return $this->assertInside($file);
+    }
+
+    /**
      * Baca potongan berkas `.sql` (offset + batas) — dipotong diam-diam di akhir
      * berkas. Offset di luar berkas ⇒ string kosong (bukan galat): pemanggil
      * (control plane) memakai `X-Rames-Offset`/`eof` untuk berhenti.

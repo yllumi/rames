@@ -366,6 +366,50 @@ final class AgentJobOpsService
             return $this->presenter->error('Nama volume tidak valid.', 'invalid_request', 400);
         }
 
+        if (self::queryTruthy($request, 'stream')) {
+            try {
+                $file = $this->backupRunner()->dumpFile($volume);
+            } catch (\Throwable $e) {
+                // Belum ada dump/berkas tidak sah ⇒ 404 (bukan 500): control
+                // plane membedakan "belum pernah dump" dari "dump gagal dibaca".
+                return $this->presenter->error(
+                    $this->presenter->sanitizeMessage($e->getMessage()),
+                    'backup_dump_failed',
+                    404
+                );
+            }
+
+            $path = (string) ($file['path'] ?? '');
+            if ($path === '' || !is_file($path)) {
+                return $this->presenter->error(
+                    'Berkas dump tidak ditemukan di server ini.',
+                    'backup_dump_failed',
+                    404
+                );
+            }
+
+            $name = (string) ($file['name'] ?? '');
+            if ($name === '') {
+                $name = basename($path);
+            }
+            $size = (int) (@filesize($path) ?: (int) ($file['bytes'] ?? 0));
+
+            // `response()->download()` → `Response::withFile()`: Workerman
+            // mengalirkan berkas dari disk (sendfile/chunked), bukan dibaca ke
+            // string PHP. Header X-Rames-* menandai ini respons file utuh agar
+            // control plane lama tidak menyervernya sebagai potongan chunk.
+            $response = response()->download($path, $name);
+            $response->header('Content-Type', 'application/sql; charset=utf-8');
+            $response->header('Cache-Control', 'no-store');
+            $response->header('X-Rames-File', $name);
+            $response->header('X-Rames-Size', (string) $size);
+            $response->header('X-Rames-Stream', 'file');
+            $response->header('X-Rames-Eof', 'true');
+            $response->header('X-Content-Type-Options', 'nosniff');
+
+            return $response;
+        }
+
         $offset = max(0, $this->presenter->intQuery($request, 'offset'));
         $limit = $this->presenter->intQuery($request, 'limit', DumpStaging::MAX_READ_BYTES);
         $limit = max(1, min($limit, DumpStaging::MAX_READ_BYTES));
@@ -433,5 +477,19 @@ final class AgentJobOpsService
     private function projection(): AgentAppProjection
     {
         return $this->projection ?? new AgentAppProjection();
+    }
+
+    /** Query boolean longgar untuk mode streaming (`1`/`true`/`yes`/`on`). */
+    private static function queryTruthy(Request $request, string $key): bool
+    {
+        $raw = $request->get($key);
+        if (is_bool($raw)) {
+            return $raw;
+        }
+        if (!is_scalar($raw)) {
+            return false;
+        }
+
+        return in_array(strtolower(trim((string) $raw)), ['1', 'true', 'yes', 'on'], true);
     }
 }

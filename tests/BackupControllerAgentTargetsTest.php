@@ -19,6 +19,10 @@ use RuntimeException;
 use support\Request;
 use Tests\Support\SqliteFixture;
 use Webman\Config;
+use Workerman\Connection\TcpConnection;
+use Workerman\Events\Select;
+use Workerman\Protocols\Http\Chunk;
+use Workerman\Timer;
 
 if (!defined('BASE_PATH')) {
     define('BASE_PATH', dirname(__DIR__));
@@ -50,10 +54,19 @@ class BackupControllerAgentTargetsTest extends TestCase
     /** @var array<string,mixed> */
     private array $configState = [];
 
+    /** Loop event workerman untuk uji unduhan streaming. */
+    private Select $loop;
+
+    /** @var list<BackupControllerDumpFakeConnection> */
+    private array $connections = [];
+
     protected function setUp(): void
     {
         $this->tmp = sys_get_temp_dir() . '/rames_backupagent_' . bin2hex(random_bytes(4));
         mkdir($this->tmp . '/config', 0777, true);
+
+        $this->loop = new Select();
+        Timer::init($this->loop);
 
         $this->configState = $this->snapshotConfigState();
         Config::clear();
@@ -76,6 +89,10 @@ class BackupControllerAgentTargetsTest extends TestCase
 
     protected function tearDown(): void
     {
+        foreach ($this->connections as $connection) {
+            $connection->dropClient();
+        }
+        $this->connections = [];
         $this->restoreConfigState($this->configState);
         self::removeTree($this->tmp);
     }
@@ -238,24 +255,107 @@ class BackupControllerAgentTargetsTest extends TestCase
         $handler = new BackupControllerDumpHandler();
         $handler->reply(200, 'ABCD', [
             'X-Rames-File' => 'demo.sql',
+            'X-Rames-Size' => '4',
+            'X-Rames-Stream' => 'file',
+            'X-Rames-Eof' => 'true',
+        ]);
+
+        $controller = $this->dumpController('srv-a', $this->agentWithHandler($handler));
+
+        $request = $this->get(['volume' => 'demo_data', 'server_id' => 'srv-a']);
+        $connection = $this->connection($request);
+        $response = $controller->downloadDumpSql($request);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame('chunked', $response->getHeader('Transfer-Encoding'));
+        $this->assertStringContainsString('attachment', (string) ($response->getHeader('Content-Disposition') ?? ''));
+        $this->assertSame([], $connection->sent, 'byte tidak dikirim sebelum respons kembali');
+        $this->assertSame(['GET /backups/dump'], array_map(
+            static fn (array $c): string => $c['method'] . ' ' . $c['path'],
+            $handler->calls
+        ));
+        $this->assertStringContainsString('volume=demo_data', $handler->calls[0]['query']);
+        $this->assertStringContainsString('stream=1', $handler->calls[0]['query']);
+        $this->assertFalse($controller->localReadUsed, 'staging server agent tidak boleh dibaca langsung dari control plane');
+
+        $this->pumpLoop();
+        $this->assertSame('ABCD', $connection->payload());
+        $this->assertSame(1, $connection->closeCalls, 'aliran chunked ditutup di EOF');
+    }
+
+    public function testDumpDownloadAgentDomainErrorReturnsJsonWithoutStreamingBytes(): void
+    {
+        foreach ([404, 409] as $status) {
+            $handler = new BackupControllerDumpHandler();
+            $handler->reply($status, (string) json_encode([
+                'code' => 1,
+                'error' => 'Gagal dump domain agent.',
+                'reason' => 'backup_dump_failed',
+            ]));
+
+            $controller = $this->dumpController('srv-a', $this->agentWithHandler($handler));
+            $request = $this->get(['volume' => 'demo_data', 'server_id' => 'srv-a']);
+            $connection = $this->connection($request);
+
+            $response = $controller->downloadDumpSql($request);
+
+            $this->assertSame($status, $response->getStatusCode());
+            $body = json_decode($response->rawBody(), true);
+            $this->assertSame($status, $body['code']);
+            $this->assertStringContainsString('Gagal dump domain agent.', $body['msg']);
+            $this->assertSame([], $connection->sent, 'tidak ada byte stream saat galat domain');
+            $this->assertSame(0, $connection->closeCalls);
+        }
+    }
+
+    public function testDumpDownloadRejectsAgentDumpOverLimitBeforeStreaming(): void
+    {
+        $this->withDumpDownloadLimit(3);
+
+        $handler = new BackupControllerDumpHandler();
+        $handler->reply(200, 'ABCDEF', [
+            'X-Rames-File' => 'demo.sql',
+            'X-Rames-Size' => '99',
+            'X-Rames-Stream' => 'file',
+            'X-Rames-Eof' => 'true',
+        ]);
+
+        $controller = $this->dumpController('srv-a', $this->agentWithHandler($handler));
+        $request = $this->get(['volume' => 'demo_data', 'server_id' => 'srv-a']);
+        $connection = $this->connection($request);
+
+        $response = $controller->downloadDumpSql($request);
+
+        $this->assertSame(422, $response->getStatusCode());
+        $this->assertStringContainsString('melebihi batas unduh', $response->rawBody());
+        $this->assertNotSame('chunked', $response->getHeader('Transfer-Encoding'));
+        $this->assertSame([], $connection->sent);
+        $this->pumpLoop();
+        $this->assertSame([], $connection->sent, 'tidak ada byte yang mengalir setelah penolakan 422');
+    }
+
+    public function testDumpDownloadFromLegacyAgentWithoutStreamHeaderIsRejected(): void
+    {
+        $handler = new BackupControllerDumpHandler();
+        $handler->reply(200, 'ABCD', [
+            'X-Rames-File' => 'demo.sql',
             'X-Rames-Offset' => '4',
             'X-Rames-Size' => '4',
             'X-Rames-Eof' => 'true',
         ]);
 
         $controller = $this->dumpController('srv-a', $this->agentWithHandler($handler));
+        $request = $this->get(['volume' => 'demo_data', 'server_id' => 'srv-a']);
+        $connection = $this->connection($request);
 
-        $response = $controller->downloadDumpSql($this->get(['volume' => 'demo_data', 'server_id' => 'srv-a']));
+        $response = $controller->downloadDumpSql($request);
 
-        $this->assertSame(200, $response->getStatusCode());
-        $this->assertSame('ABCD', $response->rawBody());
-        $this->assertStringContainsString('attachment', (string) ($response->getHeaders()['Content-Disposition'] ?? ''));
-        $this->assertSame(['GET /backups/dump'], array_map(
-            static fn (array $c): string => $c['method'] . ' ' . $c['path'],
-            $handler->calls
-        ));
-        $this->assertStringContainsString('volume=demo_data', $handler->calls[0]['query']);
-        $this->assertFalse($controller->localReadUsed, 'staging server agent tidak boleh dibaca langsung dari control plane');
+        $this->assertSame(502, $response->getStatusCode());
+        $body = json_decode($response->rawBody(), true);
+        $this->assertStringContainsString('perbarui', (string) ($body['msg'] ?? ''));
+        $this->assertSame([], $connection->sent, 'agen lama tidak boleh dialirkan sebagai berkas terpotong');
+        $this->pumpLoop();
+        $this->assertSame([], $connection->sent);
     }
 
     public function testDumpDownloadForLocalVolumeNeverTouchesAnyAgent(): void
@@ -265,14 +365,17 @@ class BackupControllerAgentTargetsTest extends TestCase
         $response = $controller->downloadDumpSql($this->get(['volume' => 'demo_data']));
 
         $this->assertSame(200, $response->getStatusCode(), $response->rawBody());
-        $this->assertSame('DUMP-LOKAL', $response->rawBody());
+        $this->assertNotNull($response->file, 'jalur lokal wajib memakai response()->download() (streaming file)');
+        $this->assertSame('DUMP-LOKAL', (string) @file_get_contents((string) ($response->file['file'] ?? '')));
+        $this->assertSame('application/sql; charset=utf-8', $response->getHeader('Content-Type'));
+        $this->assertStringContainsString('attachment', (string) $response->getHeader('Content-Disposition'));
         $this->assertTrue($controller->localReadUsed, 'volume lokal dibaca dari staging host ini (regresi)');
     }
 
     public function testDumpDownloadRejectsOversizedLocalDump(): void
     {
         $this->withDumpDownloadLimit(16);
-        $controller = $this->dumpController(ServerStore::LOCAL_ID, null, str_repeat('x', 64), 16);
+        $controller = $this->dumpController(ServerStore::LOCAL_ID, null, str_repeat('x', 64));
 
         $response = $controller->downloadDumpSql($this->get(['volume' => 'demo_data']));
 
@@ -398,7 +501,6 @@ class BackupControllerAgentTargetsTest extends TestCase
         string $serverId,
         ?AgentDeployer $agent,
         string $localContent = '',
-        int $maxBytes = 134217728,
     ): BackupControllerDumpDownloadFake {
         return new BackupControllerDumpDownloadFake(
             $this->owner(),
@@ -413,9 +515,28 @@ class BackupControllerAgentTargetsTest extends TestCase
             $agent,
             ['deploy', 'backup_run', 'db_dump'],
             $localContent,
-            $maxBytes,
             $this->tmp
         );
+    }
+
+    /** Pasang koneksi TCP tiruan ke request (pola `FileMonitorServerProxyTest`). */
+    private function connection(Request $request): BackupControllerDumpFakeConnection
+    {
+        $connection = new BackupControllerDumpFakeConnection();
+        $request->connection = $connection;
+        $this->connections[] = $connection;
+
+        return $connection;
+    }
+
+    /** Jalankan event loop sebentar supaya tick `Timer` (pemompa aliran) jalan. */
+    private function pumpLoop(float $seconds = 0.4): void
+    {
+        $stop = Timer::add($seconds, function (): void {
+            $this->loop->stop();
+        }, [], false);
+        $this->loop->run();
+        Timer::del($stop);
     }
 
     /** AgentDeployer nyata dengan handler Guzzle tiruan (tanpa jaringan). */
@@ -799,7 +920,6 @@ final class BackupControllerDumpDownloadFake extends BackupDbController
         private ?AgentDeployer $agent,
         private array $capabilities,
         private string $localContent,
-        private int $maxBytes,
         private string $tmp,
     ) {
     }
@@ -819,14 +939,17 @@ final class BackupControllerDumpDownloadFake extends BackupDbController
         return $this->agent;
     }
 
-    protected function readLocalDump(string $volume, int $maxBytes): array
+    protected function localDumpFile(string $volume): array
     {
         $this->localReadUsed = true;
-        if ($maxBytes !== $this->maxBytes) {
-            throw new RuntimeException('plafon unduh dari config tidak diteruskan: ' . $maxBytes);
-        }
+        $path = $this->tmp . '/local-dump.sql';
+        file_put_contents($path, $this->localContent);
 
-        return ['name' => 'demo.sql', 'bytes' => strlen($this->localContent), 'content' => $this->localContent];
+        return [
+            'path' => $path,
+            'name' => 'demo.sql',
+            'bytes' => strlen($this->localContent),
+        ];
     }
 
     protected function serverResolver(): ServerResolver
@@ -856,6 +979,69 @@ final class BackupControllerDumpDownloadFake extends BackupDbController
         }
 
         return $this->resolver;
+    }
+}
+
+/**
+ * Koneksi TCP tiruan (tanpa socket/event loop): merekam potongan `Chunk` yang
+ * dikirim controller sehingga jalur streaming unduhan dump dapat diuji.
+ */
+final class BackupControllerDumpFakeConnection extends TcpConnection
+{
+    /** @var list<mixed> */
+    public array $sent = [];
+
+    public int $closeCalls = 0;
+
+    private bool $established = true;
+
+    /** Sengaja tidak memanggil konstruktor induk: tidak ada socket nyata. */
+    public function __construct()
+    {
+    }
+
+    public function getStatus(bool $rawOutput = true): int|string
+    {
+        return $this->established ? self::STATUS_ESTABLISHED : 4;
+    }
+
+    public function send(mixed $sendBuffer, bool $raw = false): bool|null
+    {
+        $this->sent[] = $sendBuffer;
+
+        return true;
+    }
+
+    public function close(mixed $data = null, bool $raw = false): void
+    {
+        $this->closeCalls++;
+        $this->established = false;
+    }
+
+    /** Tirukan klien yang memutus koneksi (onClose dipanggil Workerman). */
+    public function dropClient(): void
+    {
+        $this->established = false;
+        $callback = $this->onClose;
+        if ($callback !== null) {
+            $callback($this);
+        }
+    }
+
+    /** Byte yang diterima klien (framing chunked dibuang). */
+    public function payload(): string
+    {
+        $out = '';
+        foreach ($this->sent as $item) {
+            $raw = (string) $item;
+            $pos = strpos($raw, "\r\n");
+            if ($pos === false) {
+                continue;
+            }
+            $out .= substr($raw, $pos + 2, -2);
+        }
+
+        return $out;
     }
 }
 
