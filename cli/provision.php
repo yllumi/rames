@@ -36,6 +36,7 @@ use app\library\Provision\ProvisionOnboarding;
 use app\library\Agent\AgentSettingsConfig;
 use app\library\Provision\ServerSshKeyStore;
 use app\library\Relocate\ServerResticConfig;
+use app\library\Storage\MigrationResticStore;
 use app\library\Storage\ServerStore;
 use Symfony\Component\Yaml\Yaml;
 
@@ -294,9 +295,8 @@ try {
                     provisionPushUpdateAllowRoot($stage, $log, $jobId, $registeredId);
                 }
 
-                // Konfigurasi restic/S3 yang diisi di form provisioning:
-                // didorong ke agent yang baru terdaftar (tanpa menyimpannya di
-                // rekaman job atau inventaris Ansible).
+                // Konfigurasi repo restic migrasi global (control plane):
+                // didorong ke agent yang baru terdaftar bila sudah dikonfigurasi.
                 $resticWarning = provisionPushRestic($stage, $log, $jobId, $registeredId);
                 if ($resticWarning !== '') {
                     $doneMessage = 'Provisioning selesai; konfigurasi restic belum diterapkan: ' . $resticWarning;
@@ -343,13 +343,6 @@ try {
 
     $exitCode = 1;
 } finally {
-    // Berkas konfigurasi restic sementara (berisi kredensial S3 + passphrase)
-    // WAJIB hilang, apa pun hasilnya.
-    $resticFile = trim((string) getenv('RAMES_PROVISION_RESTIC_FILE'));
-    if ($resticFile !== '' && is_file($resticFile)) {
-        @unlink($resticFile);
-    }
-
     // Direktori kerja memuat onboarding.txt (token agent + PEM) — WAJIB hilang
     // baik job sukses maupun gagal. `finally` tetap jalan walau ada exception.
     if ($runner !== null && $jobDir !== '') {
@@ -401,40 +394,19 @@ function provisionPushUpdateAllowRoot(callable $stage, ProvisionLog $log, string
 }
 
 /**
- * Dorong konfigurasi restic ke agent yang baru terdaftar (dari berkas sementara
- * 0600). Mengembalikan pesan peringatan ('' = sukses/tidak ada konfigurasi);
- * kegagalan TIDAK menggagalkan provisioning (agent sudah sah terdaftar).
+ * Dorong konfigurasi repo restic migrasi **global** (control plane) ke agent
+ * yang baru terdaftar. Mengembalikan pesan peringatan ('' = sukses/tidak ada
+ * konfigurasi); kegagalan TIDAK menggagalkan provisioning (agent sudah sah
+ * terdaftar).
  *
  * @param callable(string,string):void $stage
  */
 function provisionPushRestic(callable $stage, ProvisionLog $log, string $jobId, string $serverId): string
 {
-    $path = trim((string) getenv('RAMES_PROVISION_RESTIC_FILE'));
-    if ($path === '' || !is_file($path)) {
+    $config = (new MigrationResticStore())->get();
+    if (!is_array($config)) {
         return '';
     }
-
-    $raw = @file_get_contents($path);
-    if (!is_string($raw) || trim($raw) === '') {
-        return '';
-    }
-
-    $values = [];
-    foreach (preg_split('/\r\n|\r|\n/', $raw) ?: [] as $line) {
-        $pos = strpos($line, '=');
-        if ($pos === false) {
-            continue;
-        }
-        $values[trim(substr($line, 0, $pos))] = trim(substr($line, $pos + 1));
-    }
-
-    $config = [
-        'repository' => (string) ($values['RESTIC_MIGRATION_REPOSITORY'] ?? ''),
-        'region' => (string) ($values['AWS_DEFAULT_REGION'] ?? ''),
-        'access_key_id' => (string) ($values['AWS_ACCESS_KEY_ID'] ?? ''),
-        'secret_access_key' => (string) ($values['AWS_SECRET_ACCESS_KEY'] ?? ''),
-        'passphrase' => (string) ($values['RESTIC_MIGRATION_PASSPHRASE'] ?? ''),
-    ];
 
     $server = (new ServerStore())->find($serverId);
     if (!is_array($server)) {
@@ -442,7 +414,7 @@ function provisionPushRestic(callable $stage, ProvisionLog $log, string $jobId, 
     }
 
     $stage('restic', 'Menerapkan konfigurasi S3/restic ke agent ...');
-    $result = ServerResticConfig::sync($server, $config, 'status');
+    $result = ServerResticConfig::sync($server, $config, 'init');
     if (!$result['ok']) {
         try {
             $log->append($jobId, '[restic] gagal: ' . $result['error']);
@@ -451,23 +423,6 @@ function provisionPushRestic(callable $stage, ProvisionLog $log, string $jobId, 
         }
 
         return $result['error'];
-    }
-
-    try {
-        (new ServerStore())->update($serverId, static function (array &$row) use ($config, $result): void {
-            $row['restic'] = [
-                'repository' => (string) $config['repository'],
-                'region' => (string) $config['region'],
-                'access_key_id' => (string) $config['access_key_id'],
-                'secret_access_key' => (string) $config['secret_access_key'],
-                'passphrase' => (string) $config['passphrase'],
-                'updated_at' => date('c'),
-                'synced_at' => date('c'),
-                'sync_error' => '',
-            ];
-        });
-    } catch (\Throwable) {
-        // jejak sinkronisasi best-effort
     }
 
     try {

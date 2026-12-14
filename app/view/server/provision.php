@@ -362,47 +362,6 @@ $breadcrumbs = [
         </div>
       </div>
 
-      <div class="border rounded p-3 mt-4">
-        <div class="fw-semibold mb-1">Restic &amp; S3 — repo migrasi <span class="text-muted small fw-normal">(opsional)</span></div>
-        <p class="text-muted small mb-3">
-          Isi bila fitur <strong>pindahkan app antar-server</strong> akan dipakai. Nilai dikirim ke agent
-          <strong>setelah server terdaftar</strong> (tidak disimpan di inventaris Ansible maupun rekaman job).
-          Repo harus <strong>sama</strong> untuk semua server yang ikut migrasi.
-        </p>
-        <div class="mb-3">
-          <label class="form-label" for="provision-restic-repository">Repository</label>
-          <input type="text" class="form-control mono" id="provision-restic-repository" name="restic_repository"
-                 value="<?= e($field('restic_repository')) ?>" autocomplete="off" spellcheck="false"
-                 placeholder="s3:https://<endpoint>/<bucket>/rames/migration">
-        </div>
-        <div class="row g-3">
-          <div class="col-md-6">
-            <label class="form-label" for="provision-restic-region">Region S3</label>
-            <input type="text" class="form-control mono" id="provision-restic-region" name="restic_region"
-                   value="<?= e($field('restic_region')) ?>" autocomplete="off" spellcheck="false" placeholder="sg-sgp-1">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="provision-restic-passphrase">Passphrase repo</label>
-            <input type="password" class="form-control mono" id="provision-restic-passphrase" name="restic_passphrase"
-                   value="" autocomplete="new-password" spellcheck="false">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="provision-restic-access">Access key ID</label>
-            <input type="password" class="form-control mono" id="provision-restic-access" name="restic_access_key_id"
-                   value="" autocomplete="new-password" spellcheck="false">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label" for="provision-restic-s3-access">Secret access key</label>
-            <input type="password" class="form-control mono" id="provision-restic-s3-access" name="restic_s3_access_key"
-                   value="" autocomplete="new-password" spellcheck="false">
-          </div>
-        </div>
-        <div class="form-text">
-          Repository + passphrase wajib bila bagian ini diisi. Repo harus sudah di-<span class="mono">init</span>
-          (bisa dilakukan di halaman edit server setelah provisioning).
-        </div>
-      </div>
-
       <div class="d-flex flex-wrap gap-2 mt-4">
         <button class="btn btn-primary" type="submit" data-provision-submit>
           <span class="spinner-border spinner-border-sm me-1 d-none" aria-hidden="true" data-provision-spinner></span>

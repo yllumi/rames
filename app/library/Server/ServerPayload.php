@@ -6,7 +6,6 @@ namespace app\library\Server;
 use app\library\Agent\AgentError;
 use app\library\Agent\AgentSettingsConfig;
 use app\library\Deploy\ServerResolver;
-use app\library\Relocate\ServerResticConfig;
 use app\library\Storage\ServerStore;
 use app\library\Update\AgentVersionGate;
 use support\Request;
@@ -18,7 +17,7 @@ use support\Request;
  * Invarian yang dijaga:
  *  - **rahasia tidak pernah dirender**: `publicServer()`/`formServer()` membuang
  *    `token`/`token_ref`/`tls_cert_pem` (PEM hanya dibiarkan di form edit),
- *    diganti penanda `has_token` + ringkasan publik restic/agent settings;
+ *    diganti penanda `has_token` + ringkasan publik `backup_restic`/agent settings;
  *  - `fingerprint()` tidak menghitung ulang bila `tls_fingerprint` sudah ada
  *    (openssl tidak dipanggil dua kali);
  *  - `capabilities()` membuang entri non-string (respons agen tidak dipercaya);
@@ -89,8 +88,8 @@ final class ServerPayload
             ];
         }
 
-        if (ServerResticConfig::submitted((array) $request->post())) {
-            $input['restic'] = ServerResticConfig::fromForm((array) $request->post());
+        if (ServerBackupResticConfig::submitted((array) $request->post())) {
+            $input['backup_restic'] = ServerBackupResticConfig::fromForm((array) $request->post());
         }
 
         $range = $request->post('port_range');
@@ -140,11 +139,12 @@ final class ServerPayload
     public function publicServer(array $server): array
     {
         $hasToken = trim((string) ($server['token'] ?? $server['token_ref'] ?? '')) !== '';
-        unset($server['token'], $server['token_ref'], $server['tls_cert_pem']);
+        unset($server['token'], $server['token_ref'], $server['tls_cert_pem'], $server['restic']);
         $server['has_token'] = $hasToken;
-        // Konfigurasi restic: diganti ringkasan publik (tanpa secret).
-        $server['restic'] = ServerResticConfig::publicView(
-            is_array($server['restic'] ?? null) ? $server['restic'] : null
+        // Konfigurasi backup restic per server: diganti ringkasan publik
+        // (tanpa secret). Key `restic` migrasi lama tidak pernah dibocorkan.
+        $server['backup_restic'] = ServerBackupResticConfig::publicView(
+            is_array($server['backup_restic'] ?? null) ? $server['backup_restic'] : null
         );
         $server['agent_settings'] = AgentSettingsConfig::publicView(
             is_array($server['agent_settings'] ?? null) ? $server['agent_settings'] : null
@@ -177,15 +177,15 @@ final class ServerPayload
         }
 
         $hasToken ??= trim((string) ($server['token'] ?? $server['token_ref'] ?? '')) !== '';
-        unset($server['token_ref']);
+        unset($server['token_ref'], $server['restic']);
         // Rahasia tidak pernah dirender: token dikosongkan (kosong saat submit =
         // tidak diubah; nilai tersimpan tetap dipertahankan controller).
         $server['token'] = '';
         $server['has_token'] = $hasToken;
-        // Rahasia restic tidak pernah dirender: field isian dikosongkan, yang
-        // tersisa hanya ringkasan publik + penanda "sudah tersimpan".
-        $server['restic'] = ServerResticConfig::publicView(
-            is_array($server['restic'] ?? null) ? $server['restic'] : null
+        // Rahasia backup restic tidak pernah dirender: field isian dikosongkan,
+        // yang tersisa hanya ringkasan publik + penanda "sudah tersimpan".
+        $server['backup_restic'] = ServerBackupResticConfig::publicView(
+            is_array($server['backup_restic'] ?? null) ? $server['backup_restic'] : null
         );
 
         return $server;

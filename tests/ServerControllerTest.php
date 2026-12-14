@@ -964,152 +964,176 @@ class ServerControllerTest extends TestCase
     }
 
     // ------------------------------------------------------------------
-    // (ix) Restic & S3 (repo migrasi)
+    // (ix) Backup restic volume per server agent (fail-fast)
     // ------------------------------------------------------------------
 
-    public function testStoreSavesResticConfigAndPushesToAgentOnUpdate(): void
+    public function testCreateRejectsUnverifiedBackupResticConfig(): void
     {
         $controller = $this->admin();
-        $controller->store($this->post('/servers', $this->payload([
-            'restic_repository' => 's3:https://s3.example.test/rames/migration',
-            'restic_region' => 'sg-sgp-1',
-            'restic_access_key_id' => 'AKIA-1',
-            'restic_s3_access_key' => 'secret-1',
-            'restic_passphrase' => 'pass-1',
+        $response = $controller->store($this->postJson('/servers', $this->payload([
+            'backup_restic_repository' => 's3:https://s3.example.test/rames/volume-backup',
+            'backup_restic_region' => 'sg-sgp-1',
+            'backup_restic_access_key_id' => 'AKIA-BACKUP',
+            'backup_restic_s3_access_key' => 'backup-secret-1',
+            'backup_restic_passphrase' => 'backup-pass-1',
         ])));
 
+        self::assertSame(422, $response->getStatusCode());
+        self::assertStringContainsString('detail server', (string) ($this->json($response)['error'] ?? ''));
+        self::assertNull($this->store()->findByName('vps-jakarta-2'), 'create tidak boleh menyimpan backup_restic');
+        self::assertSame([], $controller->backupResticCalls, 'create tidak memanggil agent');
+    }
+
+    public function testEditFormHidesBackupResticSecretsAndNeverExposesLegacyRestic(): void
+    {
+        $controller = $this->admin();
+        $controller->store($this->post('/servers', $this->payload()));
         $server = $this->store()->findByName('vps-jakarta-2');
         self::assertNotNull($server);
-        self::assertSame('s3:https://s3.example.test/rames/migration', $server['restic']['repository'] ?? null);
-        self::assertSame('secret-1', $server['restic']['secret_access_key'] ?? null);
-        self::assertSame([], $controller->resticSyncCalls, 'create tidak mendorong ke agent (belum tentu terjangkau)');
+        $id = (string) $server['id'];
 
-        // Form edit tidak pernah memuat nilai rahasia.
-        $controller->editForm($this->get('/servers/' . $server['id']), (string) $server['id']);
+        $controller->update($this->post('/servers/' . $id, $this->payload([
+            'backup_restic_repository' => 's3:https://s3.example.test/rames/volume-backup',
+            'backup_restic_region' => 'sg-sgp-1',
+            'backup_restic_access_key_id' => 'AKIA-BACKUP',
+            'backup_restic_s3_access_key' => 'backup-secret-1',
+            'backup_restic_passphrase' => 'backup-pass-1',
+        ])), $id);
+
+        $controller->editForm($this->get('/servers/' . $id), $id);
         $form = $controller->rendered['vars']['server'] ?? [];
-        self::assertArrayNotHasKey('passphrase', $form['restic'] ?? []);
-        self::assertArrayNotHasKey('secret_access_key', $form['restic'] ?? []);
-        self::assertTrue($form['restic']['has_secret_key'] ?? false);
-        self::assertTrue($form['restic']['has_passphrase'] ?? false);
-        self::assertStringNotContainsString('secret-1', (string) json_encode($form));
-        self::assertStringNotContainsString('pass-1', (string) json_encode($form));
-
-        // Simpan ulang tanpa mengisi rahasia: nilai tersimpan dipertahankan dan
-        // konfigurasi didorong ke agent.
-        $controller->update($this->post('/servers/' . $server['id'], $this->payload([
-            'restic_repository' => '',
-            'restic_passphrase' => '',
-        ])), (string) $server['id']);
-
-        $updated = $this->store()->find((string) $server['id']);
-        self::assertSame('secret-1', $updated['restic']['secret_access_key'] ?? null);
-        self::assertSame('pass-1', $updated['restic']['passphrase'] ?? null);
-        self::assertCount(1, $controller->resticSyncCalls);
-        self::assertSame('status', $controller->resticSyncCalls[0]['action']);
-        self::assertNotEmpty($updated['restic']['synced_at'] ?? '');
+        self::assertArrayNotHasKey('restic', $form, 'key restic migrasi lama tidak boleh bocor');
+        self::assertArrayNotHasKey('passphrase', $form['backup_restic'] ?? []);
+        self::assertArrayNotHasKey('secret_access_key', $form['backup_restic'] ?? []);
+        self::assertTrue($form['backup_restic']['has_secret_key'] ?? false);
+        self::assertTrue($form['backup_restic']['has_passphrase'] ?? false);
+        $encoded = (string) json_encode($form);
+        self::assertStringNotContainsString('backup-secret-1', $encoded);
+        self::assertStringNotContainsString('backup-pass-1', $encoded);
     }
 
-    public function testUpdateClearsResticConfigWhenRequested(): void
+    public function testUpdateBackupResticSyncsBeforeWriteAndKeepsSecretsWhenBlank(): void
     {
         $controller = $this->admin();
-        $controller->store($this->post('/servers', $this->payload([
-            'restic_repository' => 's3:https://s3.example.test/rames/migration',
-            'restic_passphrase' => 'pass-1',
-        ])));
+        $controller->store($this->post('/servers', $this->payload()));
         $server = $this->store()->findByName('vps-jakarta-2');
         self::assertNotNull($server);
+        $id = (string) $server['id'];
 
-        $controller->update($this->post('/servers/' . $server['id'], $this->payload([
-            'restic_clear' => '1',
-        ])), (string) $server['id']);
+        $controller->update($this->post('/servers/' . $id, $this->payload([
+            'backup_restic_repository' => 's3:https://s3.example.test/rames/volume-backup',
+            'backup_restic_s3_access_key' => 'backup-secret-1',
+            'backup_restic_passphrase' => 'backup-pass-1',
+        ])), $id);
+        $controller->backupResticCalls = [];
 
-        $updated = $this->store()->find((string) $server['id']);
-        self::assertArrayNotHasKey('restic', $updated);
-        self::assertSame([], $controller->resticSyncCalls);
+        $response = $controller->update($this->post('/servers/' . $id, $this->payload([
+            'notes' => 'catatan baru',
+            'backup_restic_repository' => '',
+            'backup_restic_region' => 'ap-southeast-1',
+            'backup_restic_passphrase' => '',
+        ])), $id);
+
+        self::assertSame(302, $response->getStatusCode());
+        self::assertCount(1, $controller->backupResticCalls);
+        $call = $controller->backupResticCalls[0];
+        self::assertSame($id, $call['server']);
+        self::assertSame(self::TOKEN, $call['candidate']['token'] ?? null, 'kandidat membawa token tersimpan');
+        self::assertSame('backup-secret-1', $call['config']['secret_access_key'] ?? null);
+        self::assertSame('backup-pass-1', $call['config']['passphrase'] ?? null);
+        self::assertSame('ap-southeast-1', $call['config']['region'] ?? null);
+
+        $updated = $this->store()->find($id);
+        self::assertSame('catatan baru', $updated['notes'] ?? null);
+        self::assertSame('ap-southeast-1', $updated['backup_restic']['region'] ?? null);
+        self::assertSame('backup-secret-1', $updated['backup_restic']['secret_access_key'] ?? null);
+        self::assertSame('backup-pass-1', $updated['backup_restic']['passphrase'] ?? null);
+        self::assertNotEmpty($updated['backup_restic']['synced_at'] ?? '');
+        self::assertSame('', $updated['backup_restic']['sync_error'] ?? null);
+        $messages = implode(' | ', array_column($controller->flashes, 'message'));
+        self::assertStringContainsString('2 snapshot', $messages);
+        self::assertStringNotContainsString('backup-pass-1', $messages);
     }
 
-    public function testResticTestRejectsLocalServerAndIncompleteConfig(): void
+    public function testUpdateBackupResticFailureAbortsServerSave(): void
     {
         $controller = $this->admin();
-
-        $local = $controller->resticTest($this->postJson('/servers/local/restic/test', []), ServerStore::LOCAL_ID);
-        self::assertSame(422, $local->getStatusCode());
-
-        $controller->store($this->post('/servers', $this->payload([
-            'restic_repository' => 's3:https://s3.example.test/rames/migration',
-        ])));
+        $controller->store($this->post('/servers', $this->payload()));
         $server = $this->store()->findByName('vps-jakarta-2');
         self::assertNotNull($server);
+        $id = (string) $server['id'];
 
-        $incomplete = $controller->resticTest(
-            $this->postJson('/servers/' . $server['id'] . '/restic/test', []),
-            (string) $server['id']
-        );
-        self::assertSame(422, $incomplete->getStatusCode());
-        self::assertSame([], $controller->resticSyncCalls, 'tanpa passphrase tidak ada panggilan agent');
-    }
-
-    public function testResticInitPushesConfigAndReturnsSnapshotCount(): void
-    {
-        $controller = $this->admin();
-        $controller->store($this->post('/servers', $this->payload([
-            'restic_repository' => 's3:https://s3.example.test/rames/migration',
-            'restic_passphrase' => 'pass-1',
-        ])));
-        $server = $this->store()->findByName('vps-jakarta-2');
-        self::assertNotNull($server);
-
-        $controller->resticSyncResult = [
-            'ok' => true,
-            'error' => '',
-            'action' => 'init',
-            'repository' => 's3:https://s3.example.test/rames/migration',
-            'snapshots' => null,
-        ];
-
-        $response = $controller->resticInit(
-            $this->postJson('/servers/' . $server['id'] . '/restic/init', []),
-            (string) $server['id']
-        );
-        $json = $this->json($response);
-
-        self::assertSame(200, $response->getStatusCode());
-        self::assertSame(0, $json['code'] ?? null);
-        self::assertSame('init', $json['action'] ?? null);
-        self::assertCount(1, $controller->resticSyncCalls);
-        self::assertSame('init', $controller->resticSyncCalls[0]['action']);
-        self::assertArrayNotHasKey('passphrase', $json['restic'] ?? []);
-        self::assertStringNotContainsString('pass-1', $response->rawBody());
-    }
-
-    public function testResticFailureIsReportedAndRecordedWithoutSecrets(): void
-    {
-        $controller = $this->admin();
-        $controller->store($this->post('/servers', $this->payload([
-            'restic_repository' => 's3:https://s3.example.test/rames/migration',
-            'restic_passphrase' => 'pass-1',
-        ])));
-        $server = $this->store()->findByName('vps-jakarta-2');
-        self::assertNotNull($server);
-
-        $controller->resticSyncResult = [
+        $controller->backupResticResult = [
             'ok' => false,
-            'error' => 'repository does not exist',
-            'action' => 'status',
+            'error' => 'repository tidak bisa diakses',
+            'action' => 'init',
             'repository' => '',
             'snapshots' => null,
         ];
 
-        $response = $controller->resticTest(
-            $this->postJson('/servers/' . $server['id'] . '/restic/test', []),
-            (string) $server['id']
-        );
+        $response = $controller->update($this->post('/servers/' . $id, $this->payload([
+            'notes' => 'tidak boleh tersimpan',
+            'backup_restic_repository' => 's3:https://s3.example.test/rames/volume-backup',
+            'backup_restic_passphrase' => 'backup-pass-1',
+        ])), $id);
 
-        self::assertSame(422, $response->getStatusCode());
-        self::assertStringContainsString('repository does not exist', $response->rawBody());
-        self::assertStringNotContainsString('pass-1', $response->rawBody());
-        $updated = $this->store()->find((string) $server['id']);
-        self::assertSame('repository does not exist', $updated['restic']['sync_error'] ?? null);
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame('server/form', $controller->rendered['template'] ?? null);
+        $errors = implode(' | ', $controller->rendered['vars']['errors'] ?? []);
+        self::assertStringContainsString('Gagal memeriksa/menginisialisasi repo backup volume di agent', $errors);
+        self::assertStringContainsString('repository tidak bisa diakses', $errors);
+
+        $after = $this->store()->find($id);
+        self::assertSame('catatan uji', $after['notes'] ?? null, 'simpan server dibatalkan');
+        self::assertArrayNotHasKey('backup_restic', $after, 'konfigurasi gagal tidak disimpan');
+        self::assertCount(1, $controller->backupResticCalls);
+
+        $json = $controller->update($this->postJson('/servers/' . $id, $this->payload([
+            'backup_restic_repository' => 's3:https://s3.example.test/rames/volume-backup',
+            'backup_restic_passphrase' => 'backup-pass-1',
+        ])), $id);
+        self::assertSame(422, $json->getStatusCode());
+        self::assertSame(1, $this->json($json)['code'] ?? null);
+    }
+
+    public function testUpdateBackupResticUnchangedOrAbsentDoesNotCallAgent(): void
+    {
+        $controller = $this->admin();
+        $controller->store($this->post('/servers', $this->payload()));
+        $server = $this->store()->findByName('vps-jakarta-2');
+        self::assertNotNull($server);
+        $id = (string) $server['id'];
+
+        $controller->update($this->post('/servers/' . $id, $this->payload([
+            'backup_restic_repository' => 's3:https://s3.example.test/rames/volume-backup',
+            'backup_restic_s3_access_key' => 'backup-secret-1',
+            'backup_restic_passphrase' => 'backup-pass-1',
+        ])), $id);
+        $controller->backupResticCalls = [];
+        $before = $this->store()->find($id)['backup_restic'] ?? null;
+        self::assertNotNull($before);
+
+        // Form tanpa field backup restic: konfigurasi tersimpan utuh.
+        $controller->update($this->post('/servers/' . $id, $this->payload([
+            'notes' => 'tanpa backup field',
+        ])), $id);
+        self::assertSame([], $controller->backupResticCalls);
+        self::assertSame($before, $this->store()->find($id)['backup_restic'] ?? null);
+
+        // Field backup restic dikirim kosong ⇒ nilai tersimpan dipertahankan =
+        // tidak berubah ⇒ tidak ada panggilan agent.
+        $controller->update($this->post('/servers/' . $id, $this->payload([
+            'notes' => 'kosong backup field',
+            'backup_restic_repository' => '',
+            'backup_restic_region' => '',
+            'backup_restic_access_key_id' => '',
+            'backup_restic_s3_access_key' => '',
+            'backup_restic_passphrase' => '',
+        ])), $id);
+        self::assertSame([], $controller->backupResticCalls);
+        $after = $this->store()->find($id);
+        self::assertSame('backup-secret-1', $after['backup_restic']['secret_access_key'] ?? null);
+        self::assertSame('kosong backup field', $after['notes'] ?? null);
     }
 
     // ------------------------------------------------------------------
@@ -1326,9 +1350,6 @@ class FakeServerController extends ServerController
         return new TlsPinMaterializer($this->tlsDir);
     }
 
-    /** @var array<int,array{server:string,config:array<string,mixed>,action:string}> */
-    public array $resticSyncCalls = [];
-
     /** @var array<int,array{server:string,allow:bool}> */
     public array $agentSettingsCalls = [];
 
@@ -1345,24 +1366,27 @@ class FakeServerController extends ServerController
         return $this->agentSettingsResult;
     }
 
+    /** @var array<int,array{server:string,candidate:array<string,mixed>,config:array<string,mixed>}> */
+    public array $backupResticCalls = [];
+
     /** @var array{ok:bool,error:string,action:string,repository:string,snapshots:?int} */
-    public array $resticSyncResult = [
+    public array $backupResticResult = [
         'ok' => true,
         'error' => '',
-        'action' => 'status',
-        'repository' => 's3:https://s3.example.test/rames/migration',
-        'snapshots' => 0,
+        'action' => 'init',
+        'repository' => 's3:https://s3.example.test/rames/volume-backup',
+        'snapshots' => 2,
     ];
 
-    protected function resticSync(array $server, array $config, string $action = 'status'): array
+    protected function backupResticSync(array $server, array $config): array
     {
-        $this->resticSyncCalls[] = [
+        $this->backupResticCalls[] = [
             'server' => (string) ($server['id'] ?? ''),
+            'candidate' => $server,
             'config' => $config,
-            'action' => $action,
         ];
 
-        return array_merge($this->resticSyncResult, ['action' => $action]);
+        return $this->backupResticResult;
     }
 }
 

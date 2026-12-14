@@ -5,7 +5,6 @@ namespace app\library\Server;
 
 use app\library\Agent\AgentSettingsConfig;
 use app\library\Deploy\ServerResolver;
-use app\library\Relocate\ServerResticConfig;
 use app\library\Storage\ServerStore;
 use RuntimeException;
 
@@ -14,9 +13,9 @@ use RuntimeException;
  * apa adanya dari `ServerController`.
  *
  * Controller tetap pemilik respons (form/JSON/redirect) dan pemilik **seam**
- * sinkronisasi (`agentSettingsSync()`/`resticSync()`); kelas ini hanya:
+ * sinkronisasi (`agentSettingsSync()`/`backupResticSync()`); kelas ini hanya:
  * validasi lewat {@see ServerResolver}, normalisasi subdokumen
- * restic/agent_settings, dan penulisan baris lewat {@see ServerStore}.
+ * backup_restic/agent_settings, dan penulisan baris lewat {@see ServerStore}.
  *
  * Hasil selalu berbentuk array (bukan exception) supaya controller dapat
  * merender ulang form dengan input lama:
@@ -24,11 +23,13 @@ use RuntimeException;
  *  - `update()`: `ok`, `error`, `input` (input yang dipakai saat gagal),
  *    `has_token` (penanda token tersimpan), `name`, `settings` (subdokumen
  *    agent_settings yang perlu didorong ke agent, `null` = tidak disubmit), dan
- *    `restic` (konfigurasi restic yang perlu didorong, `null` = tidak disubmit).
+ *    `backup_restic` (konfigurasi backup restic yang berubah & perlu
+ *    disinkronkan, `null` = tidak disubmit/tidak berubah).
  *
- * `settings`/`restic` hanya berisi nilai non-`null` bila baris benar-benar
- * berubah; urutan efek samping (tulis → agent settings → restic) tetap milik
- * controller.
+ * Sinkronisasi `backup_restic` bersifat **fail-fast**: callable `$beforeWrite`
+ * dipanggil SEBELUM baris ditulis; exception darinya membatalkan update tanpa
+ * menulis store. Agent settings tetap best-effort setelah tulis (milik
+ * controller).
  */
 final class ServerRegistration
 {
@@ -56,12 +57,16 @@ final class ServerRegistration
             $server['tls_fingerprint'] = $this->payload->fingerprint($server);
             $server['status'] = 'unknown';
 
-            $restic = ServerResticConfig::merge(
-                is_array($input['restic'] ?? null) ? $input['restic'] : [],
-                null
-            );
-            if ($restic !== null) {
-                $server['restic'] = $restic;
+            if (array_key_exists('backup_restic', $input)) {
+                $backup = ServerBackupResticConfig::merge(
+                    is_array($input['backup_restic']) ? $input['backup_restic'] : [],
+                    null
+                );
+                if ($backup !== null) {
+                    throw new RuntimeException(
+                        'Konfigurasi backup volume restic diatur dari halaman detail server agent setelah server terdaftar.'
+                    );
+                }
             }
 
             if (is_array($input['agent_settings'] ?? null)) {
@@ -118,9 +123,12 @@ final class ServerRegistration
      *
      * @param array<string,mixed> $server dokumen tersimpan
      * @param array<string,mixed> $input  hasil {@see ServerPayload::serverInput()}
-     * @return array{ok:bool,error:string,input:array<string,mixed>,has_token:bool,name:string,settings:array<string,mixed>|null,restic:array<string,mixed>|null}
+     * @param callable(array<string,mixed>,array<string,mixed>):mixed|null $beforeWrite
+     *        dipanggil sebelum baris ditulis bila `backup_restic` berubah (melempar
+     *        RuntimeException ⇒ update dibatalkan tanpa menulis store)
+     * @return array{ok:bool,error:string,input:array<string,mixed>,has_token:bool,name:string,settings:array<string,mixed>|null,backup_restic:array<string,mixed>|null}
      */
-    public function update(string $id, array $server, array $input): array
+    public function update(string $id, array $server, array $input, ?callable $beforeWrite = null): array
     {
         $storedToken = (string) ($server['token'] ?? $server['token_ref'] ?? '');
         $storedPem = (string) ($server['tls_cert_pem'] ?? '');
@@ -140,7 +148,7 @@ final class ServerRegistration
             'has_token' => $storedToken !== '',
             'name' => '',
             'settings' => null,
-            'restic' => null,
+            'backup_restic' => null,
         ];
 
         try {
@@ -166,15 +174,32 @@ final class ServerRegistration
                 )
                 : (is_array($server['agent_settings'] ?? null) ? $server['agent_settings'] : null);
 
-            $resticSubmitted = array_key_exists('restic', $input);
-            $restic = $resticSubmitted
-                ? ServerResticConfig::merge(
-                    is_array($input['restic']) ? $input['restic'] : [],
-                    is_array($server['restic'] ?? null) ? $server['restic'] : null
+            $backupSubmitted = array_key_exists('backup_restic', $input);
+            $existingBackup = is_array($server['backup_restic'] ?? null) ? $server['backup_restic'] : null;
+            $backup = $backupSubmitted
+                ? ServerBackupResticConfig::merge(
+                    is_array($input['backup_restic']) ? $input['backup_restic'] : [],
+                    $existingBackup
                 )
-                : (is_array($server['restic'] ?? null) ? $server['restic'] : null);
+                : null;
+            $backupChanged = $backup !== null
+                && !self::sameBackupConfig($existingBackup, $backup);
 
-            $this->servers->update($id, static function (array &$row) use ($doc, $identityChanged, $ratesSubmitted, $resticSubmitted, $restic, $settingsSubmitted, $agentSettings): void {
+            if ($backupSubmitted && !$backupChanged) {
+                $backup = null;
+            }
+
+            if ($backup !== null && $beforeWrite !== null) {
+                $candidateDoc = array_merge($server, $doc, ['id' => $id]);
+                $beforeWrite($candidateDoc, $backup);
+            }
+
+            if ($backup !== null) {
+                $backup['synced_at'] = date('c');
+                $backup['sync_error'] = '';
+            }
+
+            $this->servers->update($id, static function (array &$row) use ($doc, $identityChanged, $ratesSubmitted, $backupSubmitted, $backup, $settingsSubmitted, $agentSettings): void {
                 // Hanya field yang dikelola form ini yang disentuh; `id`, `kind`,
                 // `created_at`, `status`, `agent_version`, `capabilities`, dan
                 // `last_seen_at` dipertahankan apa adanya (kecuali reset di bawah).
@@ -201,14 +226,10 @@ final class ServerRegistration
                     $row['rates'] = $doc['rates'];
                 }
 
-                // Konfigurasi restic hanya ditulis bila form mengirim field-nya
-                // (form lama/halaman lain tidak menghapus konfigurasi tersimpan).
-                if ($resticSubmitted) {
-                    if ($restic === null) {
-                        unset($row['restic']);
-                    } else {
-                        $row['restic'] = $restic;
-                    }
+                // Konfigurasi backup restic hanya ditulis bila form mengirim
+                // field-nya dan nilainya benar-benar berubah.
+                if ($backupSubmitted && $backup !== null) {
+                    $row['backup_restic'] = $backup;
                 }
 
                 if ($settingsSubmitted && $agentSettings !== null) {
@@ -238,7 +259,29 @@ final class ServerRegistration
             // Hanya subdokumen yang benar-benar disubmit & valid yang didorong ke
             // agent (baris ini bukan server lokal — dijaga controller).
             'settings' => $settingsSubmitted && $agentSettings !== null ? $agentSettings : null,
-            'restic' => $resticSubmitted && $restic !== null ? $restic : null,
+            'backup_restic' => $backup,
         ];
+    }
+
+    /**
+     * Konfigurasi backup restic sama secara isi? (abaikan jejak waktu/sinkron)
+     *
+     * @param array<string,mixed>|null $existing
+     * @param array<string,mixed>      $candidate
+     */
+    private static function sameBackupConfig(?array $existing, array $candidate): bool
+    {
+        if ($existing === null) {
+            return false;
+        }
+        foreach (ServerBackupResticConfig::STORED_KEYS as $key) {
+            $a = is_scalar($existing[$key] ?? null) ? trim((string) $existing[$key]) : '';
+            $b = is_scalar($candidate[$key] ?? null) ? trim((string) $candidate[$key]) : '';
+            if ($a !== $b) {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

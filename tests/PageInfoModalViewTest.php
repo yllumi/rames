@@ -73,9 +73,10 @@ class PageInfoModalViewTest extends TestCase
         'nginx/index.php' => [
             'id' => 'config-info',
             'title' => 'Tentang Config',
-            'summary' => 'Update dashboard, Nginx host, katalog template, dan branding.',
+            'summary' => 'Update dashboard, Nginx host, katalog template, repo migrasi, dan branding.',
             'phrases' => [
-                'katalog app dalam empat tab',
+                'katalog app dalam lima tab',
+                '<strong>Restic &amp; S3</strong> — repo migrasi global untuk semua server agent',
                 '<strong>Branding</strong> — nama &amp; logo dashboard',
             ],
         ],

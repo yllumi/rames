@@ -188,14 +188,20 @@ class AgentModeTest extends TestCase
      * `GET /api/apps/{id}/migration/status` (polling UI) — dashboard-only:
      * preflight/spawn worker hanya ada di control plane.
      *
-     * +2 (konfigurasi S3/restic repo migrasi): `POST /servers/{id}/restic/test`
-     * dan `POST /servers/{id}/restic/init` — admin-only, dashboard-only (agent
-     * melayani `/system/restic-config` & `/system/restic-repo` sendiri).
+     * -1 (repo restic migrasi kini global di halaman Config): panel per-server
+     * dihapus — `POST /servers/{id}/restic/test` dan
+     * `POST /servers/{id}/restic/init` diganti `POST /nginx/restic` (tab Restic,
+     * admin-only, dashboard-only; agent tetap melayani `/system/restic-config`
+     * & `/system/restic-repo` sendiri).
+     *
+     * +2 route **agent-only** untuk repo backup volume per server
+     * (`POST /system/volume-restic-config` & `POST /system/volume-restic-repo`):
+     * route dashboard tidak berubah (187 definisi/193 pasangan).
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 188;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 187;
 
-    /** Definisi di atas menghasilkan 194 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 194;
+    /** Definisi di atas menghasilkan 193 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 193;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [
@@ -239,6 +245,7 @@ class AgentModeTest extends TestCase
         // bocor ke mode agent (agent tidak mengenal server lain). Polling status
         // job update agen juga dashboard-only (agen tidak memantau dirinya dari UI).
         'GET /servers',
+        'POST /nginx/restic',
         'GET /api/servers',
         'GET /servers/{id}/agent-update/status',
         // Pemeliharaan host Docker per server: control plane memantau/mengubah
@@ -381,6 +388,8 @@ class AgentModeTest extends TestCase
                 'POST /system/docker-host/prune',
                 'POST /system/restic-config',
                 'POST /system/restic-repo',
+                'POST /system/volume-restic-config',
+                'POST /system/volume-restic-repo',
                 'POST /terminal/open',
                 'POST /terminal/run',
                 'POST /terminal/{token}/close',
@@ -582,7 +591,7 @@ class AgentModeTest extends TestCase
             $routes['pairs']['GET /healthz']->getCallback()
         );
         $this->assertCount(
-            51,
+            53,
             $routes['definitions'],
             'route agent F0 (diagnostik) + F1 (3 job + proyeksi app + preflight nama app + cancel job) + F2 (nginx)'
             . ' + F3a (log + 5 terminal)'
@@ -593,6 +602,7 @@ class AgentModeTest extends TestCase
             . ' + pemeliharaan host Docker (laporan, status, prune, pool = 4 route)'
             . ' + inventaris project compose server ini (1 route: fase 3 relokasi/claim)'
             . ' + konfigurasi restic repo migrasi (2 route: terapkan konfigurasi S3/restic + probe/init repo)'
+            . ' + konfigurasi restic repo backup volume (2 route khusus: apply + probe/init)'
             . ' + pengaturan runtime agent (1 route: update_allow_root untuk self-update)'
         );
     }

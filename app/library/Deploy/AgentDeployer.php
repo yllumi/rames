@@ -441,6 +441,28 @@ final class AgentDeployer extends AgentService implements DeployerInterface
         return $this->restic->repoAction($action);
     }
 
+    /**
+     * Konfigurasi repo restic **backup volume** di server agent
+     * (`kind=volume`) — inisialisasi idempoten + probe.
+     *
+     * @param array<string,mixed> $config
+     * @return array{action:string,repository:string,snapshots:int,config:array<string,mixed>}
+     */
+    public function applyVolumeBackupRepo(array $config): array
+    {
+        return $this->restic->applyVolumeConfig($config);
+    }
+
+    /**
+     * Probe/inisialisasi repo restic backup volume di server agent.
+     *
+     * @return array{action:string,repository:string,snapshots:int}
+     */
+    public function volumeBackupRepoAction(string $action = 'status'): array
+    {
+        return $this->restic->volumeRepoAction($action);
+    }
+
     public function networks(): array
     {
         return $this->network->networks();

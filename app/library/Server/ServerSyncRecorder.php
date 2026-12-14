@@ -93,28 +93,4 @@ final class ServerSyncRecorder
         }
     }
 
-    /**
-     * Catat hasil sinkronisasi restic ke baris server (best-effort; baris bisa
-     * sudah hilang bila admin menghapus server bersamaan).
-     *
-     * @param array{ok:bool,error:string} $result
-     */
-    public function recordResticSync(string $id, array $result): void
-    {
-        try {
-            $this->servers->update($id, static function (array &$row) use ($result): void {
-                if (!is_array($row['restic'] ?? null)) {
-                    return;
-                }
-                if ($result['ok']) {
-                    $row['restic']['synced_at'] = date('c');
-                    $row['restic']['sync_error'] = '';
-                } else {
-                    $row['restic']['sync_error'] = $result['error'];
-                }
-            });
-        } catch (Throwable) {
-            // baris hilang / store sibuk — hanya jejak diagnostik
-        }
-    }
 }

@@ -9,14 +9,14 @@ use app\library\Deploy\ServerResolver;
 use RuntimeException;
 
 /**
- * Konfigurasi repo restic migrasi **per server** yang dikelola dashboard:
- * gabungkan input form dengan nilai tersimpan, lalu dorong ke agent.
+ * Konfigurasi repo restic **migrasi global** (satu repo untuk semua server
+ * agent) yang dikelola dashboard: gabungkan input form dengan nilai tersimpan
+ * di control plane, lalu dorong ke agent.
  *
  * Semantik form (penting untuk secret):
  *  - field rahasia (`restic_access_key_id`, `restic_secret_access_key`,
  *    `restic_passphrase`) yang **kosong** = "pertahankan nilai tersimpan";
- *  - `restic_clear=1` = hapus seluruh konfigurasi server itu (agent tidak
- *    diubah — konfigurasi lama di agent tetap berlaku sampai ditimpa);
+ *  - `restic_clear=1` = hapus seluruh konfigurasi global;
  *  - repository/region kosong = pertahankan nilai tersimpan.
  *
  * Nilai rahasia **tidak pernah** dikembalikan ke UI; hanya ringkasan publik
@@ -24,14 +24,14 @@ use RuntimeException;
  */
 final class ServerResticConfig
 {
-    /** Kunci yang disimpan di dokumen server (`servers.restic`). */
+    /** Kunci konfigurasi repo migrasi global. */
     public const STORED_KEYS = ['repository', 'region', 'access_key_id', 'secret_access_key', 'passphrase'];
 
     /**
-     * Gabungkan input form dengan entri tersimpan.
+     * Gabungkan input form dengan konfigurasi global tersimpan.
      *
      * @param array<string,mixed>      $input    hasil {@see self::fromForm()}
-     * @param array<string,mixed>|null $existing entri `restic` tersimpan
+     * @param array<string,mixed>|null $existing konfigurasi global tersimpan
      * @return array<string,mixed>|null `null` = tidak ada konfigurasi (dihapus)
      * @throws RuntimeException nilai tidak sah (pesan siap tampil)
      */
@@ -155,17 +155,18 @@ final class ServerResticConfig
     }
 
     /**
-     * Dorong konfigurasi ke agent + jalankan aksi repo (`status`/`init`).
+     * Dorong konfigurasi ke agent + jalankan aksi repo (`init` bawaan; init
+     * idempoten + probe, `status` tetap didukung).
      *
      * Tidak pernah melempar untuk kegagalan agent: hasilnya dilaporkan sebagai
-     * `['ok' => false, 'error' => …]` agar pemanggil (form simpan) tidak gagal
-     * total hanya karena agent sedang mati. Pesan sudah disanitasi.
+     * `['ok' => false, 'error' => …]` agar pemanggil tidak gagal total hanya
+     * karena satu agent sedang mati. Pesan sudah disanitasi.
      *
      * @param array<string,mixed> $server dokumen server (agent)
-     * @param array<string,mixed> $config entri `restic` tersimpan
+     * @param array<string,mixed> $config konfigurasi global tersimpan
      * @return array{ok:bool,error:string,action:string,repository:string,snapshots:?int}
      */
-    public static function sync(array $server, array $config, string $action = 'status'): array
+    public static function sync(array $server, array $config, string $action = 'init'): array
     {
         $result = [
             'ok' => false,

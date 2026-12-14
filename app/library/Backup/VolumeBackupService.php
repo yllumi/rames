@@ -143,7 +143,22 @@ class VolumeBackupService
         $this->report = $report ?? new BackupReport();
         $this->imageResolver = $imageResolver ?? new HelperImageResolver($this->docker);
         $this->snapshotPolicy = $snapshotPolicy;
+
+        // Konfigurasi repo backup volume yang dikelola control plane
+        // (`secrets/agent-volume-restic.env`) menang atas env, tetapi override
+        // eksplisit pemanggil/tes tetap menang (termasuk string kosong).
+        $volumeConfig = VolumeBackupResticConfig::effective();
+        if (!array_key_exists('repository', $resticOverrides)) {
+            $resticOverrides['repository'] = $volumeConfig['repository'];
+        }
+        if (!array_key_exists('password_file', $resticOverrides)) {
+            $resticOverrides['password_file'] = $volumeConfig['password_file'];
+        }
         $this->resticOverrides = $resticOverrides;
+
+        if ($credentialEnv === null) {
+            $credentialEnv = $volumeConfig['credentials'];
+        }
         $this->envFiles = new CredentialEnvFile(
             CredentialEnvFile::credentialsFromConfig($credentialEnv),
             $envDir,

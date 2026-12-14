@@ -11,8 +11,10 @@ use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\ServerResolver;
 use app\library\Nginx\NginxReloader;
 use app\library\Nginx\NginxStatusReader;
+use app\library\Relocate\ServerResticConfig;
 use app\library\Storage\AppStore;
 use app\library\Storage\BrandingStore;
+use app\library\Storage\MigrationResticStore;
 use app\library\Storage\ServerStore;
 use app\library\Template\AgentTemplatePull;
 use app\library\Template\TemplateCatalog;
@@ -32,11 +34,13 @@ use Webman\Http\UploadFile;
  * Nginx bersifat GLOBAL (berlaku untuk semua app) — status & tombol reload
  * dipindah ke halaman tersendiri /nginx, bukan di detail app.
  *
- * Halaman Config ini menampung empat tab:
+ * Halaman Config ini menampung lima tab:
  *  - **Update** — panel **self-update dashboard** (docs/SPECS.md §7.8),
  *  - **Nginx** — status reload Nginx host,
  *  - **Template** — daftar template + tombol `docker pull` (docs/SPECS.md §7.13),
- *  - **Branding** — nama brand + logo dashboard (rebranding).
+ *  - **Branding** — nama brand + logo dashboard (rebranding),
+ *  - **Restic** — konfigurasi repo restic migrasi global (satu repo untuk
+ *    semua server agent; diterapkan ke seluruh agent).
  *
  * Multi-server (F4 lanjutan): tab Template bisa diarahkan ke **server agent**
  * (POST/GET `server=<id>`). Pull untuk server agent dijalankan **di server itu**
@@ -52,7 +56,7 @@ use Webman\Http\UploadFile;
 class NginxController
 {
     /** Tab halaman Config yang boleh dipilih lewat POST `tab` (whitelist). */
-    private const TABS = ['update', 'nginx', 'template', 'branding'];
+    private const TABS = ['update', 'nginx', 'template', 'branding', 'restic'];
 
     /**
      * GET /nginx — status reload Nginx host terakhir + tombol Reload + panel update
@@ -79,6 +83,8 @@ class NginxController
             // unggahan. Kegagalan baca store dikembalikan ke default di dalam
             // `brandingPanel()` supaya halaman Config tidak pernah 500.
             'branding' => $this->brandingPanel(),
+            // Tab Restic: konfigurasi repo restic migrasi global (tanpa secret).
+            'resticGlobal' => $this->resticGlobalPanel(),
             // Pemilih server untuk tab Template (multi-server F4 lanjutan): id/nama/
             // kind/capabilities — **tanpa** token/PEM/base_url. Panel per server
             // diambil on-demand lewat `GET /nginx/templates/pull/status?server=<id>`
@@ -275,6 +281,38 @@ class NginxController
     protected function branding(): BrandingManager
     {
         return new BrandingManager();
+    }
+
+    /**
+     * Store konfigurasi repo restic migrasi global (seam uji: path .sqlite temp).
+     */
+    protected function migrationResticStore(): MigrationResticStore
+    {
+        return new MigrationResticStore();
+    }
+
+    /**
+     * Dorong konfigurasi repo restic migrasi global ke agent (seam uji: tanpa
+     * jaringan nyata).
+     *
+     * @param array<string,mixed> $server
+     * @param array<string,mixed> $config
+     * @return array{ok:bool,error:string,action:string,repository:string,snapshots:?int}
+     */
+    protected function resticSync(array $server, array $config, string $action = 'init'): array
+    {
+        return ServerResticConfig::sync($server, $config, $action);
+    }
+
+    /**
+     * Ringkasan publik konfigurasi repo restic migrasi global untuk tab Restic
+     * (`$resticGlobal` di view `nginx/index`). Tanpa secret.
+     *
+     * @return array<string,mixed>
+     */
+    protected function resticGlobalPanel(): array
+    {
+        return ServerResticConfig::publicView($this->migrationResticStore()->get());
     }
 
     /**
@@ -554,6 +592,124 @@ class NginxController
     }
 
     /**
+     * POST /nginx/restic — simpan konfigurasi repo restic migrasi **global**
+     * (satu repo untuk semua server agent) lalu terapkan ke seluruh server
+     * agent `kind=agent`.
+     *
+     * **Admin-only**: penolakan **404** (`AppAccessDenied('nginx')`) sebelum
+     * efek samping apa pun. `restic_clear=1` menghapus konfigurasi global.
+     * Validasi/merge dilakukan `ServerResticConfig`; error ⇒ 422 JSON
+     * (`expectsJson()`) atau flash error + redirect `/nginx?tab=restic`.
+     * Kegagalan per server dilaporkan di `results` + flash; konfigurasi global
+     * tetap tersimpan dan `recordApply($warning)` mencatat ringkasan galat.
+     * Tanpa server agent: konfigurasi tersimpan, `results=[]`.
+     */
+    public function saveRestic(Request $request)
+    {
+        if (!$this->isAdmin()) {
+            throw new AppAccessDenied('nginx');
+        }
+
+        $post = $request->post();
+        $post = is_array($post) ? $post : [];
+        $input = ServerResticConfig::fromForm($post);
+
+        if ((bool) ($input['clear'] ?? false)) {
+            $this->migrationResticStore()->reset();
+            $message = 'Konfigurasi restic repo migrasi global dihapus.';
+            if ($request->expectsJson()) {
+                return json([
+                    'code' => 0,
+                    'msg' => $message,
+                    'data' => [
+                        'config' => ServerResticConfig::publicView(null),
+                        'results' => [],
+                    ],
+                ]);
+            }
+            $this->flash('success', $message);
+
+            return redirect('/nginx?tab=restic');
+        }
+
+        try {
+            $config = ServerResticConfig::merge($input, $this->migrationResticStore()->get());
+        } catch (RuntimeException $e) {
+            return $this->rejectedRestic($request, $e->getMessage());
+        }
+
+        if ($config === null) {
+            return $this->rejectedRestic(
+                $request,
+                'Konfigurasi restic repo migrasi kosong; isi Repository + Passphrase atau centang hapus.'
+            );
+        }
+
+        $stored = $this->migrationResticStore()->save($config);
+        $results = [];
+        $failures = [];
+        foreach ($this->serverResolver()->all() as $server) {
+            if (ServerResolver::isLocal($server)) {
+                continue;
+            }
+            $sync = $this->resticSync($server, $stored, 'init');
+            $ok = (bool) ($sync['ok'] ?? false);
+            $error = (string) ($sync['error'] ?? '');
+            $name = (string) ($server['name'] ?? $server['id'] ?? '');
+            $results[] = [
+                'server_id' => (string) ($server['id'] ?? ''),
+                'name' => $name,
+                'ok' => $ok,
+                'error' => $error,
+            ];
+            if (!$ok) {
+                $failures[] = $name . ': ' . ($error !== '' ? $error : 'gagal');
+            }
+        }
+        $warningSummary = implode('; ', $failures);
+        $this->migrationResticStore()->recordApply($warningSummary);
+
+        $message = 'Konfigurasi restic repo migrasi disimpan.';
+        if ($results === []) {
+            $message .= ' Belum ada server agent; konfigurasi belum diterapkan ke agent.';
+        } elseif ($failures !== []) {
+            $message .= ' Sebagian server gagal menerapkan konfigurasi: ' . $warningSummary . '.';
+        } else {
+            $message .= ' Diterapkan ke ' . count($results) . ' server agent.';
+        }
+
+        if ($request->expectsJson()) {
+            return json([
+                'code' => 0,
+                'msg' => $message,
+                'data' => [
+                    'config' => ServerResticConfig::publicView($stored),
+                    'results' => $results,
+                ],
+            ]);
+        }
+
+        $this->flash('success', $message);
+
+        return redirect('/nginx?tab=restic');
+    }
+
+    /**
+     * Galat validasi konfigurasi repo restic global: 422 JSON
+     * (`{code:1,error}`) atau flash error + redirect `/nginx?tab=restic`.
+     */
+    private function rejectedRestic(Request $request, string $message)
+    {
+        if ($request->expectsJson()) {
+            return json(['code' => 1, 'error' => $message])->withStatus(422);
+        }
+
+        $this->flash('error', $message);
+
+        return redirect('/nginx?tab=restic');
+    }
+
+    /**
      * POST /nginx/branding — simpan nama brand (dan logo bila diunggah).
      *
      * **Admin-only**: penolakan **404** (`AppAccessDenied('nginx')`, pola
@@ -637,8 +793,8 @@ class NginxController
      * Referer hanya boleh **path internal** (menolak URL absolut/protokol-relatif
      * → anti open redirect) — perilaku ini TIDAK berubah. Tambahan baru: bila
      * pengirim menyertakan POST `tab` yang sah
-     * (`update|nginx|template|branding`) dan kembali ke halaman Config, tab
-     * aktif dipertahankan (`/nginx?tab=<tab>`) supaya tidak melompat ke tab
+     * (`update|nginx|template|branding|restic`) dan kembali ke halaman Config,
+     * tab aktif dipertahankan (`/nginx?tab=<tab>`) supaya tidak melompat ke tab
      * Update setiap kali reload Nginx ditekan.
      */
     protected function configBackUrl(string $referer, string $tab): string

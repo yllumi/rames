@@ -22,7 +22,7 @@ use Throwable;
 final class SchemaMigrations
 {
     /** Versi skema terakhir yang dikenal. */
-    public const LATEST = 7;
+    public const LATEST = 8;
 
     /**
      * Daftar migrasi berversi. Kunci = nomor versi (menaik), nilai = callable.
@@ -239,6 +239,18 @@ final class SchemaMigrations
                     self::ensure($pdo, 'billing', $collection);
                 }
             },
+            8 => static function (PDO $pdo): void {
+                // Konfigurasi repo restic migrasi kini **global** (satu repo
+                // untuk semua server agent). Tabel store `restic_migration`
+                // dibuat untuk DB lama, lalu nilai lama dari dokumen server
+                // (`servers.restic`) dipindahkan ke dokumen global id
+                // `migration` dan key `restic` dihapus dari semua dokumen
+                // server supaya rahasia hanya hidup di satu tempat. Idempoten.
+                foreach (self::storeDefinitions()['restic_migration'] as $collection) {
+                    self::ensure($pdo, 'restic_migration', $collection);
+                }
+                self::migrateServerResticToGlobal($pdo);
+            },
         ];
     }
 
@@ -334,6 +346,12 @@ final class SchemaMigrations
             // ber-id `branding`; hanya nama berkas logo yang disimpan.
             'branding' => [
                 ['table' => 'settings', 'path' => '', 'idField' => 'id', 'columns' => ['name']],
+            ],
+            // Konfigurasi repo restic migrasi global (satu untuk semua server
+            // agent): satu dokumen tunggal ber-id `migration` di tabel
+            // `restic_migration_settings`.
+            'restic_migration' => [
+                ['table' => 'settings', 'path' => '', 'idField' => 'id', 'columns' => []],
             ],
         ];
     }
@@ -476,6 +494,96 @@ final class SchemaMigrations
             }
 
             $update->execute([$serverId, $encoded, (string) $row['id']]);
+        }
+    }
+
+    /**
+     * Pindahkan konfigurasi restic repo migrasi lama (`servers.restic`) ke
+     * dokumen global `restic_migration_settings` id `migration`, lalu hapus
+     * key `restic` dari semua dokumen server.
+     *
+     * Hanya baris server pertama yang punya `restic.repository` non-kosong
+     * yang disalin (repo migrasi wajib sama untuk semua server); bila dokumen
+     * global sudah ada, isinya tidak ditimpa. Semua penulisan lewat prepared
+     * statement + binding.
+     */
+    private static function migrateServerResticToGlobal(PDO $pdo): void
+    {
+        $serverTable = self::tableName('servers', 'servers');
+        $settingsTable = self::tableName('restic_migration', 'settings');
+        if (!self::tableExists($pdo, $serverTable) || !self::tableExists($pdo, $settingsTable)) {
+            return;
+        }
+
+        $docId = 'migration';
+        $probe = $pdo->prepare('SELECT 1 FROM "' . $settingsTable . '" WHERE "id" = ? LIMIT 1');
+        $probe->execute([$docId]);
+        $globalExists = $probe->fetchColumn() !== false;
+
+        $rows = $pdo->query(
+            'SELECT "id", "data" FROM "' . $serverTable . '" ORDER BY "ord" ASC'
+        )->fetchAll(PDO::FETCH_ASSOC);
+
+        $now = date('c');
+
+        if (!$globalExists) {
+            foreach ($rows as $row) {
+                $doc = json_decode((string) $row['data']);
+                if (!$doc instanceof \stdClass || !isset($doc->restic) || !$doc->restic instanceof \stdClass) {
+                    continue;
+                }
+                $restic = $doc->restic;
+                $read = static function (string $key) use ($restic): string {
+                    return isset($restic->{$key}) && is_scalar($restic->{$key})
+                        ? trim((string) $restic->{$key})
+                        : '';
+                };
+                $repository = $read('repository');
+                if ($repository === '') {
+                    continue;
+                }
+                $updatedAt = $read('updated_at');
+                $global = [
+                    'id' => $docId,
+                    'repository' => $repository,
+                    'region' => $read('region'),
+                    'access_key_id' => $read('access_key_id'),
+                    'secret_access_key' => $read('secret_access_key'),
+                    'passphrase' => $read('passphrase'),
+                    'updated_at' => $updatedAt !== '' ? $updatedAt : $now,
+                ];
+                $encoded = json_encode(
+                    $global,
+                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION
+                );
+                if ($encoded !== false) {
+                    $insert = $pdo->prepare(
+                        'INSERT INTO "' . $settingsTable . '" ("id", "ord", "data", "updated_at") '
+                        . 'VALUES (?, ?, ?, ?)'
+                    );
+                    $insert->execute([$docId, 0, $encoded, (string) $global['updated_at']]);
+                }
+                break;
+            }
+        }
+
+        $update = $pdo->prepare(
+            'UPDATE "' . $serverTable . '" SET "data" = ?, "updated_at" = ? WHERE "id" = ?'
+        );
+        foreach ($rows as $row) {
+            $doc = json_decode((string) $row['data']);
+            if (!$doc instanceof \stdClass || !property_exists($doc, 'restic')) {
+                continue;
+            }
+            unset($doc->restic);
+            $encoded = json_encode(
+                $doc,
+                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION
+            );
+            if ($encoded === false) {
+                continue;
+            }
+            $update->execute([$encoded, $now, (string) $row['id']]);
         }
     }
 

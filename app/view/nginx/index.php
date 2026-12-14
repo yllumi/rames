@@ -6,9 +6,10 @@ $breadcrumbs = [
 ];
 
 // ---------------------------------------------------------------------------
-// Halaman Config = empat tab: **Update Rames** (self-update dashboard),
+// Halaman Config = lima tab: **Update Rames** (self-update dashboard),
 // **Nginx** (status + reload nginx host), **Template** (katalog template app +
-// tarik image), **Branding** (nama & logo dashboard — rebranding). Shell halaman
+// tarik image), **Restic & S3** (repo migrasi global untuk semua server agent),
+// dan **Branding** (nama & logo dashboard — rebranding). Shell halaman
 // (page-head + nav tab + include partial tab + modal konfirmasi + skrip) ada di
 // sini; isi tiap tab di `partials/tab-*.php`.
 //
@@ -16,9 +17,13 @@ $breadcrumbs = [
 // divalidasi whitelist di sana) supaya refresh/berbagi tautan mendarat di tab
 // yang sama; saat tab diklik, skrip di bawah memperbarui URL tanpa reload.
 // View TIDAK membaca request sendiri; fallback `update` menjaga render tanpa
-// controller (smoke) tetap utuh tanpa menduplikasi daftar tab.
+// controller (smoke) tetap utuh tanpa menduplikasi daftar tab. Tab Restic & S3
+// dirender hanya bila daftar `$tabs` dari controller memuatnya (kompatibel
+// dengan pemanggil lama yang belum mengirim tab itu).
 // ---------------------------------------------------------------------------
-$tab = is_string($tab ?? null) && in_array($tab, (array) ($tabs ?? []), true) ? $tab : 'update';
+$tabList = is_array($tabs ?? null) ? $tabs : [];
+$tab = is_string($tab ?? null) && in_array($tab, $tabList, true) ? $tab : 'update';
+$hasResticTab = in_array('restic', $tabList, true);
 
 // $templates/$pull = kontrak NginxController::index(); normalisasi defensif agar
 // partial tab tidak pernah mengakses array pada null.
@@ -36,20 +41,22 @@ $phpVersion = trim((string) ($php_version ?? PHP_VERSION));
       <span class="badge text-bg-light border mono fw-normal align-middle"
             title="Versi PHP yang menjalankan dashboard ini (PHP_VERSION pada worker Webman)">PHP <?= e($phpVersion) ?></span><?php $__infoTarget = 'config-info'; include app_path() . '/view/partials/page-info-button.php'; ?>
     </h1>
-    <p class="text-muted mb-0">Update dashboard, Nginx host, katalog template, dan branding.</p>
+    <p class="text-muted mb-0">Update dashboard, Nginx host, katalog template, repo migrasi, dan branding.</p>
   </div>
 </div>
 
 <?php // Penjelasan panjang dipindah ke modal "Tentang halaman ini" (judul cukup satu baris). ?>
 <?php ob_start(); ?>
   <p class="text-muted mb-0">
-    Konfigurasi host &amp; katalog app dalam empat tab:
+    Konfigurasi host &amp; katalog app dalam lima tab:
     <strong>Update Rames</strong> — self-update dashboard,
     <strong>Nginx</strong> — status &amp; reload <strong>Nginx host</strong> (berlaku global untuk semua
     app; reload dijalankan lewat helper container via Docker socket — validasi
     <span class="mono">nginx -t</span> lalu reload tanpa downtime),
     <strong>Template</strong> — katalog template app siap-pakai beserta tombol tarik image
-    (<span class="mono">docker pull</span>), dan
+    (<span class="mono">docker pull</span>),
+    <strong>Restic &amp; S3</strong> — repo migrasi global untuk semua server agent (kredensial dicek
+    &amp; repo di-init saat disimpan), dan
     <strong>Branding</strong> — nama &amp; logo dashboard (default <strong>Rames</strong>).
   </p>
 <?php $__infoHtml = (string) ob_get_clean(); $__infoId = 'config-info'; $__infoTitle = 'Tentang Config'; ?>
@@ -71,6 +78,13 @@ $phpVersion = trim((string) ($php_version ?? PHP_VERSION));
             data-bs-target="#pane-template" data-tab="template" type="button" role="tab"
             aria-controls="pane-template" aria-selected="<?= $tab === 'template' ? 'true' : 'false' ?>">Template<?php if ($templates !== []): ?> <span class="badge text-bg-secondary"><?= count($templates) ?></span><?php endif; ?></button>
   </li>
+  <?php if ($hasResticTab): ?>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link<?= $tab === 'restic' ? ' active' : '' ?>" id="config-tab-restic" data-bs-toggle="tab"
+            data-bs-target="#pane-restic" data-tab="restic" type="button" role="tab"
+            aria-controls="pane-restic" aria-selected="<?= $tab === 'restic' ? 'true' : 'false' ?>">Restic &amp; S3</button>
+  </li>
+  <?php endif; ?>
   <li class="nav-item" role="presentation">
     <button class="nav-link<?= $tab === 'branding' ? ' active' : '' ?>" id="config-tab-branding" data-bs-toggle="tab"
             data-bs-target="#pane-branding" data-tab="branding" type="button" role="tab"
@@ -91,6 +105,12 @@ $phpVersion = trim((string) ($php_version ?? PHP_VERSION));
        aria-labelledby="config-tab-template" tabindex="0">
     <?php include app_path() . '/view/nginx/partials/tab-templates.php'; ?>
   </div>
+  <?php if ($hasResticTab): ?>
+  <div class="tab-pane fade<?= $tab === 'restic' ? ' show active' : '' ?>" id="pane-restic" role="tabpanel"
+       aria-labelledby="config-tab-restic" tabindex="0">
+    <?php include app_path() . '/view/nginx/partials/tab-restic.php'; ?>
+  </div>
+  <?php endif; ?>
   <div class="tab-pane fade<?= $tab === 'branding' ? ' show active' : '' ?>" id="pane-branding" role="tabpanel"
        aria-labelledby="config-tab-branding" tabindex="0">
     <?php include app_path() . '/view/nginx/partials/tab-branding.php'; ?>

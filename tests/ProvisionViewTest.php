@@ -226,6 +226,27 @@ class ProvisionViewTest extends TestCase
         $this->assertNoSecretLeak($html);
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testProvisionFormNoLongerRendersResticMigrationFields(): void
+    {
+        $html = $this->renderView('server/provision.php', $this->payload());
+
+        foreach ([
+            'name="restic_repository"',
+            'name="restic_region"',
+            'name="restic_access_key_id"',
+            'name="restic_s3_access_key"',
+            'name="restic_passphrase"',
+        ] as $field) {
+            $this->assertStringNotContainsString($field, $html, 'Field restic lama tidak boleh ada di provisioning: ' . $field);
+        }
+        $this->assertStringNotContainsString('Restic &amp; S3', $html);
+        $this->assertStringNotContainsString('provision-restic-', $html);
+
+        $this->assertNoSecretLeak($html);
+    }
+
     // ------------------------------------------------------------------
     // (v) render defensif
     // ------------------------------------------------------------------

@@ -11,16 +11,15 @@ use app\library\Auth\ServerAccess;
 use app\library\Deploy\AgentDeployer;
 use app\library\Deploy\ServerResolver;
 use app\library\Docker\DockerHostService;
-use app\library\Relocate\ServerResticConfig;
 use app\library\Server\ServerAgentUpdate;
 use app\library\Server\ServerAgentUpdateStatus;
+use app\library\Server\ServerBackupResticConfig;
 use app\library\Server\ServerConnectionProbe;
 use app\library\Server\ServerDockerHostInput;
 use app\library\Server\ServerDockerHostResponses;
 use app\library\Server\ServerPayload;
 use app\library\Server\ServerPostSaveSync;
 use app\library\Server\ServerRegistration;
-use app\library\Server\ServerResticAction;
 use app\library\Server\ServerSyncRecorder;
 use app\library\Storage\ServerStore;
 use RuntimeException;
@@ -33,15 +32,17 @@ use Webman\Http\Response;
  *
  * Logika ada di `app\library\Server` ({@see ServerPayload}, {@see ServerRegistration},
  * {@see ServerSyncRecorder}, {@see ServerPostSaveSync}, {@see ServerConnectionProbe},
- * {@see ServerResticAction}, {@see ServerDockerHostInput}/{@see ServerDockerHostResponses},
+ * {@see ServerBackupResticConfig}, {@see ServerDockerHostInput}/{@see ServerDockerHostResponses},
  * {@see ServerAgentUpdate}/{@see ServerAgentUpdateStatus}); validasi tetap milik
  * {@see ServerResolver}, penyimpanan {@see ServerStore}, agent {@see AgentClient}.
+ * Konfigurasi repo restic migrasi bersifat global di control plane dan dikelola
+ * dari halaman Config (`NginxController`, tab `restic`).
  *
  * Invarian: **non-admin ⇒ 404** (bukan 403); **otorisasi SEBELUM efek samping**;
  * server lokal hanya boleh dilihat; tanpa state lintas-request; token/PEM tidak
  * pernah masuk log, flash, atau payload. Seam pengujian (`currentUser()`,
  * `flash()`, `renderView()`, `agentClient()`, `pinMaterializer()`,
- * `dockerHostService()`, `agentDeployerForServer()`, `resticSync()`,
+ * `dockerHostService()`, `agentDeployerForServer()`, `backupResticSync()`,
  * `agentSettingsSync()`) tidak berubah nama/signature.
  */
 class ServerController
@@ -127,8 +128,10 @@ class ServerController
     /**
      * `POST /servers/{id}` — perbarui server (agent: semua field; lokal: hanya
      * `domain`/`notes`/`rates`, lihat {@see ServerResolver::validateLocal()}).
-     * Agent settings/restic yang dikirim langsung didorong ke agent; gagal dorong
-     * = peringatan, bukan kegagalan simpan.
+     * Agent settings yang dikirim langsung didorong ke agent; gagal dorong =
+     * peringatan, bukan kegagalan simpan. Backup restic per server bersifat
+     * **fail-fast**: kredensial dicek + repo di-init di agent SEBELUM baris
+     * ditulis; gagal ⇒ simpan dibatalkan & form menampilkan error.
      */
     public function update(Request $request, string $id): Response
     {
@@ -150,7 +153,21 @@ class ServerController
             return redirect('/servers/' . ServerStore::LOCAL_ID);
         }
 
-        $saved = $this->registration()->update($id, $server, $input);
+        $backupResult = null;
+        $saved = $this->registration()->update(
+            $id,
+            $server,
+            $input,
+            function (array $candidate, array $config) use (&$backupResult): void {
+                $result = $this->backupResticSync($candidate, $config);
+                if (!$result['ok']) {
+                    throw new RuntimeException(
+                        'Gagal memeriksa/menginisialisasi repo backup volume di agent: ' . $result['error']
+                    );
+                }
+                $backupResult = $result;
+            }
+        );
         if (!$saved['ok']) {
             return $this->invalidForm($request, $saved['input'], true, $saved['error'], $saved['has_token']);
         }
@@ -159,63 +176,33 @@ class ServerController
             $id,
             $server,
             $saved['settings'],
-            $saved['restic'],
-            fn (array $doc, bool $allow): array => $this->agentSettingsSync($doc, $allow),
-            fn (array $doc, array $config, string $action): array => $this->resticSync($doc, $config, $action)
+            fn (array $doc, bool $allow): array => $this->agentSettingsSync($doc, $allow)
         );
 
-        $this->flash('success', sprintf('Server "%s" diperbarui.', $saved['name']) . $warning);
+        $message = sprintf('Server "%s" diperbarui.', $saved['name']);
+        if (is_array($backupResult)) {
+            $snapshots = $backupResult['snapshots'] ?? null;
+            $message .= $snapshots !== null
+                ? sprintf(' Repo backup volume siap (%d snapshot).', (int) $snapshots)
+                : ' Repo backup volume siap.';
+        }
+
+        $this->flash('success', $message . $warning);
 
         return redirect('/servers');
     }
 
-    /** `POST /servers/{id}/restic/test` — terapkan konfigurasi restic lalu probe repo. */
-    public function resticTest(Request $request, string $id): Response
-    {
-        return $this->resticAction($request, $id, 'status');
-    }
-
-    /** `POST /servers/{id}/restic/init` — terapkan konfigurasi lalu `restic init` (idempoten). */
-    public function resticInit(Request $request, string $id): Response
-    {
-        return $this->resticAction($request, $id, 'init');
-    }
-
     /**
-     * Aksi repo restic (uji/init) server agent: keputusan & bentuk JSON di
-     * {@see ServerResticAction}; seam sinkronisasi tetap milik controller.
-     */
-    private function resticAction(Request $request, string $id, string $action): Response
-    {
-        $server = $this->managedServer($request, $id);
-        if ($server instanceof Response) {
-            return $server;
-        }
-
-        $restic = new ServerResticAction();
-        $rejected = $restic->precheck($server);
-        if ($rejected !== null) {
-            return json($rejected[1])->withStatus($rejected[0]);
-        }
-
-        $result = $this->resticSync($server, $restic->config($server), $action);
-        $this->recorder()->recordResticSync($id, $result);
-
-        [$status, $body] = $restic->result($result, $this->servers()->find($id)['restic'] ?? $restic->config($server));
-
-        return json($body)->withStatus($status);
-    }
-
-    /**
-     * Dorong konfigurasi restic ke agent (seam uji: tanpa jaringan nyata).
+     * Terapkan konfigurasi backup restic per server ke agent (seam uji: tanpa
+     * jaringan nyata).
      *
      * @param array<string,mixed> $server
      * @param array<string,mixed> $config
      * @return array{ok:bool,error:string,action:string,repository:string,snapshots:?int}
      */
-    protected function resticSync(array $server, array $config, string $action = 'status'): array
+    protected function backupResticSync(array $server, array $config): array
     {
-        return ServerResticConfig::sync($server, $config, $action);
+        return ServerBackupResticConfig::sync($server, $config);
     }
 
     /**

@@ -213,28 +213,11 @@ class ProvisionController
 
         $jobId = (string) ($job['id'] ?? '');
 
-        // Konfigurasi restic opsional: ditulis ke berkas sementara 0600 (BUKAN
-        // ke rekaman job) lalu dibaca worker setelah server terdaftar; worker
-        // menghapusnya di blok `finally`. Rahasia tidak pernah masuk store job.
-        $resticFile = '';
-        if (is_array($input['restic'] ?? null)) {
-            try {
-                $resticFile = $this->writeResticTemp((string) $jobId, $input['restic']);
-            } catch (Throwable $e) {
-                $this->markError($jobId, 'Konfigurasi restic tidak bisa disiapkan: ' . $e->getMessage());
-
-                return $this->jsonError('Konfigurasi restic tidak bisa disiapkan: ' . $e->getMessage());
-            }
-        }
-
         $pid = 0;
         try {
             $env = ['RAMES_PROVISION_JOB_ID' => $jobId];
             if (!empty($input['update_allow_root'])) {
                 $env['RAMES_PROVISION_UPDATE_ALLOW_ROOT'] = '1';
-            }
-            if ($resticFile !== '') {
-                $env['RAMES_PROVISION_RESTIC_FILE'] = $resticFile;
             }
             $spawned = $this->spawnWorker(
                 [PHP_BINARY, base_path() . '/cli/provision.php', $jobId],
@@ -246,9 +229,6 @@ class ProvisionController
         }
 
         if (!$spawned) {
-            if ($resticFile !== '') {
-                @unlink($resticFile);
-            }
             $message = 'Worker provisioning tidak bisa dijalankan di control plane ini'
                 . ' (pcntl tidak tersedia atau fork gagal). Job ditandai gagal; periksa log server.';
             $this->markError($jobId, $message);
@@ -721,44 +701,6 @@ class ProvisionController
      * @param array<int,string>    $argv
      * @param array<string,string> $env
      */
-    /**
-     * Tulis konfigurasi restic ke berkas sementara 0600 (dibaca worker lalu
-     * dihapus). Format `KEY=value` baris tunggal; tidak ada nilai yang dicetak.
-     *
-     * @param array<string,mixed> $config
-     */
-    private function writeResticTemp(string $jobId, array $config): string
-    {
-        $dir = runtime_path('provision');
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-            throw new RuntimeException('Direktori sementara provisioning tidak bisa dibuat.');
-        }
-
-        $path = $dir . '/restic-' . preg_replace('/[^A-Za-z0-9_-]/', '', $jobId) . '.env';
-        $content = implode("\n", [
-            'RESTIC_MIGRATION_REPOSITORY=' . (string) ($config['repository'] ?? ''),
-            'AWS_DEFAULT_REGION=' . (string) ($config['region'] ?? ''),
-            'AWS_ACCESS_KEY_ID=' . (string) ($config['access_key_id'] ?? ''),
-            'AWS_SECRET_ACCESS_KEY=' . (string) ($config['secret_access_key'] ?? ''),
-            'RESTIC_MIGRATION_PASSPHRASE=' . (string) ($config['passphrase'] ?? ''),
-        ]) . "\n";
-
-        $handle = @fopen($path, 'w');
-        if ($handle === false) {
-            throw new RuntimeException('Berkas sementara restic tidak bisa ditulis.');
-        }
-        try {
-            @chmod($path, 0600);
-            if (@fwrite($handle, $content) !== strlen($content)) {
-                throw new RuntimeException('Berkas sementara restic tidak bisa ditulis penuh.');
-            }
-        } finally {
-            @fclose($handle);
-        }
-
-        return $path;
-    }
-
     protected function spawnWorker(array $argv, ?int &$pid = null, array $env = []): bool
     {
         return DetachedWorker::spawn($argv, $pid, $env);

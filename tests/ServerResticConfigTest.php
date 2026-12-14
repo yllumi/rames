@@ -12,7 +12,7 @@ if (!defined('BASE_PATH')) {
 }
 
 /**
- * Gabungan input form restic per server (`servers.restic`): field rahasia
+ * Gabungan input form restic migrasi **global** (control plane): field rahasia
  * kosong = pertahankan, `restic_clear` = hapus, dan server lokal tidak pernah
  * didorong ke agent.
  */
@@ -98,6 +98,16 @@ class ServerResticConfigTest extends TestCase
 
         $this->assertFalse($result['ok']);
         $this->assertStringContainsString('Server lokal', $result['error']);
+    }
+
+    public function testSyncDefaultsToInitAction(): void
+    {
+        $result = ServerResticConfig::sync(
+            ['id' => 'local', 'kind' => 'local'],
+            ['repository' => 's3:https://x.test/a', 'passphrase' => 'p']
+        );
+
+        $this->assertSame('init', $result['action'], 'default aksi repo migrasi = init (idempoten + probe)');
     }
 
     public function testSyncRequiresCompleteConfig(): void

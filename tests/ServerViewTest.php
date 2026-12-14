@@ -379,17 +379,18 @@ class ServerViewTest extends TestCase
     }
 
     // ------------------------------------------------------------------
-    // (ix) panel Restic & S3 (view `form.php`)
+    // (ix) panel backup volume restic per server agent (view `form.php`)
     // ------------------------------------------------------------------
 
     /**
-     * Panel restic dirender untuk server agent (create & edit), dengan nilai
-     * rahasia **tidak pernah** masuk HTML: hanya penanda "tersimpan" dan repo
-     * aktif. Server lokal tidak menampilkan panel (konfigurasinya dari .env).
+     * Panel backup volume restic hanya dirender di form EDIT server agent:
+     * field `backup_restic_*`, ringkasan repo aktif + fingerprint + status
+     * sinkron, tanpa nilai rahasia mentah, tanpa checkbox clear, dan tanpa
+     * panel repo migrasi lama (repo migrasi kini global di halaman Config).
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testFormResticPanelNeverRendersSecretValues(): void
+    public function testFormBackupResticPanelRendersForEditAgentWithoutSecretValues(): void
     {
         $server = [
             'id' => 'vps-jakarta',
@@ -402,8 +403,8 @@ class ServerViewTest extends TestCase
             'tls_fingerprint' => self::SAMPLE_PIN,
             'domain' => 'contoh2.id',
             'port_range' => ['start' => 31000, 'end' => 31999],
-            'restic' => [
-                'repository' => 's3:https://s3.example.test/rames/migration',
+            'backup_restic' => [
+                'repository' => 's3:https://s3.example.test/rames/backup-volume',
                 'region' => 'sg-sgp-1',
                 'has_access_key' => true,
                 'has_secret_key' => true,
@@ -412,7 +413,11 @@ class ServerViewTest extends TestCase
                 'passphrase_fingerprint' => 'efgh5678',
                 'updated_at' => '2026-01-01T00:00:00+00:00',
                 'synced_at' => '2026-01-01T00:05:00+00:00',
-                'sync_error' => '',
+                'sync_error' => 'koneksi agent ditolak',
+                // Nilai mentah (seandainya ikut terkirim) tidak boleh dirender.
+                'access_key_id' => 'AKIA_RAHASIA_CONTOH',
+                'secret_access_key' => 'KUNCI_RAHASIA_CONTOH',
+                'passphrase' => 'PASSPHRASE_RAHASIA_CONTOH',
             ],
         ];
 
@@ -425,28 +430,71 @@ class ServerViewTest extends TestCase
 
         self::assertStringContainsString('id="server-agent-settings-panel"', $html);
         self::assertStringContainsString('name="agent_update_allow_root"', $html);
-        self::assertStringContainsString('id="server-restic-panel"', $html);
-        self::assertStringContainsString('name="restic_repository"', $html);
-        self::assertStringContainsString('s3:https://s3.example.test/rames/migration', $html);
-        self::assertStringContainsString('id="restic-test-btn"', $html);
-        self::assertStringContainsString('id="restic-init-btn"', $html);
-        self::assertStringContainsString('name="restic_clear"', $html);
+        self::assertStringContainsString('id="server-backup-restic-panel"', $html);
+        foreach ([
+            'backup_restic_repository',
+            'backup_restic_region',
+            'backup_restic_access_key_id',
+            'backup_restic_s3_access_key',
+            'backup_restic_passphrase',
+        ] as $field) {
+            self::assertStringContainsString('name="' . $field . '"', $html, 'Field panel backup hilang: ' . $field);
+        }
+
+        // Ringkasan publik: repo aktif, fingerprint, status, pesan galat sinkron.
+        self::assertStringContainsString('s3:https://s3.example.test/rames/backup-volume', $html);
+        self::assertStringContainsString('abcd1234', $html);
+        self::assertStringContainsString('efgh5678', $html);
+        self::assertStringContainsString('2026-01-01T00:00:00+00:00', $html);
+        self::assertStringContainsString('2026-01-01T00:05:00+00:00', $html);
+        self::assertStringContainsString('koneksi agent ditolak', $html);
+        self::assertStringContainsString('tersimpan — kosongkan untuk mempertahankan', $html);
+        self::assertStringContainsString('Secret access key', $html);
+
+        // Password selalu kosong; tanpa checkbox clear; tanpa panel migrasi lama.
+        self::assertMatchesRegularExpression('/name="backup_restic_access_key_id"\s+value=""/', $html);
+        self::assertMatchesRegularExpression('/name="backup_restic_s3_access_key"\s+value=""/', $html);
+        self::assertMatchesRegularExpression('/name="backup_restic_passphrase"\s+value=""/', $html);
+        self::assertStringNotContainsString('backup_restic_clear', $html);
+        self::assertStringNotContainsString('name="restic_clear"', $html);
+        self::assertStringNotContainsString('id="server-restic-panel"', $html);
+        self::assertStringNotContainsString('name="restic_repository"', $html);
+        self::assertStringNotContainsString('id="restic-test-btn"', $html);
+        self::assertStringNotContainsString('server-restic.js', $html);
+
+        // Nilai rahasia mentah tidak boleh muncul di HTML.
+        self::assertStringNotContainsString('AKIA_RAHASIA_CONTOH', $html);
+        self::assertStringNotContainsString('KUNCI_RAHASIA_CONTOH', $html);
+        self::assertStringNotContainsString('PASSPHRASE_RAHASIA_CONTOH', $html);
+
         $this->assertNoSecretLeak($html);
     }
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function testFormResticPanelAbsentForLocalServer(): void
+    public function testFormBackupResticPanelAbsentForLocalAndCreate(): void
     {
-        $html = $this->renderView('server/form.php', [
-            'server' => array_merge($this->localRow(), []),
+        $localHtml = $this->renderView('server/form.php', [
+            'server' => $this->localRow(),
             'errors' => [],
             'isEdit' => true,
             'active' => 'servers',
         ]);
 
-        self::assertStringNotContainsString('id="server-restic-panel"', $html);
-        self::assertStringNotContainsString('id="server-agent-settings-panel"', $html);
+        self::assertStringNotContainsString('id="server-backup-restic-panel"', $localHtml);
+        self::assertStringNotContainsString('id="server-restic-panel"', $localHtml);
+        self::assertStringNotContainsString('id="server-agent-settings-panel"', $localHtml);
+
+        $createHtml = $this->renderView('server/form.php', [
+            'server' => null,
+            'errors' => [],
+            'isEdit' => false,
+            'active' => 'servers',
+        ]);
+
+        self::assertStringNotContainsString('id="server-backup-restic-panel"', $createHtml);
+        self::assertStringNotContainsString('id="server-restic-panel"', $createHtml);
+        self::assertStringNotContainsString('server-restic.js', $createHtml);
     }
 
     // ------------------------------------------------------------------

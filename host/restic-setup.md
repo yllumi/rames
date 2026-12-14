@@ -2,17 +2,36 @@
 
 Halaman ini memandu menyiapkan backup volume Docker ke object storage S3 memakai
 **restic** (inkremental + dedup + terenkripsi). Fitur ini **terpisah** dari snapshot
-basis data dashboard (SQLite, SPECS §8i) dan dari **backup state dashboard** yang
-memakai repo restic kedua (bagian 9 di bawah, SPECS §8m) — jangan mencampur
-konfigurasinya.
+basis data dashboard (SQLite, SPECS §8i), dari **backup state dashboard** yang
+memakai repo restic kedua (bagian 9 di bawah, SPECS §8m), dan dari **repo migrasi
+aplikasi antar-server** yang kini **global** dan diatur dari **Config → tab Restic
+& S3** (`/nginx?tab=restic`) — jangan mencampur konfigurasinya.
+
+> **Cara utama dari dashboard (tanpa menyunting `.env` + recreate):**
+> - **Server agent**: repo **backup volume** per server diatur di **form detail
+>   server agent** (`/servers/{id}`, panel *Backup volume — Restic & S3*). Saat
+>   disimpan, dashboard mengecek kredensial + meng-`init` repo di agent itu
+>   (fail-fast: gagal ⇒ berkas agent di-rollback dan simpan server dibatalkan).
+>   Agent menulis `secrets/agent-volume-restic.env` (0600) +
+>   `database/restic/password` (0600), dibaca ulang tiap operasi restic **tanpa
+>   recreate** dan **menang** atas env.
+> - **Repo migrasi app antar-server**: **satu repo global untuk semua server
+>   agent**, diatur sekali di **Config → Restic & S3** (`POST /nginx/restic`).
+>   Menyimpan Config mendorong konfigurasi + menjalankan `init` idempoten + probe
+>   ke semua server agent (`secrets/agent-restic.env` + `database/restic/migration-password`).
+> - **Dashboard lokal & fallback env manual** (bagian 2–5 di bawah) tetap
+>   didukung untuk repo volume dashboard (`RESTIC_REPOSITORY`) dan sebagai
+>   fallback bila konfigurasi dashboard tidak dipakai.
 
 > **Penting — ada DUA rahasia berbeda (jangan tertukar):**
-> 1. **Kredensial S3** (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) — di `.env`.
+> 1. **Kredensial S3** (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) — di `.env`
+>    (dashboard lokal/fallback) atau di form dashboard (agent).
 > 2. **Passphrase restic** — kunci enkripsi isi repo, disimpan di **file**
 >    `database/restic/password`. **Bila passphrase ini hilang, semua backup tidak
 >    bisa dipulihkan.**
 >
-> Repo **state dashboard** (bagian 9) memakai passphrase **ketiga** yang terpisah.
+> Repo **state dashboard** (bagian 9) dan **repo migrasi** memakai passphrase
+> **terpisah**.
 
 ---
 
@@ -32,7 +51,12 @@ konfigurasinya.
   `s3:ListBucket`, `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:GetBucketLocation`.
 - Tentukan **prefix** untuk repo (mis. `rames`).
 
-## 2. Isi variabel di `.env`
+## 2. Isi variabel di `.env` (dashboard lokal / fallback manual)
+
+> Untuk **server agent**, konfigurasi repo volume sebaiknya diisi dari **detail
+> server** di dashboard (lihat catatan di atas) — nilai ditulis ke
+> `secrets/agent-volume-restic.env` dan berlaku tanpa recreate. Langkah `.env`
+> di bawah dipakai untuk dashboard lokal atau bila memilih env fallback.
 
 Tambahkan (contoh; ganti sesuai provider/region Anda):
 
@@ -71,7 +95,12 @@ docker exec rames-webman sh -c 'echo "$RESTIC_REPOSITORY | $AWS_DEFAULT_REGION |
 
 ## 5. Inisialisasi repo restic (sekali saja)
 
-Repo harus di-`init` sebelum dipakai (tidak dilakukan otomatis):
+> Repo backup volume **server agent** di-`init` **otomatis** (idempoten) saat form
+> detail server disimpan; repo migrasi global di-`init` di semua agent saat
+> **Config → Restic & S3** disimpan. Langkah manual di bawah hanya untuk dashboard
+> lokal atau fallback env.
+
+Repo harus di-`init` sebelum dipakai:
 
 ```bash
 docker exec -w "$PWD" rames-webman sh -c \
@@ -149,8 +178,9 @@ migrate otomatis **belum ada** (fase 3+).
 | Gejala | Sebab | Solusi |
 |---|---|---|
 | Halaman Backup macet di **"Memuat …"** | Halaman memuat dari **cache**; data live hanya saat run/Segarkan | Klik **Segarkan status** (admin) atau tunggu run berikutnya |
-| `Access Denied` pada `Stat(<config/>)` | Kredensial salah/region salah, atau env-file berkutip (bug lama) | Pastikan `AWS_*` benar & tanpa kutip; jalankan ulang `docker compose up -d` |
-| `Fatal: unable to open config file … repository does not exist` | Repo belum di-`init` | Jalankan langkah **5** (`restic init`) |
+| `Access Denied` pada `Stat(<config/>)` | Kredensial salah/region salah, atau env-file berkutip (bug lama) | Perbaiki kredensial di detail server (agent) / Config → Restic & S3 (migrasi), atau `AWS_*` di `.env` tanpa kutip lalu `docker compose up -d` (dashboard lokal/fallback) |
+| `Fatal: unable to open config file … repository does not exist` | Repo belum di-`init` | Simpan ulang detail server (volume agent) / Config → Restic & S3 (migrasi) agar `init` otomatis dijalankan, atau jalankan langkah **5** (`restic init`) untuk dashboard lokal/fallback |
+| Simpan form server gagal: "Gagal memeriksa/menginisialisasi repo backup volume di agent" | Repo backup volume agent tidak dapat dijangkau/di-`init` dengan kredensial itu | Perbaiki repository/region/kredensial di panel *Backup volume* (agent), pastikan repo berbeda dari repo migrasi, lalu simpan ulang — simpan server dibatalkan sampai repo siap |
 | `restic: not found` di dalam container | Image belum memuat restic | Rebuild: `docker compose up -d --build` |
 | `Export gagal (exit 127): sh: --host=... not found` | Volume non-DB keliru terdeteksi sebagai container DB | Sudah diperbaiki (deteksi sadar-kapabilitas) — perbarui kode & **Segarkan status** |
 | Helper restic gagal resolve endpoint S3 | Helper `docker run` tak mewarisi DNS dashboard | Pastikan blok `dns:` di service dashboard tetap ada |

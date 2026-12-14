@@ -677,6 +677,72 @@ class AgentDeployerTest extends TestCase
         }
     }
 
+    /**
+     * Konfigurasi backup volume memakai endpoint **khusus volume** (bukan
+     * `kind=volume` di endpoint migrasi) agar agen lama 404 tanpa efek samping.
+     */
+    public function testVolumeBackupRepoConfigUsesDedicatedEndpoint(): void
+    {
+        $handler = new AgentDeployerFakeHandler();
+        $handler->reply(200, (string) json_encode([
+            'code' => 0,
+            'config' => ['repository' => 's3:https://s3.example.test/rames/volume', 'has_passphrase' => true],
+            'action' => 'init',
+            'repository' => 's3:https://s3.example.test/rames/volume',
+            'snapshots' => 2,
+        ]));
+
+        $result = $this->deployer($handler)->applyVolumeBackupRepo([
+            'repository' => 's3:https://s3.example.test/rames/volume',
+            'passphrase' => 'rahasia',
+        ]);
+
+        $this->assertSame(1, $handler->count());
+        $this->assertSame('POST', $handler->call(0)['method']);
+        $this->assertSame('/system/volume-restic-config', $handler->call(0)['path']);
+        $body = $handler->jsonBody(0);
+        $this->assertArrayNotHasKey('kind', $body);
+        $this->assertSame('s3:https://s3.example.test/rames/volume', $body['repository'] ?? null);
+        $this->assertSame('init', $result['action']);
+        $this->assertSame(2, $result['snapshots']);
+    }
+
+    public function testVolumeBackupRepoActionUsesDedicatedEndpoint(): void
+    {
+        $handler = new AgentDeployerFakeHandler();
+        $handler->reply(200, (string) json_encode([
+            'code' => 0,
+            'action' => 'status',
+            'repository' => 's3:https://s3.example.test/rames/volume',
+            'snapshots' => 7,
+        ]));
+
+        $result = $this->deployer($handler)->volumeBackupRepoAction('status');
+
+        $this->assertSame(1, $handler->count());
+        $this->assertSame('/system/volume-restic-repo', $handler->call(0)['path']);
+        $this->assertSame(['action' => 'status'], $handler->jsonBody(0));
+        $this->assertSame(7, $result['snapshots']);
+    }
+
+    public function testVolumeBackupRepoOnOldAgentBecomesUnsupportedWithActionableMessage(): void
+    {
+        $handler = new AgentDeployerFakeHandler();
+        $handler->reply(404, (string) json_encode(['code' => 1, 'error' => 'Endpoint tidak ada.']));
+
+        try {
+            $this->deployer($handler)->applyVolumeBackupRepo([
+                'repository' => 's3:https://s3.example.test/rames/volume',
+            ]);
+            $this->fail('404 pada endpoint volume harus menjadi AgentError::unsupported');
+        } catch (AgentError $e) {
+            $this->assertSame(AgentError::UNSUPPORTED, $e->reason);
+            $this->assertStringContainsString('/system/volume-restic-config', $e->getMessage());
+            $this->assertStringContainsString('volume restic', $e->getMessage());
+            $this->assertStringContainsString('Perbarui agen', $e->getMessage());
+        }
+    }
+
     /** Bentuk respons di luar kontrak ⇒ `AgentError`, bukan array kosong diam-diam. */
     public function testAppServicesRejectsMalformedPayload(): void
     {

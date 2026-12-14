@@ -224,6 +224,11 @@ if ($ramesMode === 'agent') {
         // container. `action=status|init` memprobe/menginisialisasi repo.
         Route::post('/system/restic-config', [AgentResticController::class, 'store']);
         Route::post('/system/restic-repo', [AgentResticController::class, 'repo']);
+        // Endpoint khusus repo backup volume: agen lama yang belum mengenal
+        // route ini menjawab 404 (tanpa menulis konfigurasi volume ke berkas
+        // migrasi `secrets/agent-restic.env`).
+        Route::post('/system/volume-restic-config', [AgentResticController::class, 'storeVolume']);
+        Route::post('/system/volume-restic-repo', [AgentResticController::class, 'repoVolume']);
         // Pengaturan runtime agent yang dikelola dashboard (mis.
         // `UPDATE_ALLOW_ROOT` untuk self-update pada instalasi root) — ditulis
         // ke `secrets/agent-settings.env` dan dibaca ulang tiap preflight.
@@ -449,6 +454,10 @@ Route::get('/nginx/templates/pull/status', [NginxController::class, 'pullStatus'
 Route::post('/nginx/branding', [NginxController::class, 'saveBranding']);
 Route::post('/nginx/branding/reset', [NginxController::class, 'resetBranding']);
 
+// Konfigurasi repo restic migrasi global (tab Restic di halaman Config — satu
+// repo untuk semua server agent): admin-only (non-admin ⇒ 404), wajib CSRF.
+Route::post('/nginx/restic', [NginxController::class, 'saveRestic']);
+
 // Domain & SSL (global, di luar app; fase 1 server lokal).
 // `GET /domains` (tabel "Semua Domain": app + parkir) terbuka untuk semua user
 // login — baris app disaring `AppAccess::visible()`, tombol mengikuti ability
@@ -514,11 +523,6 @@ Route::post('/servers/{id}/delete', [ServerController::class, 'delete']);
 Route::post('/servers/{id}/test', [ServerController::class, 'testConnection']);
 // Perbarui agen di server itu (JSON; job async `self_update` dijalankan DI agen,
 // dengan gerbang versi/kapabilitas sebelum efek samping) — F4 lanjutan.
-// Terapkan konfigurasi S3/restic (repo migrasi) ke agent lalu uji / inisialisasi
-// repo. Admin-only (non-admin ⇒ 404); server lokal ditolak 422 (konfigurasinya
-// dari .env dashboard).
-Route::post('/servers/{id}/restic/test', [ServerController::class, 'resticTest']);
-Route::post('/servers/{id}/restic/init', [ServerController::class, 'resticInit']);
 Route::post('/servers/{id}/agent-update', [ServerController::class, 'agentUpdate']);
 // Polling status job update agen (JSON, admin-only ⇒ 404 untuk non-admin): rekaman
 // job + potongan log baru dari agen, supaya kegagalan preflight di sana terlihat.
