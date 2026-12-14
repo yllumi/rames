@@ -305,10 +305,7 @@ final class BackupJobRunner
     private function pruneStaging(): array
     {
         try {
-            return (new DumpStaging($this->dumper->stagingRoot()))->prune(
-                (int) config('deploy.volume_backup_dump_keep', DumpStaging::DEFAULT_KEEP),
-                (int) config('deploy.volume_backup_dump_max_age_days', DumpStaging::DEFAULT_MAX_AGE_SECONDS / 86400) * 86400,
-            );
+            return (new DumpStaging($this->dumper->stagingRoot()))->pruneFromConfig();
         } catch (\Throwable $e) {
             return ['removed' => 0, 'kept' => 0, 'bytes' => 0];
         }

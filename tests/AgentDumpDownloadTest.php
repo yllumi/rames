@@ -7,12 +7,22 @@ use app\controller\AgentJobController;
 use app\library\Agent\AgentClient;
 use app\library\Agent\AgentError;
 use app\library\Agent\TlsPinMaterializer;
+use app\library\Backup\BackupCatalog;
 use app\library\Backup\BackupJobRunner;
+use app\library\Backup\BackupReport;
+use app\library\Backup\BackupRunLock;
+use app\library\Backup\BackupSelection;
 use app\library\Backup\DumpRunner;
 use app\library\Backup\DumpStaging;
+use app\library\Backup\VolumeBackupService;
+use app\library\Backup\VolumeStateGuard;
+use app\library\Db\DbContainerDetector;
+use app\library\Db\DbDump;
 use app\library\Deploy\AgentDeployer;
+use app\library\Deploy\EnvManager;
 use app\library\Docker\DockerClient;
 use app\library\Storage\AppStore;
+use app\library\Support\ProcessRunner;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Response as Psr7Response;
 use PHPUnit\Framework\TestCase;
@@ -100,6 +110,103 @@ final class AgentDumpDownloadFakeDumper extends DumpRunner
             'bytes' => 9,
             'container' => $container,
         ];
+    }
+}
+
+/**
+ * `DumpRunner` tiruan untuk jalur `VolumeBackupService::run()` strategi dump:
+ * menulis berkas staging seperti `DumpRunner` asli, tetapi **mewarisi**
+ * `cleanup()`/`stagingRoot()` asli sehingga regresi "staging dihapus di
+ * `finally`" benar-benar tereproduksi.
+ */
+final class AgentDumpDownloadDumpStrategyDumper extends DumpRunner
+{
+    public function __construct(string $root)
+    {
+        parent::__construct(new AgentDumpDownloadFakeDocker(), null, null, null, $root, 5);
+    }
+
+    public function dump(string $project, array $app, string $container, string $timestamp): array
+    {
+        $dir = rtrim($this->stagingRoot(), '/') . '/' . $project . '/' . $timestamp;
+        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+            throw new RuntimeException('gagal membuat staging tiruan');
+        }
+        $file = $dir . '/demo.sql';
+        file_put_contents($file, 'DUMP-BARU');
+
+        return [
+            'dir' => $dir,
+            'file' => $file,
+            'files' => [$file],
+            'database' => 'demo',
+            'bytes' => 9,
+            'container' => $container,
+        ];
+    }
+}
+
+/** Detektor DB tiruan: semua container uji dianggap DB layak-dump. */
+final class AgentDumpDownloadDumpStrategyDetector extends DbContainerDetector
+{
+    public function __construct()
+    {
+    }
+
+    public function isDumpableForBackup(string $containerId, array $inspect): bool
+    {
+        return true;
+    }
+}
+
+/** ProcessRunner tiruan untuk restic (tanpa Docker/restic nyata). */
+final class AgentDumpDownloadFakeResticProcess extends ProcessRunner
+{
+    public function __construct(private readonly bool $failBackup = false)
+    {
+    }
+
+    public function run(array $command, ?string $cwd = null, int $timeout = 300, array $env = [], ?string $stdin = null): array
+    {
+        if (in_array('snapshots', $command, true)) {
+            return ['code' => 0, 'stdout' => '[]', 'stderr' => '', 'timedOut' => false];
+        }
+        if (in_array('backup', $command, true)) {
+            if ($this->failBackup) {
+                return ['code' => 1, 'stdout' => '', 'stderr' => 'restic gagal (uji)', 'timedOut' => false];
+            }
+            return ['code' => 0, 'stdout' => 'snapshot deadbeef saved', 'stderr' => '', 'timedOut' => false];
+        }
+
+        return ['code' => 0, 'stdout' => '{}', 'stderr' => '', 'timedOut' => false];
+    }
+}
+
+/** `DbDump` tiruan: menulis berkas parsial lalu melempar (uji pembersihan). */
+final class AgentDumpDownloadFailingDbDump extends DbDump
+{
+    public function __construct()
+    {
+    }
+
+    public function export(string $container, array $profile, ?string $db, string $outFile): array
+    {
+        file_put_contents($outFile, 'PARTIAL');
+
+        throw new RuntimeException('export gagal (uji)');
+    }
+}
+
+/** `DockerClient` tiruan dengan inspect berisi env DB (untuk `DumpRunner`). */
+final class AgentDumpDownloadInspectDockerClient extends DockerClient
+{
+    public function __construct()
+    {
+    }
+
+    public function inspectContainer(string $id): array
+    {
+        return ['Config' => ['Image' => 'mysql:8', 'Env' => ['MYSQL_ROOT_PASSWORD=pw', 'MYSQL_DATABASE=demo']]];
     }
 }
 
@@ -375,8 +482,184 @@ class AgentDumpDownloadTest extends TestCase
     }
 
     // ==================================================================
+    // (4) regresi: run backup strategi dump mempertahankan staging
+    // ==================================================================
+
+    /**
+     * Regresi bug unduh `.sql` 404 setelah `backup_run` strategi `dump`:
+     * `VolumeBackupService::run()` tidak boleh menghapus seluruh staging di
+     * `finally` — dump terbaru wajib bertahan agar `GET /backups/dump` bisa
+     * membaca via `DumpStaging::latest()`.
+     */
+    public function testVolumeDumpBackupKeepsLatestStagingForAgentDownload(): void
+    {
+        $this->configureDumpRetention(['volume_backup_dump_keep' => 5, 'volume_backup_dump_max_age_days' => 7]);
+        $apps = $this->appsFixture();
+        $docker = new AgentDumpDownloadFakeDocker();
+        $dumper = new AgentDumpDownloadDumpStrategyDumper($this->tmp . '/staging');
+        $service = $this->volumeBackupService($docker, $apps, $dumper, new AgentDumpDownloadFakeResticProcess());
+
+        $run = $service->run(['trigger' => 'manual', 'volumes' => ['demo_data']]);
+
+        $this->assertSame('ok', $run['volumes'][0]['status'], 'backup strategi dump harus sukses');
+        $latest = (new DumpStaging($this->tmp . '/staging'))->latest('demo');
+        $this->assertNotNull($latest, 'dump terbaru wajib tetap ada di staging setelah run sukses');
+        $this->assertSame('DUMP-BARU', (string) file_get_contents($latest['file']));
+
+        $runner = new BackupJobRunner($service, null, $dumper, $apps, $docker);
+        $chunk = $runner->dumpChunk('demo_data', 0, 1024);
+        $this->assertSame('DUMP-BARU', $chunk['data']);
+        $this->assertTrue($chunk['eof']);
+    }
+
+    public function testVolumeDumpBackupPrunesOldStagingAndKeepsNewest(): void
+    {
+        $this->configureDumpRetention(['volume_backup_dump_keep' => 1, 'volume_backup_dump_max_age_days' => 0]);
+        $apps = $this->appsFixture();
+        $oldDir = $this->tmp . '/staging/demo/20250101-000000';
+        mkdir($oldDir, 0777, true);
+        file_put_contents($oldDir . '/demo.sql', 'DUMP-LAMA');
+
+        $docker = new AgentDumpDownloadFakeDocker();
+        $dumper = new AgentDumpDownloadDumpStrategyDumper($this->tmp . '/staging');
+        $service = $this->volumeBackupService($docker, $apps, $dumper, new AgentDumpDownloadFakeResticProcess());
+
+        $run = $service->run(['trigger' => 'manual', 'volumes' => ['demo_data']]);
+
+        $this->assertSame('ok', $run['volumes'][0]['status']);
+        $this->assertDirectoryDoesNotExist($oldDir, 'dump lama di luar retensi wajib dipangkas');
+        $latest = (new DumpStaging($this->tmp . '/staging'))->latest('demo');
+        $this->assertNotNull($latest, 'dump terbaru wajib dipertahankan retensi');
+        $this->assertSame('DUMP-BARU', (string) file_get_contents($latest['file']));
+    }
+
+    public function testResticFailureAfterDumpRemovesOnlyFailedRunDirectory(): void
+    {
+        $this->configureDumpRetention(['volume_backup_dump_keep' => 5, 'volume_backup_dump_max_age_days' => 7]);
+        $apps = $this->appsFixture();
+        $oldDir = $this->tmp . '/staging/demo/20250101-000000';
+        mkdir($oldDir, 0777, true);
+        file_put_contents($oldDir . '/demo.sql', 'DUMP-LAMA');
+
+        $docker = new AgentDumpDownloadFakeDocker();
+        $dumper = new AgentDumpDownloadDumpStrategyDumper($this->tmp . '/staging');
+        $service = $this->volumeBackupService(
+            $docker,
+            $apps,
+            $dumper,
+            new AgentDumpDownloadFakeResticProcess(true)
+        );
+
+        $run = $service->run(['trigger' => 'manual', 'volumes' => ['demo_data']]);
+
+        $this->assertSame('failed', $run['volumes'][0]['status'], 'restic gagal ⇒ volume dicatat failed');
+        $entries = array_values(array_diff(scandir($this->tmp . '/staging/demo') ?: [], ['.', '..']));
+        $this->assertSame(['20250101-000000'], $entries, 'hanya direktorit dump run gagal yang dihapus');
+        $this->assertSame('DUMP-LAMA', (string) file_get_contents($oldDir . '/demo.sql'), 'dump sukses sebelumnya tetap utuh');
+    }
+
+    public function testDumpRunnerRemovesPartialDirectoryWhenExportFails(): void
+    {
+        $dumper = new DumpRunner(
+            new AgentDumpDownloadInspectDockerClient(),
+            new AgentDumpDownloadFailingDbDump(),
+            null,
+            null,
+            $this->tmp . '/staging',
+            5
+        );
+
+        try {
+            $dumper->dump('demo', [], 'demo-db-1', '20260101-000000');
+            $this->fail('export gagal harus melempar');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('export gagal', $e->getMessage());
+        }
+
+        $this->assertDirectoryDoesNotExist(
+            $this->tmp . '/staging/demo/20260101-000000',
+            'direktori dump parsial run gagal wajib dibersihkan'
+        );
+    }
+
+    // ==================================================================
     // Helper
     // ==================================================================
+
+    /**
+     * @param array<string,mixed> $extra
+     */
+    private function configureDumpRetention(array $extra): void
+    {
+        Config::clear();
+        file_put_contents(
+            $this->tmp . '/config/deploy.php',
+            '<?php return ' . var_export(array_merge([
+                'sqlite_file' => $this->tmp . '/rames.sqlite',
+            ], $extra), true) . ';' . PHP_EOL
+        );
+        Config::load($this->tmp . '/config');
+    }
+
+    private function appsFixture(): AppStore
+    {
+        SqliteFixture::apps($this->tmp . '/rames.sqlite', [[
+            'id' => 'a1b2c3d4e5f60718',
+            'name' => 'demo',
+            'status' => 'running',
+            'compose_files' => ['docker-compose.yml'],
+            'containers' => [],
+            'deploy_history' => [],
+        ]]);
+
+        return new AppStore($this->tmp . '/rames.sqlite');
+    }
+
+    private function volumeBackupService(
+        DockerClient $docker,
+        AppStore $apps,
+        DumpRunner $dumper,
+        ProcessRunner $process,
+    ): VolumeBackupService {
+        if (!is_file($this->tmp . '/password')) {
+            file_put_contents($this->tmp . '/password', "passphrase\n");
+        }
+
+        $guard = new VolumeStateGuard(
+            $docker,
+            null,
+            $apps,
+            $this->tmp . '/apps',
+            new EnvManager($this->tmp . '/env'),
+            new AgentDumpDownloadDumpStrategyDetector()
+        );
+
+        return new VolumeBackupService(
+            $docker,
+            $apps,
+            $guard,
+            $dumper,
+            $process,
+            new BackupRunLock($this->tmp . '/run.lock'),
+            new BackupReport($this->tmp . '/report'),
+            [
+                'docker' => 'docker',
+                'image' => 'rames:test',
+                'repository' => 's3:https://s3.example.com/bucket/rames',
+                'password_file' => $this->tmp . '/password',
+            ],
+            null,
+            null,
+            'skip',
+            $this->tmp . '/env-creds',
+            3600,
+            [],
+            new BackupSelection($this->tmp . '/backup.sqlite'),
+            new BackupCatalog($this->tmp . '/catalog.json'),
+            null,
+            false
+        );
+    }
 
     private function controller(): AgentJobController
     {

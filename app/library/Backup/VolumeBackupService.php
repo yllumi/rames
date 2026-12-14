@@ -25,7 +25,10 @@ use RuntimeException;
  *   4. `forget` retensi **per mode** volume: `snapshot` ⇒ `--keep-daily` +
  *      `--keep-weekly` (`volume_backup_keep_daily|weekly`), `sync` ⇒
  *      `--keep-last 1` (hanya snapshot terbaru);
- *   5. tulis `BackupReport` (status + run), staging dibersihkan di `finally`.
+ *   5. tulis `BackupReport` (status + run); staging dump **dipertahankan**
+ *      (dump terbaru dibutuhkan endpoint unduh agent `GET /backups/dump`) dan
+ *      dibersihkan lewat retensi `DumpStaging::pruneFromConfig()` setelah dump
+ *      sukses (`volume_backup_dump_keep` / `volume_backup_dump_max_age_days`).
  *
  * Kegagalan satu volume **tidak** menghentikan volume lain, dan app tidak
  * pernah ditinggalkan dalam keadaan mati (start ulang dijamin `finally`).
@@ -421,7 +424,6 @@ class VolumeBackupService
             throw $e;
         } finally {
             $this->lock->release();
-            $this->dumper->cleanup();
         }
     }
 }

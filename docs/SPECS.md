@@ -553,7 +553,7 @@ Hanya **named volume** berlabel project compose; bind mount & anonymous volume d
 2. Enumerasi volume berlabel → petakan project → app, tandai `orphaned`.
 3. Iterasi **serial per app**: pilih strategi A/B; B selalu start ulang di `finally`.
 4. Retensi `restic forget --prune` **per volume** (tag `volume:<nama>`), **sadar-mode** (§8h.10): `snapshot` ⇒ `--keep-daily`/`--keep-weekly` (tanpa monthly); `sync` ⇒ `--keep-last 1`.
-5. Tulis laporan status + log; staging dibersihkan di `finally`.
+5. Tulis laporan status + log; staging dump **dipertahankan** untuk unduhan `.sql` (endpoint agent `GET /backups/dump`) dan dipangkas lewat retensi `VOLUME_BACKUP_DUMP_KEEP`/`VOLUME_BACKUP_DUMP_MAX_AGE_DAYS` (`DumpStaging::pruneFromConfig()`); bila dump/restic gagal, hanya direktori dump run gagal yang dihapus.
 
 Kegagalan satu volume tidak menghentikan volume lain; status `ok`/`partial`/`failed`.
 

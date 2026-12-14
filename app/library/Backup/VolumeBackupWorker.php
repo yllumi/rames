@@ -56,27 +56,44 @@ final class VolumeBackupWorker
             $timestamp = date('Ymd-His') . '-' . bin2hex(random_bytes(3));
             $dump = $this->dumper->dump($project, $app, $container, $timestamp);
 
-            $outcome = $this->withResticSpec(
-                [$dump['dir'] . ':' . ResticRunner::DATA_PATH . ':ro'],
-                function (array $spec) use ($target, $host, $mode): array {
-                    $runner = $this->spec->createRunner($spec);
-                    $result = $runner->backup(
-                        [ResticRunner::DATA_PATH],
-                        $this->tags($target, BackupStrategyResolver::STRATEGY_DUMP),
-                        $host
-                    );
+            try {
+                $outcome = $this->withResticSpec(
+                    [$dump['dir'] . ':' . ResticRunner::DATA_PATH . ':ro'],
+                    function (array $spec) use ($target, $host, $mode): array {
+                        $runner = $this->spec->createRunner($spec);
+                        $result = $runner->backup(
+                            [ResticRunner::DATA_PATH],
+                            $this->tags($target, BackupStrategyResolver::STRATEGY_DUMP),
+                            $host
+                        );
 
-                    return [
-                        'result' => $result,
-                        'forget_error' => $this->forget($runner, (string) $target['name'], $mode),
-                    ];
+                        return [
+                            'result' => $result,
+                            'forget_error' => $this->forget($runner, (string) $target['name'], $mode),
+                        ];
+                    }
+                );
+            } catch (\Throwable $e) {
+                // Dump sudah dibuat tetapi unggah restic gagal: buang hanya
+                // direktori dump run ini (dump sukses sebelumnya tetap utuh).
+                try {
+                    $this->dumper->cleanup((string) ($dump['dir'] ?? ''));
+                } catch (\Throwable) {
+                    // best-effort: jangan menutupi error restic asli.
                 }
-            );
+                throw $e;
+            }
 
             $row['status'] = 'ok';
             $row['snapshot_id'] = ResticRunner::parseSnapshotId($outcome['result']['stdout'] . "\n" . $outcome['result']['stderr']);
             $row['bytes'] = (int) $dump['bytes'];
             $row['error'] = $outcome['forget_error'];
+
+            // Staging dump **dipertahankan** (unduhan agent `GET /backups/dump`
+            // membaca dump terbaru via `DumpStaging::latest()`); rapikan dump
+            // lama lewat retensi bersama. Best-effort: kegagalan prune tidak
+            // menggagalkan run yang sudah sukses.
+            $this->pruneStagingBestEffort();
         } catch (\Throwable $e) {
             $row['status'] = 'failed';
             $row['error'] = $e->getMessage();
@@ -306,6 +323,21 @@ final class VolumeBackupWorker
     public function modeFor(string $volume, array $modeOverrides): string
     {
         return $modeOverrides[$volume] ?? $this->selection->modeOf($volume);
+    }
+
+    /**
+     * Retensi staging dump (best-effort) memakai batas konfigurasi server yang
+     * sama dengan `BackupJobRunner::dbDump()`. Kegagalan prune tidak pernah
+     * menggagalkan run backup yang sudah sukses.
+     */
+    private function pruneStagingBestEffort(): void
+    {
+        try {
+            (new DumpStaging($this->dumper->stagingRoot()))->pruneFromConfig();
+        } catch (\Throwable $e) {
+            // best-effort: dump terbaru tetap dipertahankan; percobaan berikutnya
+            // akan merapikan lagi.
+        }
     }
 
     /**

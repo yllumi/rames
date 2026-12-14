@@ -32,7 +32,10 @@ use RuntimeException;
  * Nilai timeout tetap dilaporkan agar pemanggil/CLI dapat menampilkannya.
  *
  * Staging: `{stagingRoot}/{project}/{timestamp}/{database|all-databases}.sql`.
- * `cleanup()` dipanggil pemanggil di blok `finally` (sukses maupun gagal).
+ * Dump yang sukses **dipertahankan** di staging (dibutuhkan endpoint unduh
+ * agent `GET /backups/dump`; retensi dilakukan pemanggil lewat
+ * `DumpStaging::pruneFromConfig()`). `cleanup($dir)` hanya untuk menghapus
+ * direktori run yang gagal (mis. export exception / restic gagal setelah dump).
  */
 class DumpRunner
 {
@@ -119,9 +122,16 @@ class DumpRunner
             'internal_port' => $this->connections->internalPort($inspect),
         ];
 
-        $result = $this->dump->export($container, $dumpProfile, $database, $outFile);
-        if (!is_file($outFile) || (int) ($result['bytes'] ?? 0) <= 0) {
-            throw new RuntimeException("Dump database menghasilkan berkas kosong ({$fileName}).");
+        try {
+            $result = $this->dump->export($container, $dumpProfile, $database, $outFile);
+            if (!is_file($outFile) || (int) ($result['bytes'] ?? 0) <= 0) {
+                throw new RuntimeException("Dump database menghasilkan berkas kosong ({$fileName}).");
+            }
+        } catch (\Throwable $e) {
+            // Jangan tinggalkan dump parsial/kosong di staging: hapus direktori
+            // run yang gagal ini saja (dump sukses sebelumnya tidak disentuh).
+            $this->cleanup($dir);
+            throw $e;
         }
 
         return [
@@ -135,7 +145,9 @@ class DumpRunner
     }
 
     /**
-     * Bersihkan direktori staging (default: seluruh `stagingRoot`).
+     * Bersihkan satu direktori staging run (mis. dump yang gagal). Tanpa
+     * argumen menghapus seluruh `stagingRoot` — pemanggil normal sebaiknya
+     * memberi `$dir` dump run yang gagal agar dump sukses lain tetap utuh.
      *
      * Path di luar `stagingRoot` diabaikan (pengaman agar tidak menghapus
      * direktori lain karena bug pemanggil).

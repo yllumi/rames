@@ -228,6 +228,28 @@ final class DumpStaging
     }
 
     /**
+     * Retensi staging dengan batas dari konfigurasi server:
+     * `deploy.volume_backup_dump_keep` (jumlah dump terbaru per project) dan
+     * `deploy.volume_backup_dump_max_age_days` (umur maksimum di luar itu).
+     *
+     * Satu sumber retensi untuk `BackupJobRunner::dbDump()` dan bak dump
+     * `VolumeBackupService`/`VolumeBackupWorker` — tanpa salinan logika.
+     *
+     * @return array{removed:int,kept:int,bytes:int}
+     * @throws RuntimeException akar staging tidak dapat dibaca
+     */
+    public function pruneFromConfig(): array
+    {
+        $keep = (int) config('deploy.volume_backup_dump_keep', self::DEFAULT_KEEP);
+        $maxAgeDays = (int) config(
+            'deploy.volume_backup_dump_max_age_days',
+            (int) (self::DEFAULT_MAX_AGE_SECONDS / 86400)
+        );
+
+        return $this->prune($keep, $maxAgeDays * 86400);
+    }
+
+    /**
      * Pastikan berkas ada di dalam root staging & berekstensi `.sql` — jaring
      * pengaman terakhir agar path dari klien tidak pernah keluar dari staging.
      *
