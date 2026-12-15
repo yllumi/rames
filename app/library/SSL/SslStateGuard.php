@@ -5,6 +5,7 @@ namespace app\library\SSL;
 
 use app\library\Domain\AppDomains;
 use app\library\Storage\AppStore;
+use app\library\Storage\ServerStore;
 use Throwable;
 
 /**
@@ -23,9 +24,11 @@ use Throwable;
  * Karena itu, di server tempat worker Nginx/SSL berjalan, status slot yang
  * `active` tetapi sertifikatnya tidak ada dinonaktifkan **sebelum** vhost
  * dirender ({@see \app\library\Deploy\LocalNginxWriter} tidak diubah: renderer
- * tetap murni membaca status). Domain (`subdomain`, `custom_domain`,
- * `custom_domains[].domain`) **tidak** disentuh — user tinggal menerbitkan
- * ulang dari halaman Domain.
+ * tetap murni membaca status). Guard hanya berlaku untuk app yang hosted di
+ * host ini (`server_id` = `local`, normalisasi proyeksi agent); app server
+ * agent yang dimuat worker control plane dilewati. Domain (`subdomain`,
+ * `custom_domain`, `custom_domains[].domain`) **tidak** disentuh — user
+ * tinggal menerbitkan ulang dari halaman Domain.
  *
  * Kelas ini best-effort: kegagalan baca/tulis store tidak pernah melempar
  * keluar (dilaporkan sebagai peringatan), karena tujuannya memulihkan jalur
@@ -80,6 +83,17 @@ final class SslStateGuard
             return [];
         }
         if ($app === null) {
+            return [];
+        }
+
+        // Sertifikat bersifat host-local: dokumen app milik server agent juga
+        // dimuat worker control plane (server_id bukan `local`) sebagai payload
+        // job. Menjalankan guard di sana akan menonaktifkan status SSL sah
+        // (termasuk `custom_domains[].ssl_status`) lalu proyeksi agent menimpa
+        // state agent dengan status disabled. Di server agent proyeksi selalu
+        // menormalkan `server_id` ke `local`, jadi guard tetap berjalan di host
+        // yang benar-benar memegang sertifikat.
+        if (AppStore::serverIdOf($app) !== ServerStore::LOCAL_ID) {
             return [];
         }
 

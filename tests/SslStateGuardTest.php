@@ -242,6 +242,29 @@ class SslStateGuardTest extends TestCase
         $this->assertSame('active', $this->apps->find(self::APP_ID)['ssl_status'] ?? null);
     }
 
+    public function testAppServerAgentBukanHostIniTidakDisentuh(): void
+    {
+        $this->app([
+            'server_id' => 'srv-agent',
+            'subdomain' => 'demo',
+            'ssl_status' => 'active',
+            'custom_domain' => 'primary.example.com',
+            'custom_ssl_status' => 'active',
+            'custom_domains' => [[
+                'domain' => 'alias.example.com',
+                'ssl_status' => 'active',
+                'ssl_stage' => 'issued',
+                'ssl_expires_at' => '2027-01-01T00:00:00+00:00',
+            ]],
+        ]);
+        $before = $this->apps->find(self::APP_ID);
+
+        $warnings = (new SslStateGuard())->pruneMissing($this->apps, self::APP_ID);
+
+        $this->assertSame([], $warnings);
+        $this->assertSame($before, $this->apps->find(self::APP_ID), 'worker control plane tidak boleh mereset SSL app server agent');
+    }
+
     // ------------------------------------------------------------------ helper
 
     /**
@@ -253,7 +276,7 @@ class SslStateGuardTest extends TestCase
         return $this->apps->create(array_merge([
             'id' => self::APP_ID,
             'name' => 'demo',
-            'server_id' => 'srv-agent',
+            'server_id' => 'local',
             'source' => 'compose',
             'status' => 'running',
         ], $overrides));
