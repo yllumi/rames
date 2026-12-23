@@ -197,11 +197,14 @@ class AgentModeTest extends TestCase
      * +2 route **agent-only** untuk repo backup volume per server
      * (`POST /system/volume-restic-config` & `POST /system/volume-restic-repo`):
      * route dashboard tidak berubah (187 definisi/193 pasangan).
+     *
+     * +1 (aksi admin restart helper Adminer, dashboard-only):
+     * `POST /nginx/adminer/restart`.
      */
-    private const DASHBOARD_ROUTE_DEFINITIONS = 187;
+    private const DASHBOARD_ROUTE_DEFINITIONS = 188;
 
-    /** Definisi di atas menghasilkan 193 pasangan method+path (1 route `any` = 7). */
-    private const DASHBOARD_ROUTE_PAIRS = 193;
+    /** Definisi di atas menghasilkan 194 pasangan method+path (1 route `any` = 7). */
+    private const DASHBOARD_ROUTE_PAIRS = 194;
 
     /** Route dashboard yang wajib ADA di mode dashboard & TIDAK ADA di mode agent. */
     private const DASHBOARD_SAMPLES = [
@@ -221,7 +224,9 @@ class AgentModeTest extends TestCase
         'POST /servers/provision/keypair',
         'GET /servers/provision/jobs',
         'POST /servers/provision/jobs/delete',
-        'POST /nginx/reload',        'GET /monitor',
+        'POST /nginx/reload',
+        'POST /nginx/adminer/restart',
+        'GET /monitor',
         'GET /database',
         'GET /ssl',
         'GET /backups',

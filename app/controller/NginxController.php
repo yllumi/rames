@@ -5,6 +5,7 @@ namespace app\controller;
 
 use app\library\Auth\AppAccessDenied;
 use app\library\Agent\AgentError;
+use app\library\Adminer\AdminerHelper;
 use app\library\Branding\BrandingLogo;
 use app\library\Branding\BrandingManager;
 use app\library\Deploy\AgentDeployer;
@@ -321,6 +322,14 @@ class NginxController
     protected function flash(string $type, string $message): void
     {
         flash_set($type, $message);
+    }
+
+    /**
+     * Seam untuk lifecycle helper Adminer pada POST restart.
+     */
+    protected function adminerHelper(): AdminerHelper
+    {
+        return new AdminerHelper();
     }
 
     /**
@@ -785,6 +794,25 @@ class NginxController
             (string) $request->header('referer', ''),
             trim((string) $request->post('tab', ''))
         ));
+    }
+
+    /**
+     * POST /nginx/adminer/restart — restart helper Adminer, bukan Docker daemon.
+     */
+    public function restartAdminer(Request $request)
+    {
+        if (!$this->isAdmin()) {
+            throw new AppAccessDenied('nginx');
+        }
+
+        try {
+            $this->adminerHelper()->restart();
+            $this->flash('success', 'Helper Adminer berhasil direstart.');
+        } catch (\Throwable $e) {
+            $this->flash('error', 'Restart helper Adminer gagal: ' . $e->getMessage());
+        }
+
+        return redirect('/nginx?tab=nginx');
     }
 
     /**

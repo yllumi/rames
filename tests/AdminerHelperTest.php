@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace Tests;
 
 use app\library\Adminer\AdminerHelper;
+use app\library\Docker\DockerClient;
+use app\library\Support\ProcessRunner;
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 
@@ -94,6 +96,36 @@ class AdminerHelperTest extends TestCase
     {
         $argv = AdminerHelper::buildRunArgv($this->spec(['workers' => 0]));
         $this->assertSame('PHP_CLI_SERVER_WORKERS=1', $argv[$this->indexAfter($argv, '-e') + 1]);
+    }
+
+    public function testRestartUsesEngineForExistingConfiguredContainer(): void
+    {
+        $docker = new FakeAdminerRestartDockerClient([
+            ['Id' => 'container-id', 'Names' => ['/rames-adminer']],
+        ]);
+        $helper = new AdminerHelper($docker, new ProcessRunner(), $this->spec());
+
+        $helper->restart();
+
+        $this->assertSame(['container-id'], $docker->restarted);
+    }
+
+    public function testRestartEnsuresLifecycleWhenContainerIsMissing(): void
+    {
+        $docker = new FakeAdminerRestartDockerClient([]);
+        $helper = new class ($docker, new ProcessRunner(), $this->spec()) extends AdminerHelper {
+            public bool $ensured = false;
+
+            public function ensureRunning(): void
+            {
+                $this->ensured = true;
+            }
+        };
+
+        $helper->restart();
+
+        $this->assertTrue($helper->ensured);
+        $this->assertSame([], $docker->restarted);
     }
 
     // ==================================================================
@@ -229,5 +261,29 @@ class AdminerHelperTest extends TestCase
         $this->assertNotFalse($index, "argv tidak memuat {$needle}");
 
         return (int) $index;
+    }
+}
+
+/**
+ * Docker Engine test double untuk restart helper; tidak membuka socket.
+ */
+class FakeAdminerRestartDockerClient extends DockerClient
+{
+    /** @var array<int,string> */
+    public array $restarted = [];
+
+    /** @param array<int,array<string,mixed>> $containers */
+    public function __construct(private readonly array $containers)
+    {
+    }
+
+    public function listContainers(array $filters = [], ?int $timeoutSeconds = null): array
+    {
+        return $this->containers;
+    }
+
+    public function restartContainer(string $id): void
+    {
+        $this->restarted[] = $id;
     }
 }

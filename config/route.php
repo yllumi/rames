@@ -443,6 +443,7 @@ Route::post('/apps/{id}/owner', [AccessController::class, 'transferOwner']);
 // Halaman & reload Nginx host (global — berlaku untuk semua app)
 Route::get('/nginx', [NginxController::class, 'index']);
 Route::post('/nginx/reload', [NginxController::class, 'reload']);
+Route::post('/nginx/adminer/restart', [NginxController::class, 'restartAdminer']);
 
 // Halaman /nginx tab Template (§7.13): tarik image template (admin-only).
 Route::post('/nginx/templates/pull', [NginxController::class, 'pullTemplates']);

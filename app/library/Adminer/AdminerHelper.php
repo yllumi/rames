@@ -351,6 +351,22 @@ class AdminerHelper
         $this->writeNetworkRecords(['helper' => '', 'networks' => []]);
     }
 
+    /**
+     * Restart helper yang dikonfigurasi. Bila container belum ada, lifecycle
+     * ensureRunning() membuatnya dan menyiapkan network helper/dashboard.
+     */
+    public function restart(): void
+    {
+        $id = $this->containerId();
+        if ($id === null) {
+            $this->ensureRunning();
+
+            return;
+        }
+
+        $this->docker->restartContainer($id);
+    }
+
     // ==================================================================
     // Pembentuk argv (statik murni — tanpa I/O)
     // ==================================================================

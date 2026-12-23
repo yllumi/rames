@@ -14,9 +14,9 @@ use RuntimeException;
 /**
  * Client ringan ke Docker Engine API via unix socket (hand-rolled, tanpa SDK).
  *
- * Dipakai untuk operasi BACA: list/inspect container, log, stats resource, ping
- * engine. Orkestrasi (up/down/build) tetap lewat CLI docker compose — lihat
- * DockerComposeRunner.
+ * Dipakai untuk operasi baca Docker Engine (list/inspect container, log, stats
+ * resource, ping engine) serta stop/start/restart/remove resource. Orkestrasi
+ * (up/down/build) tetap lewat CLI docker compose — lihat DockerComposeRunner.
  *
  * Koneksi memakai cURL handler + CURLOPT_UNIX_SOCKET_PATH (ext-curl wajib).
  */
@@ -290,6 +290,26 @@ class DockerClient
     public function startContainer(string $id): void
     {
         $this->requestIgnore404('POST', '/containers/' . rawurlencode($id) . '/start', [], true);
+    }
+
+    /**
+     * Restart container melalui `POST /containers/{id}/restart` di Docker
+     * Engine API. Request memakai timeout bawaan client, 10 detik. Respons 404
+     * dilempar sebagai kegagalan, bukan dianggap resource hilang; lifecycle
+     * helper yang belum ada harus ditangani oleh `AdminerHelper::ensureRunning()`.
+     */
+    public function restartContainer(string $id): void
+    {
+        try {
+            $resp = $this->client->post('/containers/' . rawurlencode($id) . '/restart');
+        } catch (GuzzleException $e) {
+            throw new RuntimeException('Gagal terhubung ke Docker Engine: ' . $e->getMessage(), 0, $e);
+        }
+        if ($resp->getStatusCode() >= 300) {
+            throw new RuntimeException(
+                'Gagal me-restart container: HTTP ' . $resp->getStatusCode() . ' ' . $resp->getReasonPhrase()
+            );
+        }
     }
 
     /**
